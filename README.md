@@ -9,36 +9,50 @@ it dims during the screensaver and turns off when you lock.
 Design notes, protocol quirks and the reasoning behind the visual rules are in
 [docs/DESIGN.md](docs/DESIGN.md).
 
+There are two implementations with the same CLI and layouts. The Rust one (`src/`) drives
+the screen. The original Python one (`turzx/`) is kept as the reference: the Rust port
+renders pixel-identical frames, and `scripts/preview.py`, the tests and the `cubs`
+animation still use Python. The last Python-only state is tagged `python-final`.
+
+To check both ports after a change, run `.venv/bin/python tools/check_parity.py`.
+It builds Rust, compares sample-data pixels for every shared layout, and checks
+accepted and rejected config fixtures. The Python-only `cubs` layout is skipped.
+
 ## Setup
 
 ```sh
-python3 -m venv .venv && .venv/bin/pip install -e .
+cargo build --release                    # needs fontconfig, freetype and sqlite
+python3 -m venv .venv && .venv/bin/pip install -e .   # optional: the Python reference, scripts, cubs
 sudo cp 70-turzx.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=tty
 ```
 
 ## Run
 
 ```sh
-.venv/bin/turzx                          # drive the screen with layouts/default.toml
-.venv/bin/turzx --layout compact         # use layouts/compact.toml
-.venv/bin/turzx --layout compact2        # compact with a short side-by-side top band
-.venv/bin/turzx --layout dense-vertical   # smaller clock, five stacked forecast hours
-.venv/bin/turzx --list                   # list layout presets and widget types
-.venv/bin/turzx --preview                # render to preview.png instead of the hardware (live)
-.venv/bin/turzx --preview --once         # render one frame and exit
-.venv/bin/turzx --preview --once --sample-data  # fixed clock and sample values; no live data fetches
-.venv/bin/turzx -c path/to/file.toml     # use any layout file
+target/release/turzx                          # drive the screen with layouts/default.toml
+target/release/turzx --layout compact         # use layouts/compact.toml
+target/release/turzx --layout compact2        # compact with a short side-by-side top band
+target/release/turzx --layout dense-vertical   # smaller clock, five stacked forecast hours
+.venv/bin/turzx --layout cubs                 # compact5 readings with animated cubs (Python only)
+target/release/turzx --list                   # list layout presets and widget types
+target/release/turzx --preview                # render to preview.png instead of the hardware (live)
+target/release/turzx --preview --once         # render one frame and exit
+target/release/turzx --preview --once --sample-data  # fixed clock and sample values; no live data fetches
+TURZX_SAMPLE_AGENTS=5 target/release/turzx --preview --once --sample-data  # preview a busier agent card (0-12)
+target/release/turzx -c path/to/file.toml     # use any layout file
 ```
+
+`.venv/bin/turzx` takes the same arguments.
 
 ## Run at login
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-ln -sfn "$PWD/.venv/bin/turzx" "$HOME/.local/bin/turzx"
+ln -sfn "$PWD/target/release/turzx" "$HOME/.local/bin/turzx"   # or .venv/bin/turzx for Python
 systemctl --user link "$PWD/contrib/turzx.service"
 systemctl --user enable --now turzx
 journalctl --user -u turzx -f            # logs
-systemctl --user restart turzx           # after editing code or layouts
+systemctl --user restart turzx           # after editing layouts, or code (Rust: after cargo build --release)
 ```
 
 To make the service use another layout persistently:
@@ -86,8 +100,9 @@ frameless widgets sit inside a shared card, and update intervals are positive.
 | `theme` | `"current"` | an Omarchy theme name, or `"current"` to follow the active theme live |
 | `muted_lift` | `0` | 0–1: brighten secondary text from the theme's dark foreground toward the main text color |
 | `font` | JetBrains Mono | a monospaced Nerd Font family installed for fontconfig, e.g. `"UbuntuMono Nerd Font"` (the icons come from it) |
-| `font_scale` | `"match"` | `"match"` scales `font` so its characters are as wide as JetBrains Mono's (0.6 em), which layout sizes are tuned to; or a number |
+| `font_scale` | `"match"` | `"match"` scales `font` so its characters are as wide as JetBrains Mono's (0.6 em), which layout sizes are tuned to; or a number above 0 and at most 4 |
 | `margin` | unset | px from each card's edges to its content, on all four sides; supported by the compact5 arrangements (clock and weather rows with a line below, forecast rows, inline CPU/GPU, stacked AI limits, single-row agents). Rows run from the top margin to the bottom one with whole-pixel gaps: lines of one block close together, the spare height between blocks. Unset keeps the older per-widget spacing |
+| `animation` | unset | `"cubs"` adds the original cub screen pets above the widgets; used by the separate `cubs` preset |
 
 ### Widgets
 
@@ -118,10 +133,21 @@ card sized for exactly 5 agent sessions plus "+N more".
 hours, a 72 px hardware row, side-by-side AI cards, and full-width single-line
 session rows. When three or fewer sessions are active, it uses the spare space
 for larger CPU/GPU history graphs. [See the sample preview](docs/dense-vertical.png).
+`cubs` keeps the `compact5` widgets and adds two original animated cubs. They
+walk across the hardware graphs, wave, and descend the right side. The existing
+`compact5` layout remains available. It runs on the Python implementation only (the
+Rust one rejects `animation`). Preview the animation with
+`.venv/bin/python scripts/preview_cubs_motion.py`; it writes a GIF and storyboard
+to `/tmp`. No third-party sticker artwork is included.
 
 ## Writing a widget
 
-Add `turzx/widgets/<name>.py`. It's registered automatically:
+In Rust, add `src/widgets/<name>.rs` implementing the `Widget` trait (`src/widget.rs`)
+and register its type name in `src/widgets/mod.rs`. Draw through `theme::D`, whose
+helpers mirror the Python ones below. To keep the two implementations in step, add
+the widget to both and compare `--preview --once --sample-data` renders.
+
+In Python, add `turzx/widgets/<name>.py`. It's registered automatically:
 
 ```python
 from turzx import theme as t
@@ -164,6 +190,18 @@ DESIGN.md.
   partial-update encodings, to check the pixel format. Stop the service before running it.
 
 ## Code map
+
+Rust (`src/`, one module per Python module where they correspond):
+
+- `main.rs`: CLI; `app.rs`: layout loading, scheduler, dirty-region diffing, session and theme following
+- `driver.rs`: rev C serial protocol and the PNG preview display; `session.rs`: desktop session state
+- `theme.rs`: palette, fonts, drawing helpers, number formatting; `text.rs`, `draw.rs`, `img.rs`:
+  FreeType text, shapes and image operations reproducing Pillow's output
+- `widget.rs` + `widgets/`: the widgets; `agentlog.rs`: Claude Code / Codex / agy session logs;
+  `sys.rs`: CPU, temperature, memory and network readings from /proc and /sys (psutil's role)
+- `probe.rs` + `tools/`: pixel-comparison probes against Pillow
+
+Python (`turzx/`):
 
 - `turzx/driver.py`: rev C serial protocol (`TurzxDisplay`) and `PreviewDisplay`
 - `turzx/app.py`: CLI, layout loading, scheduler, dirty-region diffing, session and theme following

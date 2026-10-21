@@ -41,6 +41,20 @@ class AgyUsageTests(unittest.TestCase):
         again.assert_not_called()
         self.assertIsNone(widget.freshness_text("agy"))
 
+    def test_failures_also_wait_five_minutes(self):
+        widget = AiUsage(providers=["agy"])
+        with patch("turzx.widgets.ai_usage.subprocess.run", side_effect=OSError) as run:
+            widget.update()
+            widget.update()
+        self.assertEqual(run.call_count, 1)  # a lapsed login opens a tab per call
+
+    def test_agy_cannot_open_a_browser(self):
+        _, run = self.fetch(0.5, 0.5, 3600)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["BROWSER"], "false")
+        self.assertNotIn("WAYLAND_DISPLAY", env)
+        self.assertNotIn("DISPLAY", env)
+
 
 if __name__ == "__main__":
     unittest.main()

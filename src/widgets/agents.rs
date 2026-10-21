@@ -1,0 +1,1441 @@
+//! Active Claude Code / Codex / Antigravity sessions and token burn (data from agentlog).
+
+use std::any::Any;
+use std::f64::consts::PI;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::agentlog::{self, MAX_RATE_MINUTES, Session};
+use crate::img::Rgb;
+use crate::text::Font;
+use crate::theme::{
+    self, D, WEIGHTS, blend, bold, duration_text, fit_text, font, human_count, pct_text, px,
+    regular, size_of, spread,
+};
+use crate::util;
+use crate::widget::{Opts, Widget, interval};
+use crate::widgets::burn::{FIRE, SIGMA, minutes};
+
+const DOT: &str = "\u{f444}";
+const BELL: &str = "\u{F009E}"; // nf-md-bell_ring
+const CONTEXT_BAR_W: f64 = 48.0; // `context_bar`: fill bar width on single rows
+
+fn claude_settings() -> PathBuf {
+    // autoCompactWindow: Claude's usable context
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude/settings.json")
+}
+
+/// Short forms for the detail line; others fit as logged.
+fn effort_text(effort: &str) -> &str {
+    if effort == "medium" { "med" } else { effort }
+}
+
+/// Context size in whole thousands (60K, 170K); a decimal only from a million (1.0M).
+fn context_text(n: i64) -> String {
+    if n == 0 {
+        return "—".into();
+    }
+    if n >= 999_500 {
+        return human_count(n as f64);
+    }
+    format!("{:.0}K", n as f64 / 1e3)
+}
+
+/// Python's v[:n], negative n counting from the end.
+fn head<T>(v: &[T], n: i64) -> &[T] {
+    let len = v.len() as i64;
+    let end = if n < 0 { (len + n).max(0) } else { n.min(len) };
+    &v[..end as usize]
+}
+
+/// Digits' ink (top, bottom) relative to the drawing origin.
+fn ink(f: &Font) -> (f64, f64) {
+    theme::ink(f, "0")
+}
+
+fn model_name(s: &Session) -> &str {
+    let m = s.model.strip_prefix("claude-").unwrap_or(&s.model);
+    if m.is_empty() { "?" } else { m }
+}
+
+#[derive(Default)]
+struct State {
+    rate: f64,
+    total_today: i64,
+    cache_hit: Option<f64>,
+    active: Vec<Session>,
+    preview_now: Option<f64>,
+    solo_since: Option<f64>, // when the session count last became one
+}
+
+pub struct Agents {
+    opts: Opts,
+    interval: f64,
+    active_minutes: f64,
+    working_seconds: f64,
+    rate_minutes: f64,
+    detail_rows: i64,
+    claude_window: Option<i64>, // None: "auto"
+    name_weight: String,
+    sleepy: bool, // no sessions: the tool icons doze, z's drifting up
+    nudge: bool,  // one session (`grow`): a vine creeps along under it
+    nudge_minutes: f64,
+    pulse: f64,
+    frame_interval: Option<f64>,
+    settings: Mutex<(Option<i128>, Option<i64>)>, // (mtime_ns, autoCompactWindow) of the Claude settings
+    history_sources: Mutex<Vec<(String, Arc<dyn Widget>)>>,
+    state: Mutex<State>,
+}
+
+impl Agents {
+    pub fn new(opts: Opts) -> Result<Agents, String> {
+        let active_minutes = minutes(&opts, "active_minutes", 30.0);
+        let rate_minutes = minutes(&opts, "rate_minutes", 5.0);
+        let working_seconds = opts
+            .try_num("working_seconds", 60.0)
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let (Some(active_minutes), Some(rate_minutes), Some(working_seconds)) =
+            (active_minutes, rate_minutes, working_seconds)
+        else {
+            return Err(format!(
+                "active_minutes and rate_minutes must be between 0 and {MAX_RATE_MINUTES}; working_seconds cannot be negative"
+            ));
+        };
+        let detail_rows = match opts.get("detail_rows") {
+            None => 0,
+            Some(toml::Value::Integer(n)) if *n >= 0 => *n,
+            Some(_) => return Err("detail_rows must be a nonnegative integer".into()),
+        };
+        // "auto": Claude Code's autoCompactWindow from ~/.claude/settings.json (compaction
+        // fires there, so that is the usable window), else 1M
+        let claude_window = match opts.get("claude_window") {
+            None => None,
+            Some(toml::Value::String(s)) if s == "auto" => None,
+            Some(toml::Value::Integer(n)) if *n > 0 => Some(*n),
+            Some(_) => return Err(r#"claude_window must be "auto" or a positive integer"#.into()),
+        };
+        let name_weight = match opts.get("name_weight") {
+            None => "regular".to_string(),
+            Some(toml::Value::String(s)) if WEIGHTS.contains(&s.as_str()) => s.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "name_weight must be one of: {}",
+                    WEIGHTS.join(", ")
+                ));
+            }
+        };
+        let nudge_minutes = opts
+            .try_num("nudge_minutes", 30.0)
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let nudge_minutes =
+            nudge_minutes.ok_or("nudge_minutes must be a positive finite number")?;
+        let (sleepy, nudge) = (opts.truthy("sleepy", false), opts.truthy("nudge", false));
+        let (mut pulse, mut frame_interval) = (10.0, None);
+        if opts.is("status", "dot") || opts.truthy("waiting", false) || sleepy || nudge {
+            // The working dot and waiting bell breathe every `pulse` seconds,
+            // redrawn every `pulse_step` seconds (a tiny region, so cheap to send).
+            let positive = |name: &str, default: f64| -> Result<f64, String> {
+                let err = || format!("{name} must be a positive finite number");
+                if matches!(opts.get(name), Some(toml::Value::Boolean(_))) {
+                    return Err(err());
+                }
+                opts.try_num(name, default)
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(err)
+            };
+            pulse = positive("pulse", 10.0)?;
+            frame_interval = Some(positive("pulse_step", 1.0)?);
+        }
+        Ok(Agents {
+            interval: interval(&opts, 5.0)?,
+            opts,
+            active_minutes,
+            working_seconds,
+            rate_minutes,
+            detail_rows,
+            claude_window,
+            name_weight,
+            sleepy,
+            nudge,
+            nudge_minutes,
+            pulse,
+            frame_interval,
+            settings: Mutex::new((None, None)),
+            history_sources: Mutex::new(Vec::new()),
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    /// Use the CPU/GPU widgets' already collected samples for the dense view.
+    pub fn bind_history_sources(&self, sources: &[(String, Arc<dyn Widget>)]) {
+        *self.history_sources.lock().unwrap() = sources.to_vec();
+    }
+
+    fn now(&self, st: &State) -> f64 {
+        st.preview_now.unwrap_or_else(util::now)
+    }
+
+    fn status_text(&self) -> &'static str {
+        if self.opts.is("status", "dot") {
+            "59m"
+        } else {
+            "working"
+        }
+    }
+
+    /// Right-aligned status: pulsing dot while working, else idle age. With `time_colors`,
+    /// the dot goes green -> yellow -> red with how long the job has run, and the idle timer
+    /// does the same with how long the session has sat idle.
+    fn status(&self, d: &mut D, st: &State, right: f64, y: f64, s: &Session, f: &Font) {
+        let now = self.now(st);
+        let idle = now - s.mtime;
+        let ramp = self.opts.truthy("time_colors", false);
+        let t = d.t.clone();
+        if self.waiting(st, s) {
+            // stopped on a permission prompt or question: bell + wait time
+            let timer = duration_text(idle);
+            let timer = timer.trim();
+            d.text_right(right, y, timer, f, t.magenta);
+            let (y0, y1) = ink(f);
+            let bx = px(size_of(f) * 0.8) as f64; // sized by its ink: the glyph overhangs its advance
+            let fill = blend(t.card, t.magenta, self.pulse_level(now));
+            d.glyph_icon(
+                right - f.length(timer) - 6.0 - bx,
+                y + (y0 + y1) / 2.0,
+                BELL,
+                bx,
+                Some(fill),
+                false,
+            );
+        } else if idle >= self.working_seconds {
+            let color = if ramp {
+                self.time_color(&t, idle)
+            } else {
+                t.muted
+            };
+            d.text_right(right, y, &duration_text(idle), f, color);
+        } else if self.opts.is("status", "dot") {
+            let running = if s.turn_start != 0.0 {
+                now - s.turn_start
+            } else {
+                0.0
+            };
+            let color = blend(
+                t.card,
+                if ramp {
+                    self.time_color(&t, running)
+                } else {
+                    t.green
+                },
+                self.pulse_level(now),
+            );
+            // centre the dot on the middle character of the 3-char idle timer column ("12m")
+            let cx = right - f.length("59m") / 2.0;
+            let (x0, _, x1, _) = f.bbox(DOT);
+            d.text(cx - (x0 + x1) / 2.0, y, DOT, f, color);
+        } else {
+            d.text_right(right, y, "working", f, t.green);
+        }
+    }
+
+    /// True when the session needs you (`waiting` option): its turn is open and stalled on a
+    /// tool call with no result. A question or plan approval counts at once; any other call
+    /// after `working_seconds` of silence (a permission prompt, or a long-running command,
+    /// which the logs can't tell apart). Pending subagents are work, not waiting.
+    fn waiting(&self, st: &State, s: &Session) -> bool {
+        if !self.opts.truthy("waiting", false) || !s.turn_open || s.pending.is_empty() {
+            return false;
+        }
+        let names = || s.pending.iter().map(|(_, name)| name.as_str());
+        if names().any(|n| n == "AskUserQuestion" || n == "ExitPlanMode") {
+            return true;
+        }
+        if names().all(|n| n == "Task" || n == "Agent") {
+            return false;
+        }
+        self.now(st) - s.mtime >= self.working_seconds
+    }
+
+    /// Width to reserve for the timer, plus the bell when this session waits.
+    fn status_width(&self, st: &State, s: &Session, f: &Font) -> f64 {
+        let base = f.length(self.status_text());
+        if !self.waiting(st, s) {
+            return base;
+        }
+        let timer = duration_text(self.now(st) - s.mtime);
+        base.max(f.length(timer.trim()) + px(size_of(f) * 0.8) as f64 + 6.0)
+    }
+
+    fn max_status_width(&self, st: &State, shown: &[Session], f: &Font, default: f64) -> f64 {
+        shown
+            .iter()
+            .map(|s| self.status_width(st, s, f))
+            .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))))
+            .unwrap_or(default)
+    }
+
+    fn draw_stats_top(&self, d: &mut D, st: &State, y: f64, w: f64, h: f64) {
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let (big, small) = (bold(30.0), bold(18.0));
+        // headline: burn rate (left) and today's total (right)
+        let rate = human_count(st.rate);
+        d.text(pad, y - 2.0, &rate, &big, t.text);
+        d.text(
+            pad + big.length(&rate) + 6.0,
+            y + 10.0,
+            "tok/min",
+            &small,
+            t.muted,
+        );
+        let total = human_count(st.total_today as f64);
+        d.text_right(w - pad, y - 2.0, &total, &big, t.text);
+        d.text_right(
+            w - pad - big.length(&total) - 6.0,
+            y + 10.0,
+            "today",
+            &small,
+            t.muted,
+        );
+
+        let rows = ((h - y - 50.0) / 32.0).floor() as i64;
+        let f = regular(20.0);
+        if st.active.is_empty() {
+            d.text(pad, y + 50.0, "no active agents", &f, t.muted);
+            return;
+        }
+        let shown = if st.active.len() as i64 <= rows {
+            head(&st.active, rows)
+        } else {
+            head(&st.active, rows - 1)
+        };
+        let state_w = self.max_status_width(st, shown, &f, f.length(self.status_text()));
+        for (i, s) in shown.iter().enumerate() {
+            let ry = y + 48.0 + i as f64 * 32.0;
+            d.icon(pad, px(ry) as f64, &s.tool, 24, 1.0);
+            self.status(d, st, w - pad, ry, s, &f);
+            let tok_right = w - pad - state_w - 12.0;
+            d.text_right(tok_right, ry, &human_count(s.today as f64), &f, t.muted);
+            let name_room = tok_right - f.length("999.9M") - 10.0 - (pad + 32.0);
+            d.text(
+                pad + 32.0,
+                ry,
+                &fit_text(&s.label(), &f, name_room),
+                &f,
+                t.text,
+            );
+        }
+        if shown.len() < st.active.len() {
+            let more = format!("+{} more", st.active.len() - shown.len());
+            d.text(
+                pad + 32.0,
+                y + 48.0 + shown.len() as f64 * 32.0,
+                &more,
+                &f,
+                t.muted,
+            );
+        }
+    }
+
+    /// Burn rate and today's total stacked in a narrow left column; the session list gets
+    /// the rest.
+    fn draw_stats_left(&self, d: &mut D, st: &State, y: f64, w: f64, h: f64) {
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let (big, icon_f) = (bold(30.0), regular(26.0));
+        let col_w = big.length("999.9K") + 34.0;
+        let mid = h / 2.0;
+        for (glyph, value, color, cy) in [
+            (FIRE, st.rate, t.orange, mid - 38.0),
+            (SIGMA, st.total_today as f64, t.magenta, mid + 4.0),
+        ] {
+            d.text(pad, cy + 2.0, glyph, &icon_f, color);
+            d.text_right(pad + col_w, cy, &human_count(value), &big, t.text);
+        }
+        self.draw_list(d, st, pad + col_w + 18.0, y, w, h);
+    }
+
+    /// One session per two-line row: project name over its tokens today.
+    /// rows = "single": one line per session (full-width name, tokens and status on the right).
+    fn draw_list(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64) {
+        if self.opts.is("rows", "single") {
+            self.draw_list_single(d, st, left, y, w, h);
+            return;
+        }
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let mid = h / 2.0;
+        let (name_f, sub_f) = (bold(18.0), regular(14.0));
+        let rings = self.opts.truthy("cache_ring", false);
+        let row_h = 36.0;
+        let rows = ((h - 2.0 * y + 4.0) / row_h).floor() as i64;
+        if st.active.is_empty() {
+            d.text(
+                left,
+                mid - 12.0,
+                "no active agents",
+                &regular(20.0),
+                t.muted,
+            );
+            return;
+        }
+        let shown = if st.active.len() as i64 <= rows {
+            head(&st.active, rows)
+        } else {
+            head(&st.active, rows - 1)
+        };
+        let status_w = self.max_status_width(st, shown, &name_f, name_f.length(self.status_text()));
+        for (i, s) in shown.iter().enumerate() {
+            let ry = y + i as f64 * row_h;
+            d.icon(left, px(ry + 4.0) as f64, &s.tool, 26, 1.0);
+            self.status(d, st, w - pad, ry + 4.0, s, &name_f);
+            let text_x = left + 34.0;
+            let mut right = w - pad - status_w - 10.0;
+            if rings {
+                // today's cache hit rate for this session
+                d.ring(
+                    right - 11.0,
+                    ry + 16.0,
+                    11.0,
+                    4.0,
+                    s.cache_hit(),
+                    t.cache_color(s.cache_hit()),
+                );
+                right -= 32.0;
+            }
+            let room = right - text_x;
+            d.text(
+                text_x,
+                ry - 1.0,
+                &fit_text(&s.label(), &name_f, room),
+                &name_f,
+                t.text,
+            );
+            d.text(
+                text_x,
+                ry + 20.0,
+                &human_count(s.today as f64),
+                &sub_f,
+                t.muted,
+            );
+        }
+        if shown.len() < st.active.len() {
+            let more = format!("+{} more", st.active.len() - shown.len());
+            d.text(
+                left + 34.0,
+                y + shown.len() as f64 * row_h + 4.0,
+                &more,
+                &regular(18.0),
+                t.muted,
+            );
+        }
+    }
+
+    /// Full-width one-line session list with a compact burn header.
+    fn draw_dense(&self, d: &mut D, st: &State, w: f64, h: f64) {
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let rings = self.opts.truthy("cache_ring", false);
+        let (big, small) = (bold(25.0), regular(13.0));
+        d.text(pad, 7.0, FIRE, &regular(25.0), t.orange);
+        let rate = human_count(st.rate);
+        d.text(44.0, 7.0, &rate, &big, t.text);
+        let unit_x = 44.0 + big.length(&rate) + 7.0;
+        d.text(unit_x, 17.0, "/min", &small, t.muted);
+        let ring_x = unit_x + small.length("/min") + 70.0;
+        if rings {
+            d.ring(
+                ring_x,
+                23.0,
+                10.0,
+                3.0,
+                st.cache_hit,
+                t.cache_color(st.cache_hit),
+            );
+        }
+        let sigma_x = ring_x + 22.0;
+        d.text(sigma_x, 7.0, SIGMA, &regular(25.0), t.magenta);
+        d.text(
+            sigma_x + 30.0,
+            7.0,
+            &human_count(st.total_today as f64),
+            &big,
+            t.text,
+        );
+        d.text_right(
+            w - pad,
+            16.0,
+            &format!("{} sessions", st.active.len()),
+            &regular(14.0),
+            t.muted,
+        );
+        d.line(&[(pad, 45.0), (w - pad, 45.0)], t.track, 1);
+
+        let capacity = (((h - 52.0) / 22.0).floor() as i64).max(1);
+        let shown = if st.active.len() as i64 <= capacity {
+            head(&st.active, capacity)
+        } else {
+            head(&st.active, capacity - 1)
+        };
+        let (name_f, token_f, state_f) = (bold(18.0), regular(16.0), regular(15.0));
+        let status_w = self.max_status_width(st, shown, &state_f, 0.0);
+        // Existing spacing leaves 69 px beside a cache ring, or 117 px beside tokens.
+        let status_extra = (status_w - if rings { 69.0 } else { 117.0 }).max(0.0);
+        for (i, s) in shown.iter().enumerate() {
+            let y = 49.0 + i as f64 * 22.0;
+            d.icon(15.0, y + 1.0, &s.tool, 19, 1.0);
+            let name = fit_text(&s.label(), &name_f, w - 255.0 - status_extra);
+            d.text(43.0, y, &name, &name_f, t.text);
+            d.text_right(
+                w - 141.0 - status_extra,
+                y,
+                &human_count(s.today as f64),
+                &token_f,
+                t.muted,
+            );
+            if rings {
+                d.ring(
+                    w - 101.0 - status_extra,
+                    y + 10.0,
+                    8.0,
+                    3.0,
+                    s.cache_hit(),
+                    t.cache_color(s.cache_hit()),
+                );
+            }
+            self.status(d, st, w - pad, y, s, &state_f);
+        }
+        if shown.len() < st.active.len() {
+            let more = format!("+{} more", st.active.len() - shown.len());
+            d.text(
+                43.0,
+                49.0 + shown.len() as f64 * 22.0,
+                &more,
+                &regular(16.0),
+                t.muted,
+            );
+        }
+        if self.opts.truthy("show_history", false) && st.active.len() <= 3 {
+            self.draw_dense_history(d, w as i32, h);
+        }
+    }
+
+    /// Fill spare session space with the existing CPU/GPU histories.
+    fn draw_dense_history(&self, d: &mut D, w: i32, h: f64) {
+        let sources = self.history_sources.lock().unwrap().clone();
+        if sources.is_empty() {
+            return;
+        }
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let top = h - 86.0;
+        let half = (w / 2) as f64;
+        d.line(&[(pad, top), (w as f64 - pad, top)], t.track, 1);
+        d.line(&[(half, top + 5.0), (half, h - 12.0)], t.track, 1);
+        for (kind, left, color) in [("cpu", 16.0, t.accent), ("gpu", half + 16.0, t.magenta)] {
+            let Some((_, source)) = sources.iter().rev().find(|(k, _)| k == kind) else {
+                continue;
+            };
+            d.text(
+                left,
+                top + 4.0,
+                &format!("{} · 60s", kind.to_uppercase()),
+                &bold(13.0),
+                t.muted,
+            );
+            let values = source.history().unwrap_or_default();
+            d.sparkline(
+                left,
+                top + 27.0,
+                half - 32.0,
+                43.0,
+                &values,
+                100.0,
+                Some(color),
+                true,
+            );
+        }
+    }
+
+    /// Green, fading to yellow by `time_warn` minutes (10) and to red by `time_crit` (20).
+    fn time_color(&self, t: &theme::Theme, seconds: f64) -> Rgb {
+        let o = &self.opts;
+        t.ramp(
+            seconds / 60.0,
+            o.num("time_warn", 10.0),
+            o.num("time_crit", 20.0),
+            Some(t.green),
+            Some(0.0),
+        )
+    }
+
+    /// Name color by context size: normal, then yellow, then red as the context grows.
+    /// Uses % of the window when it is known (logged by Codex; Claude's autoCompactWindow
+    /// or `claude_window`), else token counts.
+    fn context_color(&self, t: &theme::Theme, s: &Session) -> Rgb {
+        let o = &self.opts;
+        match self.context_window(s) {
+            Some(window) => {
+                let pct = 100.0 * s.context as f64 / window as f64;
+                t.ramp(
+                    pct,
+                    o.num("context_warn_pct", 60.0),
+                    o.num("context_crit_pct", 85.0),
+                    None,
+                    None,
+                )
+            }
+            None => t.ramp(
+                s.context as f64,
+                o.num("context_warn", 200_000.0),
+                o.num("context_crit", 400_000.0),
+                None,
+                None,
+            ),
+        }
+    }
+
+    /// Claude's context window when configured: `claude_window`, else Claude Code's
+    /// autoCompactWindow setting (re-read when the settings file changes).
+    fn known_claude_window(&self) -> Option<i64> {
+        if self.claude_window.is_some() {
+            return self.claude_window;
+        }
+        let mut cached = self.settings.lock().unwrap();
+        let path = claude_settings();
+        let read = || -> Option<(i128, Option<i64>)> {
+            let m = std::fs::metadata(&path).ok()?;
+            let mtime = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
+            if Some(mtime) == cached.0 {
+                return Some(*cached).map(|c| (mtime, c.1));
+            }
+            let text = std::fs::read_to_string(&path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let window = value
+                .as_object()?
+                .get("autoCompactWindow")
+                .and_then(|v| v.as_i64())
+                .filter(|v| *v > 0);
+            Some((mtime, window))
+        };
+        *cached = match read() {
+            Some((mtime, window)) => (Some(mtime), window),
+            None => (None, None),
+        };
+        cached.1
+    }
+
+    /// Every `pulse_step` while a dot or bell is on screen; otherwise only when an idle
+    /// timer next ticks over ('1m' -> '2m', '1h' -> '2h'), and at least once a minute.
+    fn nudging(&self) -> bool {
+        self.nudge && self.opts.truthy("grow", false) && self.opts.is("rows", "single")
+    }
+
+    /// No sessions (`sleepy`): Claude, Codex and agy doze in a row, each breathing out of
+    /// step, with z's drifting up and fading off to their upper right.
+    fn draw_sleeping(&self, d: &mut D, st: &State, w: f64, h: f64) {
+        let t = d.t.clone();
+        let now = self.now(st);
+        let (size, step) = (44.0, 104.0);
+        let cap_f = regular(17.0);
+        let (c0, c1) = ink(&cap_f);
+        let block = 40.0 + size + 16.0 + (c1 - c0); // z's, icons, caption
+        let top = (h - block) / 2.0 + 40.0;
+        let x0 = (w - (2.0 * step + size)) / 2.0;
+        for (i, tool) in ["claude", "codex", "agy"].into_iter().enumerate() {
+            let i = i as f64;
+            let ix = x0 + i * step;
+            let breath = 0.5 + 0.5 * (2.0 * PI * (now / 8.0 + i / 3.0)).cos();
+            d.icon(ix, top, tool, size as i32, 0.3 + 0.25 * breath);
+            for p in 0..2 {
+                // two z's per icon, half a cycle apart
+                let age = ((now + 2.0 * i) / 6.0 + p as f64 / 2.0).rem_euclid(1.0);
+                let zf = bold(px(12.0 + 10.0 * age) as f64);
+                let color = blend(t.card, t.text, 0.8 * (PI * age).sin());
+                d.text(
+                    ix + size * 0.8 + 14.0 * age,
+                    top - 2.0 - 40.0 * age,
+                    "z",
+                    &zf,
+                    color,
+                );
+            }
+        }
+        let caption = "no agents running";
+        d.text(
+            (w - cap_f.length(caption)) / 2.0,
+            top + size + 16.0 - c0,
+            caption,
+            &cap_f,
+            t.muted,
+        );
+    }
+
+    /// One session (`nudge`): a vine creeps from the left for as long as only one agent runs,
+    /// reaching the caption after `nudge_minutes`. Its leaves sway; past that it's overgrown:
+    /// the leaves yellow and the caption, in yellow, says how long it has been solo.
+    fn draw_vine(&self, d: &mut D, st: &State, left: f64, right: f64, top: f64, height: f64) {
+        let t = d.t.clone();
+        let now = self.now(st);
+        let solo = (now - st.solo_since.unwrap_or(now)).max(0.0);
+        let grown = solo / (self.nudge_minutes * 60.0);
+        let cap_f = regular(17.0);
+        let (c0, c1) = ink(&cap_f);
+        let cy = top + height / 2.0;
+        let (caption, cap_color) = if grown >= 1.0 {
+            (format!("{} solo", duration_text(solo)), t.yellow)
+        } else {
+            let c = if grown < 0.25 {
+                "just one agent"
+            } else if grown < 0.5 {
+                "room for more"
+            } else {
+                "spin up another?"
+            };
+            (c.to_string(), t.muted)
+        };
+        d.text_right(right, cy - (c0 + c1) / 2.0, &caption, &cap_f, cap_color);
+        let end = right - cap_f.length("spin up another?") - 16.0; // the caption's widest
+        let length = 14.0 + (end - left - 14.0) * grown.min(1.0);
+        let leaf = blend(t.green, t.yellow, (grown - 1.0).clamp(0.0, 1.0)); // yellows over its 2nd stint
+        let stem = blend(t.card, leaf, 0.7);
+        let wave = |x: f64| cy + 3.0 * ((x - left) / 17.0).sin();
+        let (l0, l1) = (left as i64, (left + length) as i64);
+        let pts: Vec<(f64, f64)> = (l0..=l1)
+            .step_by(2)
+            .map(|x| (x as f64, wave(x as f64)))
+            .collect();
+        d.line(&pts, stem, 3);
+        for (i, x) in (l0 + 16..l1 - 6).step_by(24).enumerate() {
+            let side = if i % 2 == 1 { -1.0 } else { 1.0 }; // alternate above (1) and below the stem
+            let sway = 0.25 * (2.0 * PI * now / 4.0 + i as f64 * 1.3).sin();
+            let a: f64 = 0.9 + sway; // tilted forward off the stem, up or down
+            let (ux, uy) = (a.cos(), -side * a.sin());
+            let (nx, ny) = (-uy, ux);
+            let (bx, by) = (x as f64, wave(x as f64));
+            let pts = [
+                (bx, by),
+                (bx + 7.0 * ux + 4.0 * nx, by + 7.0 * uy + 4.0 * ny),
+                (bx + 15.0 * ux, by + 15.0 * uy),
+                (bx + 7.0 * ux - 4.0 * nx, by + 7.0 * uy - 4.0 * ny),
+            ];
+            d.polygon(&pts, leaf);
+        }
+        let tip = left + length;
+        d.ellipse(
+            tip - 3.0,
+            wave(tip) - 3.0,
+            tip + 3.0,
+            wave(tip) + 3.0,
+            blend(leaf, t.text, 0.4),
+        );
+    }
+
+    fn pulse_level(&self, now: f64) -> f64 {
+        let phase = now.rem_euclid(self.pulse) / self.pulse;
+        0.3 + 0.7 * (0.5 + 0.5 * (2.0 * PI * phase).cos()) // 1 -> 0.3 -> 1
+    }
+
+    fn context_window(&self, s: &Session) -> Option<i64> {
+        match s.window {
+            Some(w) if w > 0 => Some(w),
+            _ if s.tool == "claude" => self.known_claude_window(),
+            _ => None,
+        }
+    }
+
+    /// Context window: logged by Codex; Claude doesn't log it, so autoCompactWindow or
+    /// `claude_window`, else 1M.
+    fn window(&self, s: &Session) -> i64 {
+        self.context_window(s).unwrap_or(1_000_000)
+    }
+
+    /// Context fill, % of the window.
+    fn fill(&self, s: &Session) -> f64 {
+        (100.0 * s.context as f64 / self.window(s) as f64).clamp(0.0, 100.0)
+    }
+
+    /// Few sessions (<= `detail_rows`): two lines each. Name + status, then model, a
+    /// context-fill bar and context tokens. Names follow `context_colors` when enabled.
+    fn draw_detailed(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64, k: f64) {
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let n = st.active.len();
+        let slot = ((h - 2.0 * y) / n as f64).min(90.0 * k);
+        // Five detail rows keep a readable 20 px name in this card's 48 px slots.
+        let name_size = px(23.0 * k).min(px(slot * (if n == 5 { 0.42 } else { 0.36 }))) as f64;
+        let content = name_size + 29.0 * k; // name line to the bottom of the detail line
+        let gap = ((slot - content) / 2.0).max(2.0); // centred in its slot: few sessions spread out
+        let name_f = font(name_size, &self.name_weight);
+        let small = regular(16.0 * k);
+        let small_b = bold(16.0 * k);
+        let status_right = w - pad;
+        let text_x = left + px(30.0 * k) as f64;
+        let model_w = small.length("gemini-3.8-flash high"); // longest expected model + effort
+        let num_w = small_b.length("999K");
+        let icon = px(22.0 * k).min(name_size as i32);
+        let bar_h = px(8.0 * k) as f64;
+        let (n0, n1) = ink(&name_f);
+        let (s0, s1) = ink(&small);
+        let lines = vec![(n1 - n0).max(icon as f64), (s1 - s0).max(bar_h)]; // ink heights: name line, detail line
+        let tops = t
+            .margin
+            .map(|_| spread(pad, h - pad, &vec![lines.clone(); n], None, 2.0, Some(12.0)));
+        for (i, s) in st.active.iter().enumerate() {
+            let ry = match &tops {
+                Some(tops) => {
+                    let ry = tops[i][0] as f64 + (lines[0] - (n1 - n0)) / 2.0 - n0;
+                    d.icon(
+                        left,
+                        px(ry + (n0 + n1) / 2.0 - icon as f64 / 2.0) as f64,
+                        &s.tool,
+                        icon,
+                        1.0,
+                    );
+                    ry
+                }
+                None => {
+                    let ry = y + i as f64 * slot + gap;
+                    d.icon(
+                        left,
+                        ry + name_size * 0.6 - icon as f64 / 2.0,
+                        &s.tool,
+                        icon,
+                        1.0,
+                    );
+                    ry
+                }
+            };
+            self.status(d, st, status_right, ry, s, &name_f);
+            let name_right = status_right - self.status_width(st, s, &name_f) - 12.0;
+            let name_color = if self.opts.truthy("context_colors", false) {
+                self.context_color(&t, s)
+            } else {
+                t.text
+            };
+            d.text(
+                text_x,
+                ry,
+                &fit_text(&s.label(), &name_f, name_right - text_x),
+                &name_f,
+                name_color,
+            );
+            // detail line centre
+            let cy = match &tops {
+                Some(tops) => tops[i][1] as f64 + lines[1] / 2.0,
+                None => ry + name_size + 21.0 * k,
+            };
+            let ty = cy - (s0 + s1) / 2.0;
+            // left to right: model + effort under the name, context tokens in a column after
+            // the longest model, then the fill bar out to the right edge
+            let effort = effort_text(&s.effort);
+            let eff_w = if effort.is_empty() {
+                0.0
+            } else {
+                small.length(&format!(" {effort}"))
+            };
+            let model = fit_text(model_name(s), &small, model_w - eff_w);
+            let model_right = text_x + model_w;
+            d.text(text_x, ty, &model, &small, t.muted);
+            if !effort.is_empty() {
+                // effort a step brighter than the model so it stands apart
+                d.text(
+                    text_x + small.length(&model) + eff_w - small.length(effort),
+                    ty,
+                    effort,
+                    &small,
+                    t.text,
+                );
+            }
+            let count_right = model_right + 14.0 + num_w;
+            d.text_right(count_right, ty, &context_text(s.context), &small_b, t.text);
+            let bar_left = count_right + 10.0;
+            if s.context != 0 {
+                // unknown (agy doesn't report it): no empty bar
+                d.bar(
+                    bar_left,
+                    px(cy - bar_h / 2.0) as f64,
+                    status_right - bar_left,
+                    bar_h,
+                    self.fill(s),
+                    Some(t.accent),
+                    1.0,
+                );
+            }
+        }
+    }
+
+    /// One or two sessions (`grow`): each gets a large block (see draw_big); two share the
+    /// card, a size down. One alone gets the `nudge` vine under it. `inset` widens the right
+    /// margin beyond the rows' (without a [display] margin); status, % and bar end together.
+    /// With a margin, the lines run from the top margin to the bottom one, evenly spaced
+    /// (two sessions: twice the gap between them).
+    fn draw_hero(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64, inset: f64) {
+        let pad = d.t.pad as f64;
+        let right = w - pad - inset;
+        let n = st.active.len().min(2);
+        let k = if n == 1 { 1.0 } else { 0.8 };
+        let heights = self.big_heights(k);
+        let vine = self.nudging() && n == 1;
+        let vine_h = 26.0;
+        if d.t.margin.is_some() {
+            let groups = if n == 1 {
+                let mut g = heights.to_vec();
+                if vine {
+                    g.push(vine_h);
+                }
+                vec![g]
+            } else {
+                vec![heights.to_vec(); 2]
+            };
+            let tops = spread(pad, h - pad, &groups, None, 2.0, None);
+            if vine {
+                self.draw_vine(d, st, left + 44.0, right, tops[0][3] as f64, vine_h);
+            }
+            for (s, g) in st.active[..n].iter().zip(&tops) {
+                let g: Vec<f64> = g[..3].iter().map(|v| *v as f64).collect();
+                self.draw_big(d, st, s, left, right, k, &g);
+            }
+            return;
+        }
+        let mut bottom = h - y;
+        if n == 1 {
+            if vine {
+                // the vine's row, last
+                let gap = (h - 2.0 * y - vine_h) / 5.0; // as if a fourth line of the block
+                self.draw_vine(d, st, left + 44.0, right, bottom - gap - vine_h, vine_h);
+                bottom -= gap + vine_h;
+            }
+            self.draw_big(
+                d,
+                st,
+                &st.active[0],
+                left,
+                right,
+                k,
+                &even(y, bottom, &heights),
+            );
+            return;
+        }
+        let half = (bottom - y) / 2.0;
+        for (i, s) in st.active[..2].iter().enumerate() {
+            let i = i as f64;
+            self.draw_big(
+                d,
+                st,
+                s,
+                left,
+                right,
+                k,
+                &even(y + i * half, y + (i + 1.0) * half, &heights),
+            );
+        }
+    }
+
+    /// (name, mid, mid bold, icon, bar, bar gap) for draw_big at scale k.
+    fn big_fonts(&self, k: f64) -> (Arc<Font>, Arc<Font>, Arc<Font>, i32, f64, f64) {
+        (
+            font(px(30.0 * k) as f64, &self.name_weight),
+            regular(px(21.0 * k) as f64),
+            bold(px(21.0 * k) as f64),
+            px(32.0 * k),
+            px(14.0 * k) as f64,
+            px(10.0 * k) as f64,
+        )
+    }
+
+    /// Ink heights of draw_big's lines: name (or its taller icon), model, context + bar.
+    fn big_heights(&self, k: f64) -> [f64; 3] {
+        let (name_f, mid_f, _, icon, bar_h, bar_gap) = self.big_fonts(k);
+        let (n0, n1) = ink(&name_f);
+        let (m0, m1) = ink(&mid_f);
+        [
+            (n1 - n0).max(icon as f64),
+            m1 - m0,
+            m1 - m0 + bar_gap + bar_h,
+        ]
+    }
+
+    /// A large name and status, the model and effort, then its context as "60K of 258K",
+    /// the fill % and a bar on a line of its own, the lines' ink starting at `tops`. `k`
+    /// scales it (1: one session).
+    fn draw_big(
+        &self,
+        d: &mut D,
+        st: &State,
+        s: &Session,
+        left: f64,
+        right: f64,
+        k: f64,
+        tops: &[f64],
+    ) {
+        let t = d.t.clone();
+        let (name_f, mid_f, mid_b, icon, bar_h, bar_gap) = self.big_fonts(k);
+        let (n0, n1) = ink(&name_f);
+        let (m0, m1) = ink(&mid_f);
+        let line1 = self.big_heights(k)[0];
+        let top = tops[0] + (line1 - (n1 - n0)) / 2.0; // the name's digits, centred in the icon's height
+        // line 1: icon, name, status
+        let ny = top - n0;
+        d.icon(
+            left,
+            px(top + (n1 - n0) / 2.0 - icon as f64 / 2.0) as f64,
+            &s.tool,
+            icon,
+            1.0,
+        );
+        self.status(d, st, right, ny, s, &name_f);
+        let text_x = left + px(44.0 * k) as f64;
+        let name_right = right - self.status_width(st, s, &name_f) - 14.0;
+        let name_color = if self.opts.truthy("context_colors", false) {
+            self.context_color(&t, s)
+        } else {
+            t.text
+        };
+        d.text(
+            text_x,
+            ny,
+            &fit_text(&s.label(), &name_f, name_right - text_x),
+            &name_f,
+            name_color,
+        );
+        // line 2: model, then effort a step brighter
+        let top = tops[1];
+        let model = model_name(s);
+        let effort = effort_text(&s.effort);
+        d.text(text_x, top - m0, model, &mid_f, t.muted);
+        if !effort.is_empty() {
+            d.text(
+                text_x + mid_f.length(&format!("{model} ")),
+                top - m0,
+                effort,
+                &mid_f,
+                t.text,
+            );
+        }
+        // line 3: context used of the window, fill % at the right, the bar under both
+        let top = tops[2];
+        if s.context == 0 {
+            // unknown (agy doesn't report it)
+            d.text(text_x, top - m0, "context —", &mid_f, t.muted);
+            return;
+        }
+        let used = context_text(s.context);
+        d.text(text_x, top - m0, &used, &mid_b, t.text);
+        let of = format!(" of {}", context_text(self.window(s)));
+        d.text(text_x + mid_b.length(&used), top - m0, &of, &mid_f, t.muted);
+        let pct = self.fill(s);
+        d.text_right(right, top - m0, &pct_text(pct), &mid_b, t.text);
+        d.bar(
+            text_x,
+            px(top + (m1 - m0) + bar_gap) as f64,
+            right - text_x,
+            bar_h,
+            pct,
+            Some(t.accent),
+            1.0,
+        );
+    }
+
+    fn draw_list_single(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64) {
+        let t = d.t.clone();
+        let pad = t.pad as f64;
+        let o = &self.opts;
+        let n = st.active.len();
+        if n == 0 && self.sleepy {
+            self.draw_sleeping(d, st, w, h);
+            return;
+        }
+        if o.truthy("grow", false) && (n == 1 || n == 2) {
+            self.draw_hero(
+                d,
+                st,
+                left,
+                y,
+                w,
+                h,
+                if t.margin.is_some() { 0.0 } else { 24.0 },
+            );
+            return;
+        }
+        let detail_slot = if n == 0 {
+            0.0
+        } else {
+            (h - 2.0 * y) / n as f64
+        };
+        let min_slot = if self.detail_rows >= 5 && t.margin.is_some() {
+            48.0
+        } else {
+            60.0
+        };
+        if n > 0 && n as i64 <= self.detail_rows && detail_slot >= min_slot {
+            let k = if n == 3 && detail_slot >= 75.0 {
+                1.15
+            } else {
+                1.0
+            };
+            self.draw_detailed(d, st, left, y, w, h, k);
+            return;
+        }
+        let base_h = o.int("row_height", 28);
+        let mut row_h = base_h as f64;
+        let name_f = font(px(row_h * 0.64) as f64, &self.name_weight);
+        let tok_f = regular(px(row_h * 0.57) as f64);
+        let rows = ((h - 2.0 * y + 6.0) / row_h).floor() as i64;
+        if n == 0 {
+            d.text(
+                left,
+                h / 2.0 - 12.0,
+                "no active agents",
+                &regular(20.0),
+                t.muted,
+            );
+            return;
+        }
+        let cap = o.int("max_rows", rows); // e.g. 5: at most 5 sessions, then "+N more"
+        let shown = if n as i64 <= cap.min(rows) {
+            &st.active[..]
+        } else {
+            head(&st.active, cap.min(rows - 1))
+        };
+        let more_row = (shown.len() < n) as usize;
+        if o.truthy("spread", false) {
+            // rows share out the card's height
+            row_h = row_h.max((h - 2.0 * y + 6.0) / (shown.len() + more_row) as f64);
+        }
+        let mut row_y: Vec<f64> = (0..=shown.len())
+            .map(|i| y + i as f64 * row_h + (row_h - base_h as f64) / 2.0)
+            .collect();
+        if t.margin.is_some() {
+            // first row on the top margin, last on the bottom, even gaps
+            let (n0, n1) = ink(&name_f);
+            let (top_off, bot_off) = (n0.min(2.0), n1.max(24.0)); // the icon (2..24) or the name's digits
+            let count = shown.len() + more_row;
+            row_y = spread(
+                pad,
+                h - pad,
+                &vec![vec![bot_off - top_off]; count],
+                None,
+                2.0,
+                None,
+            )
+            .iter()
+            .map(|g| g[0] as f64 - top_off)
+            .collect();
+            row_y.push(*row_y.last().unwrap());
+        }
+        let status_right = w - pad;
+        let status_w = self.max_status_width(st, shown, &name_f, name_f.length(self.status_text()));
+        let tok_right = status_right - status_w - 12.0;
+        let context = o.truthy("context_bar", false); // context tokens + fill bar mid-row
+        let ctx_w = if context {
+            tok_f.length("999K") + 8.0 + CONTEXT_BAR_W
+        } else {
+            0.0
+        };
+        let tokens = o.truthy("tokens", true); // false: no per-session token column
+        let rings = o.truthy("cache_ring", false);
+        let ring_x = tok_right
+            - if tokens {
+                tok_f.length("99.9M") + 18.0
+            } else {
+                0.0
+            };
+        let name_right = if rings {
+            ring_x - 16.0
+        } else {
+            tok_right - if tokens { tok_f.length("99.9M") } else { 0.0 }
+        } - 10.0;
+        let (ctx_right, name_right) = (
+            name_right,
+            name_right - if context { ctx_w + 12.0 } else { 0.0 },
+        );
+        for (i, s) in shown.iter().enumerate() {
+            let ry = row_y[i];
+            d.icon(left, px(ry + 2.0) as f64, &s.tool, 22, 1.0);
+            self.status(d, st, status_right, ry, s, &name_f);
+            if tokens {
+                d.text_right(
+                    tok_right,
+                    ry + 2.0,
+                    &human_count(s.today as f64),
+                    &tok_f,
+                    t.muted,
+                );
+            }
+            if rings {
+                d.ring(
+                    ring_x,
+                    ry + 12.0,
+                    9.0,
+                    3.0,
+                    s.cache_hit(),
+                    t.cache_color(s.cache_hit()),
+                );
+            }
+            let text_x = left + 30.0;
+            if context {
+                let (y0, y1) = ink(&name_f);
+                let cy = ry + (y0 + y1) / 2.0;
+                if s.context != 0 {
+                    // unknown (agy doesn't report it): no empty bar
+                    d.bar(
+                        ctx_right - CONTEXT_BAR_W,
+                        px(cy - 3.0) as f64,
+                        CONTEXT_BAR_W,
+                        6.0,
+                        self.fill(s),
+                        Some(t.accent),
+                        1.0,
+                    );
+                }
+                let (c0, c1) = ink(&tok_f);
+                d.text_right(
+                    ctx_right - CONTEXT_BAR_W - 8.0,
+                    cy - (c0 + c1) / 2.0,
+                    &context_text(s.context),
+                    &tok_f,
+                    t.muted,
+                );
+            }
+            let name_color = if o.truthy("context_colors", false) {
+                self.context_color(&t, s)
+            } else {
+                t.text
+            };
+            let room = name_right - text_x;
+            d.text(
+                text_x,
+                ry,
+                &fit_text(&s.label(), &name_f, room),
+                &name_f,
+                name_color,
+            );
+        }
+        if shown.len() < n {
+            let mut more = format!("+{} more", n - shown.len());
+            if o.truthy("total", false) {
+                more += &format!(" · {n} agents");
+            }
+            let ry = row_y[shown.len()];
+            d.text(left + 30.0, ry, &more, &name_f, t.muted);
+            if o.truthy("summary", false) {
+                self.draw_summary(d, st, status_right, ry, &name_f);
+            }
+        }
+    }
+
+    /// Right side of the "+N more" row, over all sessions: how many are working (green
+    /// dot), then how many run each tool, e.g. "✳ 5  ⌨ 3  ● 2".
+    fn draw_summary(&self, d: &mut D, st: &State, right: f64, y: f64, f: &Font) {
+        let t = d.t.clone();
+        let now = self.now(st);
+        let working = st
+            .active
+            .iter()
+            .filter(|s| now - s.mtime < self.working_seconds)
+            .count();
+        let mut x = right;
+        if working > 0 {
+            let n = working.to_string();
+            d.text_right(x, y, &n, f, t.text);
+            x -= f.length(&n) + 7.0;
+            d.text_right(x, y, DOT, f, t.green);
+            x -= f.length(DOT) + 16.0;
+        }
+        for tool in ["agy", "codex", "claude"] {
+            let count = st.active.iter().filter(|s| s.tool == tool).count();
+            if count == 0 {
+                continue;
+            }
+            let n = count.to_string();
+            d.text_right(x, y, &n, f, t.text);
+            x -= f.length(&n) + 26.0;
+            d.icon(x, y + 2.0, tool, 20, 1.0);
+            x -= 16.0;
+        }
+    }
+}
+
+/// Tops of lines spread from top to bottom, the same gap at the edges and between.
+fn even(top: f64, bottom: f64, heights: &[f64]) -> Vec<f64> {
+    let gap = (bottom - top - heights.iter().sum::<f64>()) / (heights.len() + 1) as f64;
+    let mut y = top + gap;
+    heights
+        .iter()
+        .map(|hh| {
+            let out = y;
+            y += hh + gap;
+            out
+        })
+        .collect()
+}
+
+impl Widget for Agents {
+    fn kind(&self) -> &'static str {
+        "agents"
+    }
+
+    fn interval(&self) -> f64 {
+        self.interval
+    }
+
+    fn update(&self) {
+        let log = agentlog::shared();
+        log.refresh();
+        let (rate, total_today, cache_hit) = (
+            log.rate(self.rate_minutes),
+            log.total_today(),
+            log.cache_hit(self.rate_minutes),
+        );
+        let active = log.active(self.active_minutes);
+        let mut st = self.state.lock().unwrap();
+        (st.rate, st.total_today, st.cache_hit) = (rate, total_today, cache_hit);
+        if active.len() != 1 {
+            st.solo_since = None;
+        } else if st.solo_since.is_none() {
+            st.solo_since = Some(util::now());
+        }
+        st.active = active;
+    }
+
+    fn frame_interval(&self) -> Option<f64> {
+        self.frame_interval
+    }
+
+    fn next_frame(&self, now: f64) -> f64 {
+        let fi = self.frame_interval.unwrap_or(1.0);
+        let pulse = ((now / fi).floor() + 1.0) * fi;
+        let st = self.state.lock().unwrap();
+        let mut wake = now + 60.0;
+        if (self.sleepy && st.active.is_empty()) || (self.nudging() && st.active.len() == 1) {
+            return pulse;
+        }
+        for s in &st.active {
+            let idle = now - s.mtime;
+            if self.waiting(&st, s) || idle < self.working_seconds {
+                return pulse;
+            }
+            let unit = if idle >= 86400.0 {
+                86400.0
+            } else if idle >= 3600.0 {
+                3600.0
+            } else {
+                60.0
+            };
+            wake = wake.min(s.mtime + ((idle / unit).floor() + 1.0) * unit);
+        }
+        wake
+    }
+
+    fn sample(&self) {
+        let now = crate::sample::now();
+        let mut st = self.state.lock().unwrap();
+        (st.rate, st.total_today, st.cache_hit) = (18_500.0, 3_400_000, Some(96.0));
+        st.preview_now = Some(now);
+        st.active.clear();
+        // one job running 14 min (dot between yellow and red), idle 3 and 22 min (timer
+        // green-yellow and red); contexts span normal -> yellow -> red
+        let sessions: [(&str, &str, f64, f64, i64, i64, i64, Option<i64>); 3] = [
+            (
+                "codex",
+                "turzx-5in-display",
+                20.0,
+                840.0,
+                870_000,
+                97,
+                60_000,
+                Some(258_400),
+            ),
+            (
+                "claude",
+                "landing-page",
+                180.0,
+                600.0,
+                420_000,
+                82,
+                170_000,
+                None,
+            ),
+            ("agy", "docs", 1320.0, 300.0, 0, 0, 97_000, Some(128_000)), // agy: context, but no token counts
+        ];
+        for (tool, name, idle, running, tokens, hit, context, window) in sessions {
+            let mut s = Session::new(tool, PathBuf::from("/sample").join(name));
+            s.cwd = format!("/sample/{name}");
+            s.mtime = now - idle;
+            s.turn_start = s.mtime - running;
+            s.today = tokens;
+            (s.input_total, s.cache_read) = if tokens != 0 {
+                (1000, hit * 10)
+            } else {
+                (0, 0)
+            };
+            (s.context, s.window) = (context, window);
+            s.model = match tool {
+                "codex" => "gpt-6.6-astra",
+                "agy" => "gemini-3.8-flash",
+                _ => "claude-opus-5-5",
+            }
+            .into();
+            s.effort = match name {
+                "turzx-5in-display" => "xhigh",
+                "landing-page" => "medium",
+                _ => "high",
+            }
+            .into();
+            if name == "landing-page" {
+                // a /rename; stopped on a permission prompt: shows the bell
+                s.title = "checkout redesign".into();
+                (s.turn_open, s.pending) = (true, vec![("toolu_1".into(), "Bash".into())]);
+            }
+            st.active.push(s);
+        }
+        let count = std::env::var("TURZX_SAMPLE_AGENTS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|n| *n <= 12)
+            .unwrap_or(3);
+        let examples = st.active.clone();
+        let extra_names = [
+            "backend-refactor",
+            "website-review",
+            "mobile-widget",
+            "forecast-sync",
+            "session-inspector",
+            "batch-jobs",
+            "terminal-bridge",
+            "research-notes",
+            "release-check",
+        ];
+        for i in 3..count {
+            let mut session = examples[i % 3].clone();
+            session.title = extra_names[i - 3].into();
+            session.cwd = format!("/sample/{}", session.title);
+            st.active.push(session);
+        }
+        st.active.truncate(count);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn draw(&self, d: &mut D, w: i32, h: i32) {
+        let y = d.card(w, h, None);
+        let st = self.state.lock().unwrap();
+        let (w, h) = (w as f64, h as f64);
+        if self.opts.is("style", "dense") {
+            self.draw_dense(d, &st, w, h);
+            return;
+        }
+        match self.opts.str("stats") {
+            Some("left") => self.draw_stats_left(d, &st, y, w, h),
+            Some("none") => self.draw_list(d, &st, d.t.pad as f64, y, w, h), // burn/today shown elsewhere (the burn widget)
+            _ => self.draw_stats_top(d, &st, y, w, h),
+        }
+    }
+}

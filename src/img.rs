@@ -1,0 +1,482 @@
+//! Raster images and the handful of Pillow operations the dashboard uses (paste, fill
+//! through a mask, crop, resize, difference bbox), ported so their output matches Pillow
+//! pixel for pixel: the Python renderer is the reference these are tested against.
+
+pub type Rgb = [u8; 3];
+
+/// Pillow's DIV255 rounding: a / 255, rounded, for a in 0..=255*255.
+#[inline]
+pub fn div255(a: u32) -> u8 {
+    let t = a + 128;
+    (((t >> 8) + t) >> 8) as u8
+}
+
+/// Pillow's BLEND: `out` mixed toward `ink` by mask/255.
+#[inline]
+pub fn blend_px(mask: u8, out: u8, ink: u8) -> u8 {
+    div255(out as u32 * (255 - mask as u32) + ink as u32 * mask as u32)
+}
+
+#[inline]
+pub fn muldiv255(a: u32, b: u32) -> u32 {
+    let t = a * b + 128;
+    ((t >> 8) + t) >> 8
+}
+
+/// An 8-bit image with 1 (L), 3 (RGB) or 4 (RGBA) channels, row-major.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub ch: usize,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}x{}x{})", self.w, self.h, self.ch)
+    }
+}
+
+impl Image {
+    pub fn new(w: i32, h: i32, ch: usize, fill: &[u8]) -> Image {
+        let (w, h) = (w.max(0), h.max(0));
+        let mut data = Vec::with_capacity(w as usize * h as usize * ch);
+        for _ in 0..(w as usize * h as usize) {
+            data.extend_from_slice(&fill[..ch]);
+        }
+        Image { w, h, ch, data }
+    }
+
+    pub fn rgb(w: i32, h: i32, c: Rgb) -> Image {
+        Image::new(w, h, 3, &c)
+    }
+
+    pub fn gray(w: i32, h: i32, v: u8) -> Image {
+        Image::new(w, h, 1, &[v])
+    }
+
+    pub fn rgba(w: i32, h: i32, c: [u8; 4]) -> Image {
+        Image::new(w, h, 4, &c)
+    }
+
+    #[inline]
+    pub fn idx(&self, x: i32, y: i32) -> usize {
+        (y as usize * self.w as usize + x as usize) * self.ch
+    }
+
+    /// Pillow crop: pixels outside the image come out zero.
+    pub fn crop(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Image {
+        let mut out = Image::new(x1 - x0, y1 - y0, self.ch, &[0, 0, 0, 0]);
+        for y in 0..out.h {
+            let sy = y + y0;
+            if sy < 0 || sy >= self.h {
+                continue;
+            }
+            let lo = (-x0).max(0);
+            let hi = out.w.min(self.w - x0);
+            if lo >= hi {
+                continue;
+            }
+            let s = self.idx(lo + x0, sy);
+            let d = out.idx(lo, y);
+            let n = (hi - lo) as usize * self.ch;
+            out.data[d..d + n].copy_from_slice(&self.data[s..s + n]);
+        }
+        out
+    }
+
+    /// Clip a paste of a w×h source at (dx, dy): (dx, dy, sx, sy, w, h) or None.
+    fn clip(&self, dx: i32, dy: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32, i32, i32)> {
+        let (mut dx, mut dy, mut w, mut h) = (dx, dy, w, h);
+        let (mut sx, mut sy) = (0, 0);
+        if dx < 0 {
+            w += dx;
+            sx = -dx;
+            dx = 0;
+        }
+        if dx + w > self.w {
+            w = self.w - dx;
+        }
+        if dy < 0 {
+            h += dy;
+            sy = -dy;
+            dy = 0;
+        }
+        if dy + h > self.h {
+            h = self.h - dy;
+        }
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((dx, dy, sx, sy, w, h))
+    }
+
+    /// Image.paste(src, (x, y)): plain copy. Source channels must match (an RGBA source
+    /// pasted onto RGB keeps only its color channels, as Pillow's 4-byte RGB does).
+    pub fn paste(&mut self, src: &Image, x: i32, y: i32) {
+        let Some((dx, dy, sx, sy, w, h)) = self.clip(x, y, src.w, src.h) else {
+            return;
+        };
+        let n = self.ch.min(src.ch);
+        for row in 0..h {
+            for col in 0..w {
+                let d = self.idx(dx + col, dy + row);
+                let s = src.idx(sx + col, sy + row);
+                self.data[d..d + n].copy_from_slice(&src.data[s..s + n]);
+            }
+        }
+    }
+
+    /// Image.paste(src, (x, y), mask): blend through an L mask, or an RGBA mask's alpha.
+    pub fn paste_masked(&mut self, src: &Image, x: i32, y: i32, mask: &Image) {
+        let Some((dx, dy, sx, sy, w, h)) = self.clip(x, y, src.w, src.h) else {
+            return;
+        };
+        let n = self.ch.min(src.ch);
+        let a_off = if mask.ch == 4 { 3 } else { 0 };
+        for row in 0..h {
+            for col in 0..w {
+                let a = mask.data[mask.idx(sx + col, sy + row) + a_off];
+                let d = self.idx(dx + col, dy + row);
+                let s = src.idx(sx + col, sy + row);
+                for c in 0..n {
+                    self.data[d + c] = blend_px(a, self.data[d + c], src.data[s + c]);
+                }
+                if self.ch == 4 && src.ch == 4 {
+                    self.data[d + 3] = blend_px(a, self.data[d + 3], src.data[s + 3]);
+                }
+            }
+        }
+    }
+
+    /// Image.paste(color, (x, y), mask) for an L mask: ImagingFill2 / fill_mask_L.
+    pub fn fill_masked(&mut self, ink: &[u8], x: i32, y: i32, mask: &Image) {
+        // ImagingFill2 clips like paste but bails early on fully negative offsets
+        if x < 0 && mask.w + x <= 0 || y < 0 && mask.h + y <= 0 {
+            return;
+        }
+        let Some((dx, dy, sx, sy, w, h)) = self.clip(x, y, mask.w, mask.h) else {
+            return;
+        };
+        let alpha_channel = self.ch == 4;
+        for row in 0..h {
+            for col in 0..w {
+                let m = mask.data[mask.idx(sx + col, sy + row)];
+                let d = self.idx(dx + col, dy + row);
+                if self.ch == 1 {
+                    self.data[d] = blend_px(m, self.data[d], ink[0]);
+                    continue;
+                }
+                let out_a = if alpha_channel { self.data[d + 3] } else { 0 };
+                for c in 0..self.ch {
+                    let mut cm = m;
+                    if alpha_channel && c != 3 && cm != 0 {
+                        // 255 - (255 - m) * (1 - (255 - a) / 255), in integers
+                        let k = 1 - (255 - out_a as i32) / 255;
+                        cm = (255 - (255 - cm as i32) * k) as u8;
+                    }
+                    self.data[d + c] = blend_px(cm, self.data[d + c], ink[c]);
+                }
+            }
+        }
+    }
+
+    /// Image.paste(color, box): fill a rectangle (x0, y0, x1, y1) exclusive.
+    pub fn fill_rect(&mut self, ink: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) {
+        let Some((dx, dy, _, _, w, h)) = self.clip(x0, y0, x1 - x0, y1 - y0) else {
+            return;
+        };
+        for row in dy..dy + h {
+            for col in dx..dx + w {
+                let d = self.idx(col, row);
+                self.data[d..d + self.ch].copy_from_slice(&ink[..self.ch]);
+            }
+        }
+    }
+
+    /// Bounding box (x0, y0, x1, y1) of the pixels that differ from `other`, or None.
+    pub fn diff_bbox(&self, other: &Image) -> Option<(i32, i32, i32, i32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
+        for y in 0..self.h {
+            let row = y as usize * self.w as usize * self.ch;
+            let len = self.w as usize * self.ch;
+            let a = &self.data[row..row + len];
+            let b = &other.data[row..row + len];
+            if a == b {
+                continue;
+            }
+            for x in 0..self.w {
+                let i = x as usize * self.ch;
+                if a[i..i + self.ch] != b[i..i + self.ch] {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x + 1);
+                }
+            }
+            y0 = y0.min(y);
+            y1 = y1.max(y + 1);
+        }
+        (x1 > x0).then_some((x0, y0, x1, y1))
+    }
+
+    /// Nearest-neighbour upscale by an integer factor (Pillow NEAREST for exact multiples).
+    pub fn upscale(&self, k: i32) -> Image {
+        let mut out = Image::new(self.w * k, self.h * k, self.ch, &[0, 0, 0, 0]);
+        for y in 0..out.h {
+            for x in 0..out.w {
+                let s = self.idx(x / k, y / k);
+                let d = out.idx(x, y);
+                out.data[d..d + self.ch].copy_from_slice(&self.data[s..s + self.ch]);
+            }
+        }
+        out
+    }
+
+    pub fn resize(&self, w: i32, h: i32, filter: Filter) -> Image {
+        if self.ch == 4 {
+            // Pillow resizes RGBA premultiplied (RGBa), then converts back
+            let pre = self.map_rgba(|p| {
+                let a = p[3] as u32;
+                [
+                    muldiv255(p[0] as u32, a) as u8,
+                    muldiv255(p[1] as u32, a) as u8,
+                    muldiv255(p[2] as u32, a) as u8,
+                    p[3],
+                ]
+            });
+            let out = resample(&pre, w, h, filter);
+            return out.map_rgba(|p| {
+                let a = p[3] as u32;
+                if a == 255 || a == 0 {
+                    p
+                } else {
+                    let un = |v: u8| ((255 * v as u32) / a).min(255) as u8;
+                    [un(p[0]), un(p[1]), un(p[2]), p[3]]
+                }
+            });
+        }
+        resample(self, w, h, filter)
+    }
+
+    fn map_rgba(&self, f: impl Fn([u8; 4]) -> [u8; 4]) -> Image {
+        let mut out = self.clone();
+        for p in out.data.chunks_exact_mut(4) {
+            let q = f([p[0], p[1], p[2], p[3]]);
+            p.copy_from_slice(&q);
+        }
+        out
+    }
+
+    pub fn rotate180(&self) -> Image {
+        let mut out = self.clone();
+        let n = (self.w * self.h) as usize;
+        for i in 0..n {
+            let j = n - 1 - i;
+            out.data[j * self.ch..(j + 1) * self.ch]
+                .copy_from_slice(&self.data[i * self.ch..(i + 1) * self.ch]);
+        }
+        out
+    }
+
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let file = std::fs::File::create(path)?;
+        let mut enc =
+            png::Encoder::new(std::io::BufWriter::new(file), self.w as u32, self.h as u32);
+        enc.set_color(match self.ch {
+            1 => png::ColorType::Grayscale,
+            3 => png::ColorType::Rgb,
+            _ => png::ColorType::Rgba,
+        });
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(std::io::Error::other)?;
+        writer
+            .write_image_data(&self.data)
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    pub fn load_png(path: &std::path::Path) -> std::io::Result<Image> {
+        let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().map_err(std::io::Error::other)?;
+        let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+        let info = reader.next_frame(&mut buf).map_err(std::io::Error::other)?;
+        buf.truncate(info.buffer_size());
+        let (w, h) = (info.width as i32, info.height as i32);
+        let data: Vec<u8> = match info.color_type {
+            png::ColorType::Rgba => buf,
+            png::ColorType::Rgb => buf
+                .chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            png::ColorType::GrayscaleAlpha => buf
+                .chunks_exact(2)
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect(),
+            png::ColorType::Grayscale => buf.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            png::ColorType::Indexed => {
+                return Err(std::io::Error::other("indexed PNG not expanded"));
+            }
+        };
+        Ok(Image { w, h, ch: 4, data })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    Box,
+    Lanczos,
+}
+
+impl Filter {
+    fn support(self) -> f64 {
+        match self {
+            Filter::Box => 0.5,
+            Filter::Lanczos => 3.0,
+        }
+    }
+
+    fn eval(self, x: f64) -> f64 {
+        match self {
+            Filter::Box => {
+                if x > -0.5 && x <= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Filter::Lanczos => {
+                fn sinc(x: f64) -> f64 {
+                    if x == 0.0 {
+                        return 1.0;
+                    }
+                    let x = x * std::f64::consts::PI;
+                    x.sin() / x
+                }
+                if (-3.0..3.0).contains(&x) {
+                    sinc(x) * sinc(x / 3.0)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+const PRECISION_BITS: i32 = 32 - 8 - 2;
+
+/// Pillow precompute_coeffs + normalize_coeffs_8bpc: (bounds, fixed-point kernels, ksize).
+fn coeffs(in_size: i32, out_size: i32, filter: Filter) -> (Vec<(i32, i32)>, Vec<i32>, usize) {
+    let in0 = 0.0f32;
+    let in1 = in_size as f32;
+    let scale = (in1 - in0) as f64 / out_size as f64;
+    let filterscale = scale.max(1.0);
+    let support = filter.support() * filterscale;
+    let ksize = support.ceil() as usize * 2 + 1;
+    let mut bounds = Vec::with_capacity(out_size as usize);
+    let mut kk = vec![0i32; out_size as usize * ksize];
+    let inv = 1.0 / filterscale;
+    for xx in 0..out_size {
+        let center = in0 as f64 + (xx as f64 + 0.5) * scale;
+        let mut xmin = (center - support + 0.5) as i32;
+        if xmin < 0 {
+            xmin = 0;
+        }
+        let mut xmax = (center + support + 0.5) as i32;
+        if xmax > in_size {
+            xmax = in_size;
+        }
+        xmax -= xmin;
+        let mut k = vec![0f64; ksize];
+        let mut ww = 0.0;
+        for x in 0..xmax as usize {
+            let w = filter.eval((x as f64 + xmin as f64 - center + 0.5) * inv);
+            k[x] = w;
+            ww += w;
+        }
+        if ww != 0.0 {
+            for v in k.iter_mut().take(xmax as usize) {
+                *v /= ww;
+            }
+        }
+        for (i, v) in k.iter().enumerate() {
+            let scaled = v * (1 << PRECISION_BITS) as f64;
+            kk[xx as usize * ksize + i] = if *v < 0.0 {
+                (-0.5 + scaled) as i32
+            } else {
+                (0.5 + scaled) as i32
+            };
+        }
+        bounds.push((xmin, xmax));
+    }
+    (bounds, kk, ksize)
+}
+
+#[inline]
+fn clip8(v: i32) -> u8 {
+    (v >> PRECISION_BITS).clamp(0, 255) as u8
+}
+
+/// Pillow ImagingResample (two passes: horizontal, then vertical).
+fn resample(src: &Image, w: i32, h: i32, filter: Filter) -> Image {
+    if w == src.w && h == src.h {
+        return src.clone();
+    }
+    let ch = src.ch;
+    let (vb, vk, vks) = coeffs(src.h, h, filter);
+    let ybox_first = vb[0].0;
+    let ybox_last = vb[h as usize - 1].0 + vb[h as usize - 1].1;
+    let mut cur;
+    let mut vbounds = vb.clone();
+    let need_h = w != src.w;
+    let need_v = h != src.h;
+    if need_h {
+        let (hb, hk, hks) = coeffs(src.w, w, filter);
+        for b in vbounds.iter_mut() {
+            b.0 -= ybox_first;
+        }
+        let rows = ybox_last - ybox_first;
+        let mut tmp = Image::new(w, rows, ch, &[0, 0, 0, 0]);
+        for yy in 0..rows {
+            for xx in 0..w {
+                let (xmin, xmax) = hb[xx as usize];
+                let k = &hk[xx as usize * hks..];
+                for c in 0..ch {
+                    let mut ss = 1i32 << (PRECISION_BITS - 1);
+                    for x in 0..xmax {
+                        ss = ss.wrapping_add(
+                            src.data[src.idx(x + xmin, yy + ybox_first) + c] as i32 * k[x as usize],
+                        );
+                    }
+                    let d = tmp.idx(xx, yy);
+                    tmp.data[d + c] = clip8(ss);
+                }
+            }
+        }
+        cur = tmp;
+    } else {
+        cur = src.clone();
+    }
+    if need_v {
+        let mut out = Image::new(cur.w, h, ch, &[0, 0, 0, 0]);
+        for yy in 0..h {
+            let (ymin, ymax) = vbounds[yy as usize];
+            let k = &vk[yy as usize * vks..];
+            for xx in 0..cur.w {
+                for c in 0..ch {
+                    let mut ss = 1i32 << (PRECISION_BITS - 1);
+                    for y in 0..ymax {
+                        ss = ss.wrapping_add(
+                            cur.data[cur.idx(xx, y + ymin) + c] as i32 * k[y as usize],
+                        );
+                    }
+                    let d = out.idx(xx, yy);
+                    out.data[d + c] = clip8(ss);
+                }
+            }
+        }
+        cur = out;
+    }
+    cur
+}

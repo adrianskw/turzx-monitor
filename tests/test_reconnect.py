@@ -25,8 +25,66 @@ class DisplayConnectionTests(unittest.TestCase):
             TurzxDisplay(port="/dev/test")
         serial.return_value.close.assert_called_once_with()
 
+    def test_partial_update_status_requests_full_frame(self):
+        display = TurzxDisplay.__new__(TurzxDisplay)
+        display.serial = Mock()
+        display.serial.read.return_value = b"needReSend:1|renderCnt:0"
+        display.flip = False
+        display.rom = 88
+        display._count = 0
+        display.needs_full = False
+
+        display.show_region(Image.new("RGB", (2, 1)), 0, 0)
+        self.assertTrue(display.needs_full)
+        display.show_full(Image.new("RGB", display.size))
+        self.assertFalse(display.needs_full)
+
+    def test_disconnected_status_read_propagates(self):
+        display = TurzxDisplay.__new__(TurzxDisplay)
+        display.serial = Mock()
+        display.serial.read.side_effect = OSError("device disconnected")
+        display.flip = False
+        display.rom = 88
+        display._count = 0
+        display.needs_full = False
+
+        with self.assertRaisesRegex(OSError, "device disconnected"):
+            display.show_region(Image.new("RGB", (2, 1)), 0, 0)
+
 
 class ReconnectTests(unittest.TestCase):
+    def test_dropped_partial_update_resends_composed_canvas(self):
+        class ColorWidget(Widget):
+            def draw(self, draw, width, height):
+                draw.rectangle((0, 0, width - 1, height - 1), fill=self.color)
+
+        widget = ColorWidget()
+        widget.color = (255, 0, 0)
+        slot = Slot(widget, (0, 0, 10, 10), ready=True)
+        app = App({}, [slot], None)
+        display = app.display = Mock(size=(800, 480), needs_full=False)
+        try:
+            app.repaint()
+            display.reset_mock()
+            widget.color = (0, 255, 0)
+            slot.dirty = True
+
+            def drop_update(*_):
+                display.needs_full = True
+
+            def accept_full(*_):
+                display.needs_full = False
+
+            display.show_region.side_effect = drop_update
+            display.show_full.side_effect = accept_full
+            app.flush()
+
+            display.show_region.assert_called_once()
+            display.show_full.assert_called_once()
+            self.assertEqual(display.show_full.call_args.args[0].getpixel((5, 5)), (0, 255, 0))
+        finally:
+            app.pool.shutdown(wait=True)
+
     def test_shutdown_during_retry_sleep_stops_reconnect(self):
         app = App({}, [], None)
         display = app.display = Mock()

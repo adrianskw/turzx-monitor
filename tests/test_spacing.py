@@ -62,5 +62,12 @@ class MarginTests(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
 
 
+class FontScaleTests(unittest.TestCase):
+    def test_rejects_scales_that_could_break_rendering(self):
+        for bad in (0, -1, 4.1, float("inf"), float("nan"), True):
+            with self.assertRaises(ValueError):
+                t.use_font(scale=bad)
+
+
 if __name__ == "__main__":
     unittest.main()

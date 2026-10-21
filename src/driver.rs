@@ -1,0 +1,646 @@
+//! Output sinks: the Turzx 5" serial display (rev C protocol) and a PNG preview.
+//!
+//! Protocol reference: turing-smart-screen-python, library/lcd/lcd_comm_rev_c.py.
+//! The 5" panel's native framebuffer is 800x480 landscape, row-major.
+
+use std::ffi::CString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::img::Image;
+use crate::log;
+
+pub const WIDTH: i32 = 800;
+pub const HEIGHT: i32 = 480;
+const PACKET: usize = 250; // every message is padded to a multiple of this
+
+const HELLO: &[u8] = &[
+    0x01, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xC5, 0xD3,
+];
+const OPTIONS: &[u8] = &[
+    0x7D, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x2D,
+];
+const SET_BRIGHTNESS: &[u8] = &[0x7B, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+const STOP_VIDEO: &[u8] = &[0x79, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01];
+const STOP_MEDIA: &[u8] = &[0x96, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01];
+const QUERY_STATUS: &[u8] = &[0xCF, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01];
+const PRE_UPDATE_BITMAP: &[u8] = &[0x86, 0xEF, 0x69, 0x00, 0x00, 0x00, 0x01];
+const START_DISPLAY_BITMAP: &[u8] = &[0x2C];
+const DISPLAY_BITMAP_5INCH: &[u8] = &[0xC8, 0xEF, 0x69, 0x00, 0x17, 0x70];
+const UPDATE_BITMAP: &[u8] = &[0xCC, 0xEF, 0x69, 0x00];
+
+const AWAKE_SERIAL: &str = "20080411";
+const AWAKE_IDS: [(u16, u16); 3] = [(0x1D6B, 0x0106), (0x1D6B, 0x0121), (0x0525, 0xA4A7)];
+const SLEEP_SERIAL: &str = "CT21INCH";
+const SLEEP_IDS: [(u16, u16); 1] = [(0x1A86, 0xCA21)];
+
+pub trait Display {
+    fn show_full(&mut self, image: &Image) -> io::Result<()>;
+    fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()>;
+    fn set_brightness(&mut self, percent: i64) -> io::Result<()>;
+    /// Set when the screen dropped a partial update: the caller must push a full frame.
+    fn needs_full(&self) -> bool {
+        false
+    }
+}
+
+/// Insert a 0x00 after every 249 bytes, as the firmware expects.
+fn chunk_join(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 249 + 1);
+    for (i, chunk) in data.chunks(249).enumerate() {
+        if i > 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+fn pixels(image: &Image, bgra: bool) -> Vec<u8> {
+    let n = (image.w * image.h) as usize;
+    let mut out = Vec::with_capacity(n * if bgra { 4 } else { 3 });
+    for p in image.data.chunks_exact(image.ch) {
+        out.extend_from_slice(&[p[2], p[1], p[0]]);
+        if bgra {
+            out.push(if image.ch == 4 { p[3] } else { 255 });
+        }
+    }
+    out
+}
+
+// ---- port discovery (what pyserial's comports() reads from sysfs) ----
+
+struct Port {
+    device: String,
+    serial: Option<String>,
+    ids: Option<(u16, u16)>,
+}
+
+fn read_trim(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn comports() -> Vec<Port> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/tty") else {
+        return out;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    for name in names {
+        if !(name.starts_with("ttyACM") || name.starts_with("ttyUSB")) {
+            continue;
+        }
+        let Ok(dev) = std::fs::canonicalize(format!("/sys/class/tty/{name}/device")) else {
+            continue;
+        };
+        // the USB device is the nearest ancestor with an idVendor
+        let mut usb: Option<PathBuf> = None;
+        let mut p = dev.as_path();
+        for _ in 0..4 {
+            if p.join("idVendor").exists() {
+                usb = Some(p.to_path_buf());
+                break;
+            }
+            match p.parent() {
+                Some(parent) => p = parent,
+                None => break,
+            }
+        }
+        let (serial, ids) = match &usb {
+            Some(u) => {
+                let hex =
+                    |f: &str| read_trim(&u.join(f)).and_then(|s| u16::from_str_radix(&s, 16).ok());
+                let ids = match (hex("idVendor"), hex("idProduct")) {
+                    (Some(v), Some(p)) => Some((v, p)),
+                    _ => None,
+                };
+                (read_trim(&u.join("serial")), ids)
+            }
+            None => (None, None),
+        };
+        out.push(Port {
+            device: format!("/dev/{name}"),
+            serial,
+            ids,
+        });
+    }
+    out
+}
+
+fn find_port() -> Option<String> {
+    comports()
+        .into_iter()
+        .find(|p| {
+            p.serial.as_deref() == Some(AWAKE_SERIAL)
+                || p.ids.is_some_and(|i| AWAKE_IDS.contains(&i))
+        })
+        .map(|p| p.device)
+}
+
+fn find_sleep_port() -> Option<String> {
+    comports()
+        .into_iter()
+        .find(|p| {
+            p.serial.as_deref() == Some(SLEEP_SERIAL)
+                || p.ids.is_some_and(|i| SLEEP_IDS.contains(&i))
+        })
+        .map(|p| p.device)
+}
+
+/// Opening a sleeping device's port makes it re-enumerate as the awake device.
+fn wake(port: &str, retries: u32) -> Option<String> {
+    for _ in 0..retries {
+        let _ = Serial::open(port);
+        if let Some(awake) = find_port() {
+            std::thread::sleep(Duration::from_secs(1));
+            return Some(awake);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+// ---- a raw serial port: 115200 8N1, RTS/CTS, 1 s read timeout, 10 s write timeout ----
+
+struct Serial {
+    fd: libc::c_int,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+impl Serial {
+    fn open(path: &str) -> io::Result<Serial> {
+        let c = CString::new(path).map_err(io::Error::other)?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let s = Serial { fd };
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut tio);
+            tio.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CRTSCTS;
+            tio.c_cflag &= !(libc::CSTOPB | libc::PARENB);
+            tio.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = 0;
+            libc::cfsetispeed(&mut tio, libc::B115200);
+            libc::cfsetospeed(&mut tio, libc::B115200);
+            if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(s)
+    }
+
+    fn wait(&self, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events,
+                revents: 0,
+            };
+            let r = unsafe {
+                libc::poll(
+                    &mut pfd,
+                    1,
+                    left.as_millis().max(1).min(i32::MAX as u128) as i32,
+                )
+            };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if r == 0 {
+                return Ok(false);
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                && pfd.revents & events == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "serial device disconnected",
+                ));
+            }
+            return Ok(true);
+        }
+    }
+
+    fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !data.is_empty() {
+            if !self.wait(libc::POLLOUT, deadline)? {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout"));
+            }
+            let n = unsafe { libc::write(self.fd, data.as_ptr().cast(), data.len()) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    continue;
+                }
+                return Err(e);
+            }
+            data = &data[n as usize..];
+        }
+        Ok(())
+    }
+
+    /// Up to n bytes, waiting at most a second in all (pyserial read with timeout=1).
+    fn read(&self, n: usize) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut out = Vec::with_capacity(n);
+        let mut buf = vec![0u8; n];
+        while out.len() < n {
+            if !self.wait(libc::POLLIN, deadline)? {
+                break;
+            }
+            let r = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), n - out.len()) };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    continue;
+                }
+                return Err(e);
+            }
+            if r == 0 {
+                // readable but nothing to read: the device went away
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "device reports readiness to read but returned no data",
+                ));
+            }
+            out.extend_from_slice(&buf[..r as usize]);
+        }
+        Ok(out)
+    }
+
+    fn reset_input(&self) {
+        unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) };
+    }
+}
+
+pub struct TurzxDisplay {
+    serial: Serial,
+    flip: bool,
+    count: u32,
+    rom: i64,
+    needs_full: bool,
+}
+
+impl TurzxDisplay {
+    pub fn open(port: &str, brightness: i64, flip: bool) -> io::Result<TurzxDisplay> {
+        let mut port = port.to_string();
+        if port == "auto" {
+            let mut found = find_port();
+            if found.is_none() {
+                if let Some(sleep_port) = find_sleep_port() {
+                    log::info(&format!("waking sleeping display on {sleep_port}"));
+                    found = wake(&sleep_port, 15);
+                }
+            }
+            port = found.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Turzx display not found (is it plugged in?)",
+                )
+            })?;
+        }
+        let serial = Serial::open(&port)?;
+        log::info(&format!("opened {port}"));
+        let mut d = TurzxDisplay {
+            serial,
+            flip,
+            count: 0,
+            rom: 87,
+            needs_full: false,
+        };
+        d.hello()?;
+        d.send(STOP_VIDEO, &[], 0, None)?;
+        d.send(STOP_MEDIA, &[], 0, Some(1024))?;
+        d.set_brightness(brightness)?;
+        // start mode default, no hardware flip (we rotate in software), sleep interval off
+        d.send(OPTIONS, &[0, 0, 0, 0], 0, None)?;
+        Ok(d)
+    }
+
+    fn send(
+        &mut self,
+        cmd: &[u8],
+        payload: &[u8],
+        pad: u8,
+        read: Option<usize>,
+    ) -> io::Result<Vec<u8>> {
+        let mut msg = Vec::with_capacity(cmd.len() + payload.len() + PACKET);
+        msg.extend_from_slice(cmd);
+        msg.extend_from_slice(payload);
+        if msg.len() % PACKET != 0 {
+            msg.resize(msg.len().div_ceil(PACKET) * PACKET, pad);
+        }
+        self.serial.write_all(&msg)?;
+        match read {
+            Some(n) => self.serial.read(n),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn hello(&mut self) -> io::Result<()> {
+        self.serial.reset_input();
+        let mut ident = None;
+        for _ in 0..10 {
+            let raw = self.send(HELLO, &[], 0, Some(23))?;
+            let text: String = String::from_utf8_lossy(&raw)
+                .chars()
+                .filter(|c| {
+                    c.is_ascii() && (c.is_ascii_graphic() || " \t\n\r\x0b\x0c".contains(*c))
+                })
+                .collect();
+            self.serial.reset_input();
+            if text.starts_with("chs_") {
+                ident = Some(text);
+                break;
+            }
+            log::warning(&format!("unexpected hello response {text:?}, retrying"));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let ident = ident.ok_or_else(|| io::Error::other("display did not answer HELLO"))?;
+        self.rom = ident
+            .split('.')
+            .nth(2)
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(87);
+        if !(80..=100).contains(&self.rom) {
+            self.rom = 87;
+        }
+        log::info(&format!("display id {ident:?}, rom {}", self.rom));
+        Ok(())
+    }
+}
+
+impl Display for TurzxDisplay {
+    fn set_brightness(&mut self, percent: i64) -> io::Result<()> {
+        let percent = percent.clamp(0, 100);
+        self.send(
+            SET_BRIGHTNESS,
+            &[(percent as f64 / 100.0 * 255.0) as u8],
+            0,
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn show_full(&mut self, image: &Image) -> io::Result<()> {
+        assert!(image.w == WIDTH && image.h == HEIGHT);
+        let rotated;
+        let image = if self.flip {
+            rotated = image.rotate180();
+            &rotated
+        } else {
+            image
+        };
+        let data = pixels(image, true);
+        self.send(PRE_UPDATE_BITMAP, &[], 0, None)?;
+        self.send(START_DISPLAY_BITMAP, &[], 0x2C, None)?;
+        self.send(
+            DISPLAY_BITMAP_5INCH,
+            &((480 * 480 / 64) as u16).to_be_bytes(),
+            0,
+            None,
+        )?;
+        self.send(&[], &chunk_join(&data), 0, Some(1024))?;
+        self.send(QUERY_STATUS, &[], 0, Some(1024))?;
+        self.count = 0;
+        self.needs_full = false;
+        Ok(())
+    }
+
+    fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()> {
+        let (w, h) = (image.w, image.h);
+        let rotated;
+        let (image, x, y) = if self.flip {
+            rotated = image.rotate180();
+            (&rotated, WIDTH - x - w, HEIGHT - y - h)
+        } else {
+            (image, x, y)
+        };
+        let bgra = self.rom > 88;
+        let data = pixels(image, bgra);
+        let stride = w as usize * if bgra { 4 } else { 3 };
+        let mut body = Vec::with_capacity(h as usize * (stride + 5));
+        for row in 0..h {
+            let at = ((y + row) * WIDTH + x) as u32;
+            body.extend_from_slice(&at.to_be_bytes()[1..]);
+            body.extend_from_slice(&(w as u16).to_be_bytes());
+            body.extend_from_slice(&data[row as usize * stride..(row as usize + 1) * stride]);
+        }
+        let mut header = UPDATE_BITMAP.to_vec();
+        header.extend_from_slice(&((body.len() + 2) as u32).to_be_bytes()[1..]);
+        header.extend_from_slice(&[0, 0, 0]);
+        header.extend_from_slice(&self.count.to_be_bytes());
+        if body.len() > PACKET {
+            body = chunk_join(&body);
+        }
+        body.extend_from_slice(&[0xEF, 0x69]);
+        self.send(&[], &header, 0, None)?;
+        self.send(&[], &body, 0, None)?;
+        let raw = self.send(QUERY_STATUS, &[], 0, Some(1024))?;
+        let end = raw.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+        let status = String::from_utf8_lossy(&raw[..end]).to_string();
+        log::debug(&format!(
+            "region {w}x{h}@{x},{y} count={} status={status:?}",
+            self.count
+        ));
+        self.count = self.count.wrapping_add(1);
+        if !status.starts_with("needReSend:0") {
+            log::warning(&format!(
+                "screen dropped an update (status {status:?}); will resend full frame"
+            ));
+            self.needs_full = true;
+        }
+        Ok(())
+    }
+
+    fn needs_full(&self) -> bool {
+        self.needs_full
+    }
+}
+
+/// Renders to a PNG instead of hardware, for designing layouts.
+pub struct PreviewDisplay {
+    path: PathBuf,
+    frame: Image,
+}
+
+impl PreviewDisplay {
+    pub fn new(path: &str) -> PreviewDisplay {
+        PreviewDisplay {
+            path: PathBuf::from(path),
+            frame: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
+        }
+    }
+}
+
+impl Display for PreviewDisplay {
+    fn show_full(&mut self, image: &Image) -> io::Result<()> {
+        self.frame = image.clone();
+        self.frame.save_png(&self.path)
+    }
+
+    fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()> {
+        self.frame.paste(image, x, y);
+        self.frame.save_png(&self.path)
+    }
+
+    fn set_brightness(&mut self, _percent: i64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    fn fake_display() -> (TurzxDisplay, File) {
+        let (mut master, mut slave) = (0, 0);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut settings), 0);
+            libc::cfmakeraw(&mut settings);
+            assert_eq!(libc::tcsetattr(slave, libc::TCSANOW, &settings), 0);
+        }
+        (
+            TurzxDisplay {
+                serial: Serial { fd: slave },
+                flip: false,
+                count: 0,
+                rom: 88,
+                needs_full: false,
+            },
+            unsafe { File::from_raw_fd(master) },
+        )
+    }
+
+    #[test]
+    fn disconnected_read_reports_error_without_waiting_for_timeout() {
+        let (display, peer) = fake_display();
+        drop(peer);
+        assert_eq!(
+            display.serial.read(23).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn dropped_partial_update_requests_full_frame() {
+        let (mut display, mut peer) = fake_display();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let mut packet = [0u8; PACKET];
+            for _ in 0..3 {
+                peer.read_exact(&mut packet).unwrap();
+            }
+            let mut response = [0u8; 1024];
+            response[..24].copy_from_slice(b"needReSend:1|renderCnt:0");
+            peer.write_all(&response).unwrap();
+            wait.recv().unwrap();
+        });
+        let result = display.show_region(&Image::rgb(2, 1, [20, 30, 40]), 0, 0);
+        done.send(()).unwrap();
+        responder.join().unwrap();
+        result.unwrap();
+        assert!(display.needs_full());
+    }
+
+    #[test]
+    fn accepted_partial_update_does_not_request_full_frame() {
+        let (mut display, mut peer) = fake_display();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let mut packet = [0u8; PACKET];
+            for _ in 0..3 {
+                peer.read_exact(&mut packet).unwrap();
+            }
+            let mut response = [0u8; 1024];
+            response[..24].copy_from_slice(b"needReSend:0|renderCnt:1");
+            peer.write_all(&response).unwrap();
+            wait.recv().unwrap();
+        });
+        let result = display.show_region(&Image::rgb(2, 1, [20, 30, 40]), 0, 0);
+        done.send(()).unwrap();
+        responder.join().unwrap();
+        result.unwrap();
+        assert!(!display.needs_full());
+    }
+
+    #[test]
+    fn successful_full_frame_clears_resend_request() {
+        let (mut display, mut peer) = fake_display();
+        display.needs_full = true;
+        let image = Image::rgb(WIDTH, HEIGHT, [20, 30, 40]);
+        let bytes = (WIDTH * HEIGHT * 4) as usize;
+        let joined = bytes + (bytes - 1) / 249;
+        let payload_len = joined.div_ceil(PACKET) * PACKET;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let mut data = vec![0u8; 3 * PACKET + payload_len];
+            peer.read_exact(&mut data).unwrap();
+            peer.write_all(&[0; 1024]).unwrap();
+            let mut status = [0u8; PACKET];
+            peer.read_exact(&mut status).unwrap();
+            peer.write_all(&[0; 1024]).unwrap();
+            wait.recv().unwrap();
+        });
+        let result = display.show_full(&image);
+        done.send(()).unwrap();
+        responder.join().unwrap();
+        result.unwrap();
+        assert!(!display.needs_full());
+        assert_eq!(display.count, 0);
+    }
+}

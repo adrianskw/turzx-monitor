@@ -1,0 +1,1343 @@
+//! Token accounting from local Claude Code / Codex session logs, shared by widgets.
+//!
+//! Claude Code: ~/.claude/projects/<project>/<session>.jsonl, one entry per message;
+//! assistant entries carry message.usage.
+//! Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl; session_meta has the cwd,
+//! event_msg/token_count entries carry last_token_usage.
+//! Antigravity: ~/.gemini/antigravity-cli/conversations/<id>.db, one SQLite file per
+//! conversation. A running `agy` holds presence/<id>.lock open (so it's live), the file's
+//! writes give its activity, its process the directory and model, and
+//! annotations/<id>.pbtxt its title. Of the contents, only the newest gen_metadata record is
+//! read, and of it only the context size and window (protobuf fields, see agy_context).
+//!
+//! "Burn" counts fresh tokens: input + output (+ cache writes), excluding cache reads,
+//! which dominate raw totals but are cheap re-reads of the same context.
+//!
+//! "Cache hit" is the share of input tokens served from the prompt cache:
+//! cache reads / all input (fresh input + cache writes + cache reads).
+//!
+//! One tracker (`shared()`) is used by every widget, so each log is parsed once no matter
+//! how many widgets show token data.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde_json::{Map, Value};
+
+use crate::util::{local_ts, now};
+
+pub const MAX_RATE_MINUTES: f64 = 1440.0;
+const LIVE_GRACE: f64 = 60.0; // seconds a session with no live process stays listed (a run just ending)
+const EVENT_SECONDS: f64 = MAX_RATE_MINUTES * 60.0;
+const FINGERPRINT_BYTES: u64 = 256;
+const INTERRUPTED: &str = "[Request interrupted by user";
+const CLEAR: &str = "<command-name>/clear</command-name>";
+const CLEAR_SLACK: f64 = 10.0; // seconds between /clear and the replaced log's last write
+const AGY_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"]; // model id suffixes
+const QUIET_SECONDS: f64 = 60.0; // agy: a write after this long without one starts a new job
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+fn claude_dir() -> PathBuf {
+    home().join(".claude/projects")
+}
+fn codex_dir() -> PathBuf {
+    home().join(".codex/sessions")
+}
+fn codex_index() -> PathBuf {
+    home().join(".codex/session_index.jsonl") // {"id", "thread_name"} per named thread
+}
+fn claude_registry() -> PathBuf {
+    home().join(".claude/sessions") // <pid>.json per running Claude Code: pid, sessionId
+}
+fn agy_dir() -> PathBuf {
+    home().join(".gemini/antigravity-cli")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    pub tool: String,
+    pub path: PathBuf,
+    offset: u64,
+    identity: Option<(u64, u64)>,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    head: Vec<u8>, // first committed bytes, to detect same-inode rewrites
+    tail: Vec<u8>, // last committed bytes, to detect a rewritten log of equal size
+    pub cwd: String,
+    pub mtime: f64, // last activity: the newest prompt, reply or tool record (else file mtime)
+    pub file_mtime: f64, // last write of any kind, housekeeping included
+    activity: f64,
+    pub today: i64,          // fresh tokens since local midnight
+    pub cache_read: i64,     // input tokens served from cache, today
+    pub input_total: i64,    // all input tokens (fresh + cache writes + cache reads), today
+    pub context: i64,        // current context size: all input tokens of the latest turn
+    pub window: Option<i64>, // context window, when the log states it (Codex)
+    pub turn_start: f64,     // when the latest prompt was sent: the running job's start
+    pub model: String,
+    pub effort: String,
+    pub title: String, // name given with /rename (Claude custom-title, Codex thread name)
+    pub turn_open: bool,
+    pub pending: Vec<(String, String)>, // tool calls with no result yet: call id -> tool name
+    codex_totals: Option<(i64, i64, i64)>,
+    cleared_at: Option<f64>, // Claude: when /clear started this log (replacing another)
+    subagent: bool,          // Codex: a thread spawned by another (e.g. a guardian review)
+    agy_context: Option<(i64, Option<i64>)>,
+}
+
+impl Session {
+    pub fn new(tool: &str, path: PathBuf) -> Session {
+        Session {
+            tool: tool.into(),
+            path,
+            ..Default::default()
+        }
+    }
+
+    /// The session's name: its /rename title, else its working directory's name.
+    pub fn label(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        let name = Path::new(&self.cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() { "?".into() } else { name }
+    }
+
+    pub fn cache_hit(&self) -> Option<f64> {
+        (self.input_total != 0).then(|| 100.0 * self.cache_read as f64 / self.input_total as f64)
+    }
+
+    fn pending_set(&mut self, id: String, name: String) {
+        match self.pending.iter_mut().find(|(k, _)| *k == id) {
+            Some(slot) => slot.1 = name,
+            None => self.pending.push((id, name)),
+        }
+    }
+
+    fn pending_pop(&mut self, id: &str) {
+        self.pending.retain(|(k, _)| k != id);
+    }
+
+    fn stem(&self) -> String {
+        self.path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+}
+
+// ---- reading log entries (Python dict semantics) ----
+
+/// A malformed record: skipped, like the Python version's caught exceptions.
+struct Skip;
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
+
+/// `x or {}` followed by `.get`: falsy is an empty dict, a truthy non-dict is an error.
+fn dict(v: Option<&Value>) -> Result<&Map<String, Value>, Skip> {
+    match v {
+        Some(Value::Object(o)) => Ok(o),
+        v if !truthy(v) => Ok(EMPTY.get_or_init(Map::new)),
+        _ => Err(Skip),
+    }
+}
+
+fn as_dict(v: Option<&Value>) -> Option<&Map<String, Value>> {
+    v.and_then(|v| v.as_object())
+}
+
+/// An int field (missing: 0). Arithmetic on anything else would raise.
+fn int(m: &Map<String, Value>, k: &str) -> Result<i64, Skip> {
+    match m.get(k) {
+        None => Ok(0),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .ok_or(Skip),
+        Some(Value::Bool(b)) => Ok(*b as i64),
+        Some(_) => Err(Skip),
+    }
+}
+
+fn type_is(m: &Map<String, Value>, k: &str, value: &str) -> bool {
+    m.get(k).and_then(|v| v.as_str()) == Some(value)
+}
+
+/// Python str() of a JSON value.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        other => other.to_string(),
+    }
+}
+
+/// str(x or "")
+fn str_or_empty(v: Option<&Value>) -> String {
+    if truthy(v) {
+        py_str(v.unwrap())
+    } else {
+        String::new()
+    }
+}
+
+/// ISO 8601 timestamp to unix time; one without a zone is local time.
+fn ts(v: Option<&Value>) -> Result<f64, Skip> {
+    let s = v
+        .and_then(|v| v.as_str())
+        .ok_or(Skip)?
+        .replace('Z', "+00:00");
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&s) {
+        return Ok(t.timestamp() as f64 + t.timestamp_subsec_micros() as f64 / 1e6);
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f%:z"] {
+        if let Ok(t) = chrono::DateTime::parse_from_str(&s, fmt) {
+            return Ok(t.timestamp() as f64 + t.timestamp_subsec_micros() as f64 / 1e6);
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d",
+    ] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(&s, fmt) {
+            return Ok(local_ts(&t));
+        }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(&s, fmt) {
+            return Ok(local_ts(&d.and_hms_opt(0, 0, 0).unwrap()));
+        }
+    }
+    Err(Skip)
+}
+
+/// (fresh, cache_read, input_total) for one log entry; zeros if it has no usage.
+fn tokens(tool: &str, entry: &Map<String, Value>) -> Result<(i64, i64, i64), Skip> {
+    if tool == "claude" {
+        let u = as_dict(entry.get("message")).and_then(|m| m.get("usage"));
+        if !truthy(u) {
+            return Ok((0, 0, 0));
+        }
+        let u = u.unwrap().as_object().ok_or(Skip)?;
+        let (inp, write, read) = (
+            int(u, "input_tokens")?,
+            int(u, "cache_creation_input_tokens")?,
+            int(u, "cache_read_input_tokens")?,
+        );
+        return Ok((
+            inp + int(u, "output_tokens")? + write,
+            read,
+            inp + write + read,
+        ));
+    }
+    let payload = dict(entry.get("payload"))?;
+    if !type_is(payload, "type", "token_count") || !truthy(payload.get("info")) {
+        return Ok((0, 0, 0));
+    }
+    let info = payload.get("info").unwrap().as_object().ok_or(Skip)?;
+    let u = dict(info.get("last_token_usage"))?;
+    let (inp, cached) = (int(u, "input_tokens")?, int(u, "cached_input_tokens")?); // Codex input includes cached
+    Ok((
+        (inp - cached).max(0) + int(u, "output_tokens")?,
+        cached,
+        inp,
+    ))
+}
+
+/// Count the change in Codex's cumulative usage, ignoring repeated reports.
+fn codex_delta(
+    s: &mut Session,
+    entry: &Map<String, Value>,
+    fallback: (i64, i64, i64),
+) -> (i64, i64, i64) {
+    let Ok(payload) = dict(entry.get("payload")) else {
+        return fallback;
+    };
+    let info = if type_is(payload, "type", "token_count") {
+        payload.get("info")
+    } else {
+        None
+    };
+    let Some(total) = as_dict(info).and_then(|i| as_dict(i.get("total_token_usage"))) else {
+        return fallback;
+    };
+    let mut values = [0i64; 3];
+    for (slot, key) in
+        values
+            .iter_mut()
+            .zip(["input_tokens", "cached_input_tokens", "output_tokens"])
+    {
+        match total.get(key).and_then(|v| v.as_i64()) {
+            Some(v) if v >= 0 && !total.get(key).unwrap().is_f64() => *slot = v,
+            _ => return fallback,
+        }
+    }
+    if values[1] > values[0] {
+        return fallback;
+    }
+    let values = (values[0], values[1], values[2]);
+    let previous = s.codex_totals.replace(values);
+    match previous {
+        Some(p) if values.0 >= p.0 && values.1 >= p.1 && values.2 >= p.2 => {
+            let (inp, read, output) = (values.0 - p.0, values.1 - p.1, values.2 - p.2);
+            (inp - read + output, read, inp)
+        }
+        // The first visible report may follow a truncated log; use its per-update usage
+        // instead of attributing the entire historical total to this event.
+        _ => fallback,
+    }
+}
+
+/// (context tokens of this turn, window size if logged); zeros if no usage here.
+fn context(tool: &str, entry: &Map<String, Value>) -> Result<(i64, Option<Value>), Skip> {
+    if tool == "claude" {
+        let u = as_dict(entry.get("message")).and_then(|m| m.get("usage"));
+        if !truthy(u) {
+            return Ok((0, None));
+        }
+        let u = u.unwrap().as_object().ok_or(Skip)?;
+        return Ok((
+            int(u, "input_tokens")?
+                + int(u, "cache_creation_input_tokens")?
+                + int(u, "cache_read_input_tokens")?,
+            None,
+        ));
+    }
+    let payload = dict(entry.get("payload"))?;
+    let info = if type_is(payload, "type", "token_count") {
+        payload.get("info")
+    } else {
+        None
+    };
+    if !truthy(info) {
+        return Ok((0, None));
+    }
+    let info = info.unwrap().as_object().ok_or(Skip)?;
+    Ok((
+        int(dict(info.get("last_token_usage"))?, "input_tokens")?,
+        info.get("model_context_window").cloned(),
+    ))
+}
+
+/// Model id named by this entry, or "": Claude assistant messages, Codex turn_context.
+fn model(tool: &str, entry: &Map<String, Value>) -> Result<String, Skip> {
+    if tool == "codex" {
+        let payload = dict(entry.get("payload"))?;
+        let m = if type_is(entry, "type", "turn_context") {
+            payload.get("model")
+        } else {
+            None
+        };
+        return Ok(m.and_then(|v| v.as_str()).unwrap_or("").into());
+    }
+    let m = match entry.get("message") {
+        Some(Value::Object(msg)) if type_is(entry, "type", "assistant") => {
+            msg.get("model").and_then(|v| v.as_str()).unwrap_or("")
+        }
+        _ => "",
+    };
+    Ok(if m.starts_with('<') {
+        String::new()
+    } else {
+        m.into()
+    })
+}
+
+/// Reasoning effort named by this entry, or "": top-level on Claude assistant entries, in
+/// turn_context for Codex.
+fn effort(tool: &str, entry: &Map<String, Value>) -> Result<String, Skip> {
+    if tool == "codex" {
+        let payload = dict(entry.get("payload"))?;
+        return Ok(if type_is(entry, "type", "turn_context") {
+            str_or_empty(payload.get("effort"))
+        } else {
+            String::new()
+        });
+    }
+    Ok(if type_is(entry, "type", "assistant") {
+        str_or_empty(entry.get("effort"))
+    } else {
+        String::new()
+    })
+}
+
+/// Track whether a turn is open and which tool calls await results, so a session stopped at
+/// a permission prompt or a question can be told apart from one that finished.
+fn turn_update(
+    s: &mut Session,
+    tool: &str,
+    entry: &Map<String, Value>,
+    prompt: bool,
+) -> Result<(), Skip> {
+    let kind = entry.get("type").and_then(|v| v.as_str());
+    if tool == "codex" {
+        let payload = dict(entry.get("payload"))?;
+        let ptype = payload.get("type").and_then(|v| v.as_str());
+        let call_id = || py_str(payload.get("call_id").unwrap_or(&Value::Null));
+        if prompt {
+            (s.turn_open, s.pending) = (true, Vec::new());
+        } else if kind == Some("event_msg")
+            && matches!(ptype, Some("task_complete" | "turn_aborted"))
+        {
+            (s.turn_open, s.pending) = (false, Vec::new());
+        } else if kind == Some("response_item")
+            && matches!(ptype, Some("function_call" | "custom_tool_call"))
+        {
+            s.pending_set(call_id(), str_or_empty(payload.get("name")));
+        } else if kind == Some("response_item")
+            && matches!(
+                ptype,
+                Some("function_call_output" | "custom_tool_call_output")
+            )
+        {
+            s.pending_pop(&call_id());
+        }
+        return Ok(());
+    }
+    if truthy(entry.get("isSidechain")) {
+        return Ok(()); // subagent traffic; the main thread's Task call stays pending meanwhile
+    }
+    let msg = as_dict(entry.get("message"));
+    let content = msg.and_then(|m| m.get("content"));
+    let blocks: Vec<&Map<String, Value>> = match content {
+        Some(Value::Array(a)) => a.iter().filter_map(|c| c.as_object()).collect(),
+        _ => Vec::new(),
+    };
+    let text = match content {
+        Some(Value::String(s)) => s.clone(),
+        _ => blocks
+            .iter()
+            .map(|c| py_str(c.get("text").unwrap_or(&Value::String(String::new()))))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    if kind == Some("user") && text.starts_with(INTERRUPTED) {
+        (s.turn_open, s.pending) = (false, Vec::new());
+    } else if prompt {
+        (s.turn_open, s.pending) = (true, Vec::new());
+    } else if kind == Some("assistant") {
+        for c in &blocks {
+            if type_is(c, "type", "tool_use") {
+                s.pending_set(
+                    py_str(c.get("id").unwrap_or(&Value::Null)),
+                    str_or_empty(c.get("name")),
+                );
+            }
+        }
+        if msg.is_some_and(|m| type_is(m, "stop_reason", "end_turn")) {
+            (s.turn_open, s.pending) = (false, Vec::new());
+        }
+    } else if kind == Some("user") {
+        for c in &blocks {
+            if type_is(c, "type", "tool_result") {
+                s.pending_pop(&py_str(c.get("tool_use_id").unwrap_or(&Value::Null)));
+            }
+        }
+    } else if kind == Some("system") && type_is(entry, "subtype", "turn_duration") {
+        (s.turn_open, s.pending) = (false, Vec::new());
+    }
+    Ok(())
+}
+
+/// True for the entry that starts a turn: a typed prompt (Claude) or task_started (Codex).
+fn is_prompt(tool: &str, entry: &Map<String, Value>) -> Result<bool, Skip> {
+    if tool == "codex" {
+        return Ok(type_is(entry, "type", "event_msg")
+            && type_is(dict(entry.get("payload"))?, "type", "task_started"));
+    }
+    if !type_is(entry, "type", "user")
+        || truthy(entry.get("isMeta"))
+        || truthy(entry.get("isSidechain"))
+    {
+        return Ok(false);
+    }
+    let content = dict(entry.get("message"))?.get("content");
+    Ok(match content {
+        Some(Value::String(_)) => true,
+        Some(Value::Array(a)) => a
+            .iter()
+            .any(|c| c.as_object().is_some_and(|c| type_is(c, "type", "text"))),
+        _ => false,
+    })
+}
+
+/// Records written without any work happening: e.g. opening a Codex thread in the app
+/// re-applies its settings. (Claude's title, mode and cost records carry no timestamp.)
+fn housekeeping(tool: &str, entry: &Map<String, Value>) -> bool {
+    if tool == "codex" {
+        let payload = as_dict(entry.get("payload"));
+        return type_is(entry, "type", "session_meta")
+            || payload.is_some_and(|p| type_is(p, "type", "thread_settings_applied"));
+    }
+    false
+}
+
+/// A Claude `/clear`: logged as the first command of the new session's log.
+fn is_clear(entry: &Map<String, Value>) -> Result<bool, Skip> {
+    if !type_is(entry, "type", "user") {
+        return Ok(false);
+    }
+    let content = dict(entry.get("message"))?.get("content");
+    Ok(content
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| c.contains(CLEAR)))
+}
+
+// ---- live processes ----
+
+/// A process's start time (clock ticks since boot), or None when it isn't running.
+fn proc_start(pid: i64) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19).map(String::from)
+}
+
+/// Session ids of running Claude Code processes (their registry, checked against /proc so
+/// a crashed process or a reused pid doesn't count), or None without a registry to go by.
+fn live_claude() -> Option<HashSet<String>> {
+    let registry = claude_registry();
+    if !registry.is_dir() || !Path::new("/proc").is_dir() {
+        return None;
+    }
+    let mut ids = HashSet::new();
+    for entry in std::fs::read_dir(&registry).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") && entry.file_name() != ".json" {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(Value::Object(info)) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let pid = match info.get("pid") {
+            Some(Value::Number(n)) => n.as_i64(),
+            Some(Value::String(s)) => s.trim().parse().ok(),
+            Some(Value::Bool(b)) => Some(*b as i64),
+            _ => None,
+        };
+        let (Some(pid), Some(session)) = (pid, info.get("sessionId")) else {
+            continue;
+        };
+        let Some(start) = proc_start(pid) else {
+            continue;
+        };
+        let recorded = info
+            .get("procStart")
+            .map(py_str)
+            .unwrap_or_else(|| start.clone());
+        if recorded == start {
+            ids.insert(py_str(session));
+        }
+    }
+    Some(ids)
+}
+
+fn procs() -> Vec<PathBuf> {
+    std::fs::read_dir("/proc")
+        .map(|d| {
+            d.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fd_targets(proc: &Path) -> Vec<String> {
+    std::fs::read_dir(proc.join("fd"))
+        .map(|d| {
+            d.flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .map(|t| t.to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rollout logs held open by a running Codex (CLI or the ChatGPT app keeps each live
+/// thread's log open), or None without /proc.
+fn open_codex() -> Option<HashSet<String>> {
+    if !Path::new("/proc").is_dir() {
+        return None;
+    }
+    let mut paths = HashSet::new();
+    for proc in procs() {
+        if !std::fs::read_to_string(proc.join("comm")).is_ok_and(|c| c.starts_with("codex")) {
+            continue;
+        }
+        paths.extend(
+            fd_targets(&proc)
+                .into_iter()
+                .filter(|t| t.ends_with(".jsonl") && t.contains("/rollout-")),
+        );
+    }
+    Some(paths)
+}
+
+/// Conversation files of running agy sessions (found by the presence lock each holds open),
+/// with that process's working directory and arguments; None without /proc.
+fn open_agy() -> Option<Vec<(String, String, Vec<String>)>> {
+    if !Path::new("/proc").is_dir() {
+        return None;
+    }
+    let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
+    for proc in procs() {
+        if !std::fs::read_to_string(proc.join("comm")).is_ok_and(|c| c.trim() == "agy") {
+            continue;
+        }
+        for target in fd_targets(&proc) {
+            // held for the whole session (the conversation file itself only while busy)
+            if !(target.ends_with(".lock") && target.contains("/antigravity-cli/presence/")) {
+                continue;
+            }
+            let lock = Path::new(&target);
+            let (Some(stem), Some(root)) =
+                (lock.file_stem(), lock.parent().and_then(|p| p.parent()))
+            else {
+                continue;
+            };
+            let db = root
+                .join("conversations")
+                .join(format!("{}.db", stem.to_string_lossy()))
+                .to_string_lossy()
+                .to_string();
+            let Ok(args) = std::fs::read(proc.join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = String::from_utf8_lossy(&args)
+                .split('\0')
+                .map(String::from)
+                .collect();
+            let Ok(cwd) = std::fs::read_link(proc.join("cwd")) else {
+                continue;
+            };
+            let item = (db.clone(), cwd.to_string_lossy().to_string(), args);
+            match found.iter_mut().find(|f| f.0 == db) {
+                Some(slot) => *slot = item,
+                None => found.push(item),
+            }
+        }
+    }
+    Some(found)
+}
+
+/// agy's model, by display name or id, to (model, effort): "Gemini 3.8 Flash (High)" and
+/// "gemini-3.8-flash-high" -> ("gemini-3.8-flash", "high").
+fn agy_model(name: &str) -> (String, String) {
+    let name = name.trim();
+    let (name, effort) = match name.split_once('(') {
+        Some((n, e)) => (n, Some(e)),
+        None => (name, None),
+    };
+    let model = name
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-");
+    match effort {
+        None => {
+            if let Some((base, tail)) = model.rsplit_once('-') {
+                if !base.is_empty() && AGY_EFFORTS.contains(&tail) {
+                    return (base.into(), tail.into());
+                }
+            }
+            (model, String::new())
+        }
+        Some(e) => (model, e.trim_end_matches(')').trim().to_lowercase()),
+    }
+}
+
+/// A command line flag's value: `--name value` or `--name=value`.
+fn flag(args: &[String], name: &str) -> Option<String> {
+    for (i, arg) in args.iter().enumerate() {
+        if arg == name && i + 1 < args.len() {
+            return Some(args[i + 1].clone());
+        }
+        if let Some(v) = arg.strip_prefix(&format!("{name}=")) {
+            return Some(v.into());
+        }
+    }
+    None
+}
+
+// ---- protobuf, just enough for agy's generation records ----
+
+enum Pb<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+    Skipped,
+}
+
+fn varint(buf: &[u8], i: &mut usize) -> Option<u64> {
+    let (mut v, mut shift) = (0u64, 0u32);
+    loop {
+        let byte = *buf.get(*i)?;
+        *i += 1;
+        if shift < 64 {
+            v |= ((byte & 0x7F) as u64) << shift;
+        }
+        shift += 7;
+        if byte < 0x80 {
+            return Some(v);
+        }
+    }
+}
+
+/// (field number, value) of each field in one protobuf message; None if malformed.
+fn pb_fields(buf: &[u8]) -> Option<Vec<(u64, Pb<'_>)>> {
+    let (mut i, n, mut out) = (0, buf.len(), Vec::new());
+    while i < n {
+        let key = varint(buf, &mut i)?;
+        let (number, wire) = (key >> 3, key & 7);
+        let value = match wire {
+            0 => Pb::Int(varint(buf, &mut i)?),
+            2 => {
+                let size = varint(buf, &mut i)? as usize;
+                let v = buf.get(i..i.checked_add(size)?)?;
+                i += size;
+                Pb::Bytes(v)
+            }
+            1 | 5 => {
+                i += if wire == 1 { 8 } else { 4 };
+                Pb::Skipped
+            }
+            _ => return None,
+        };
+        if i > n {
+            return None;
+        }
+        out.push((number, value));
+    }
+    Some(out)
+}
+
+/// The first value at a path of field numbers. Err if malformed.
+fn pb_get<'a>(buf: &'a [u8], path: &[u64]) -> Result<Option<Pb<'a>>, ()> {
+    let mut buf = buf;
+    for (depth, number) in path.iter().enumerate() {
+        let fields = pb_fields(buf).ok_or(())?;
+        let Some((_, found)) = fields.into_iter().find(|(f, _)| f == number) else {
+            return Ok(None);
+        };
+        if depth == path.len() - 1 {
+            return Ok(Some(found));
+        }
+        match found {
+            Pb::Bytes(b) => buf = b,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// (context tokens, context window) from a conversation's newest generation record, or
+/// None. In each gen_metadata row, field 1 is the generation, and its 9.10 the context: 1
+/// the tokens in use, 4 the window.
+fn agy_context(db: &Path) -> Option<(i64, Option<i64>)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))
+        .ok()?;
+    let row: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .ok()?;
+    let Ok(Some(Pb::Bytes(generation))) = pb_get(&row, &[1]) else {
+        return None;
+    };
+    let Ok(Some(Pb::Bytes(ctx))) = pb_get(generation, &[9, 10]) else {
+        return None;
+    };
+    let Ok(Some(Pb::Int(used))) = pb_get(ctx, &[1]) else {
+        return None;
+    };
+    let window = match pb_get(ctx, &[4]) {
+        Ok(Some(Pb::Int(w))) if w > 0 => Some(w as i64),
+        Ok(_) => None,
+        Err(()) => return None,
+    };
+    Some((used as i64, window))
+}
+
+// ---- the tracker ----
+
+struct Inner {
+    sessions: Vec<Session>,
+    index: HashMap<PathBuf, usize>,
+    events: VecDeque<(f64, i64, i64, i64, PathBuf)>, // (ts, fresh, cache_read, input_total, path)
+    day: Option<chrono::NaiveDate>,
+    refreshed: f64,
+    codex_names: HashMap<String, String>,
+    codex_index: Option<(i128, u64)>, // (mtime_ns, size) of the index when last read
+}
+
+pub struct TokenLog {
+    inner: Mutex<Inner>,
+}
+
+fn mtime_ns(m: &std::fs::Metadata) -> i128 {
+    m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
+}
+
+fn ctime_ns(m: &std::fs::Metadata) -> i128 {
+    m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128
+}
+
+fn mtime_f(m: &std::fs::Metadata) -> f64 {
+    m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9
+}
+
+/// Entries of a directory (what pathlib's glob `*` matches, hidden ones included).
+fn listdir(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+/// root/*/.../*.jsonl with `depth` directory levels.
+fn glob_jsonl(root: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut level = vec![root.to_path_buf()];
+    for _ in 0..depth {
+        level = level
+            .iter()
+            .flat_map(|d| listdir(d))
+            .filter(|p| p.is_dir())
+            .collect();
+    }
+    level
+        .iter()
+        .flat_map(|d| listdir(d))
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .collect()
+}
+
+impl Inner {
+    fn session(&mut self, tool: &str, path: &Path) -> usize {
+        if let Some(i) = self.index.get(path) {
+            return *i;
+        }
+        self.sessions.push(Session::new(tool, path.to_path_buf()));
+        self.index
+            .insert(path.to_path_buf(), self.sessions.len() - 1);
+        self.sessions.len() - 1
+    }
+
+    fn read_new(&mut self, i: usize, midnight: f64) -> bool {
+        let s = &mut self.sessions[i];
+        let Ok(mut f) = std::fs::File::open(&s.path) else {
+            return false;
+        };
+        let Ok(stat) = f.metadata() else { return false };
+        let identity = (stat.dev(), stat.ino());
+        let mut replaced = s.identity.is_some()
+            && (Some(identity) != s.identity
+                || stat.size() < s.offset
+                || (stat.size() == s.size && ctime_ns(&stat) != s.ctime_ns));
+        let read_at = |f: &mut std::fs::File, at: u64, n: usize| -> Option<Vec<u8>> {
+            f.seek(SeekFrom::Start(at)).ok()?;
+            let mut buf = Vec::new();
+            f.take(n as u64).read_to_end(&mut buf).ok()?;
+            Some(buf)
+        };
+        if s.identity.is_some() && !replaced && s.offset != 0 {
+            let Some(head) = read_at(&mut f, 0, s.head.len()) else {
+                return false;
+            };
+            replaced = head != s.head;
+            if !replaced {
+                let Some(tail) = read_at(&mut f, s.offset - s.tail.len() as u64, s.tail.len())
+                else {
+                    return false;
+                };
+                replaced = tail != s.tail;
+            }
+        }
+        if replaced {
+            // A replaced/truncated log is a new session, even at the same path.
+            let path = s.path.clone();
+            self.events.retain(|e| e.4 != path);
+            let s = &mut self.sessions[i];
+            *s = Session {
+                identity: s.identity,
+                size: s.size,
+                mtime_ns: s.mtime_ns,
+                ctime_ns: s.ctime_ns,
+                head: s.head.clone(),
+                tail: s.tail.clone(),
+                mtime: s.mtime,
+                file_mtime: s.file_mtime,
+                title: String::new(),
+                ..Session::new(&s.tool, s.path.clone())
+            };
+        }
+        let s = &mut self.sessions[i];
+        if f.seek(SeekFrom::Start(s.offset)).is_err() {
+            return false;
+        }
+        let mut chunk = Vec::new();
+        if f.read_to_end(&mut chunk).is_err() {
+            return false;
+        }
+        let end = chunk.iter().rposition(|b| *b == b'\n');
+        let mut fingerprints = None;
+        if let Some(end) = end {
+            let committed = s.offset + end as u64 + 1;
+            let Some(head) = read_at(&mut f, 0, committed.min(FINGERPRINT_BYTES) as usize) else {
+                return false;
+            };
+            let Some(tail) = read_at(
+                &mut f,
+                committed.saturating_sub(FINGERPRINT_BYTES),
+                committed.min(FINGERPRINT_BYTES) as usize,
+            ) else {
+                return false;
+            };
+            fingerprints = Some((head, tail));
+        }
+        s.identity = Some(identity);
+        s.size = stat.size();
+        s.mtime_ns = mtime_ns(&stat);
+        s.ctime_ns = ctime_ns(&stat);
+        s.file_mtime = mtime_f(&stat);
+        s.mtime = if s.activity != 0.0 {
+            s.activity
+        } else {
+            s.file_mtime
+        };
+        let Some(end) = end else { return true };
+        s.offset += end as u64 + 1;
+        (s.head, s.tail) = fingerprints.unwrap();
+        let event_cutoff = now() - EVENT_SECONDS;
+        let path = s.path.clone();
+        let tool = s.tool.clone();
+        let mut new_events = Vec::new();
+        for line in chunk[..end]
+            .split(|b| *b == b'\n')
+            .flat_map(|l| l.split(|b| *b == b'\r'))
+        {
+            let Ok(Value::Object(entry)) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            // A damaged record must not hide valid records later in the file.
+            let Ok(parsed) = (|| -> Result<_, Skip> {
+                let cwd = match entry.get("cwd") {
+                    v if truthy(v) => v.cloned(),
+                    _ => dict(entry.get("payload"))?
+                        .get("cwd")
+                        .filter(|v| truthy(Some(v)))
+                        .cloned(),
+                };
+                let cwd = cwd
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let (ctx, window) = context(&tool, &entry)?;
+                let (fresh, read, inp) = tokens(&tool, &entry)?;
+                let has_usage = fresh != 0 || inp != 0;
+                let has_ts = entry.contains_key("timestamp");
+                let ts_ = if has_usage && has_ts {
+                    Some(ts(entry.get("timestamp"))?)
+                } else {
+                    None
+                };
+                let prompt = if has_ts && is_prompt(&tool, &entry)? {
+                    Some(ts(entry.get("timestamp"))?)
+                } else {
+                    None
+                };
+                let model = model(&tool, &entry)?;
+                let effort = effort(&tool, &entry)?;
+                let title = if type_is(&entry, "type", "custom-title") {
+                    entry.get("customTitle").cloned()
+                } else {
+                    None
+                };
+                let cleared = if tool == "claude" && is_clear(&entry)? {
+                    Some(ts(entry.get("timestamp"))?)
+                } else {
+                    None
+                };
+                let active = if has_ts && !housekeeping(&tool, &entry) {
+                    Some(ts(entry.get("timestamp"))?)
+                } else {
+                    None
+                };
+                Ok((
+                    cwd,
+                    ctx,
+                    window,
+                    (fresh, read, inp),
+                    ts_,
+                    prompt,
+                    model,
+                    effort,
+                    title,
+                    cleared,
+                    active,
+                ))
+            })() else {
+                continue;
+            };
+            let (
+                cwd,
+                ctx,
+                window,
+                (mut fresh, mut read, mut inp),
+                ts_,
+                prompt,
+                model,
+                effort,
+                title,
+                cleared,
+                active,
+            ) = parsed;
+            if tool == "codex" && ts_.is_some() {
+                (fresh, read, inp) = codex_delta(s, &entry, (fresh, read, inp));
+            }
+            if s.cwd.is_empty() {
+                s.cwd = cwd;
+            }
+            if ctx != 0 {
+                s.context = ctx; // latest turn wins: the current context size
+            }
+            if truthy(window.as_ref()) {
+                if let Some(w) = window.as_ref().and_then(|w| w.as_i64()) {
+                    s.window = Some(w);
+                }
+            }
+            if let Some(p) = prompt {
+                s.turn_start = p;
+            }
+            let _ = turn_update(s, &tool, &entry, prompt.is_some()); // a malformed record only loses its turn-state hint
+            if !model.is_empty() {
+                s.model = model;
+            }
+            if !effort.is_empty() {
+                s.effort = effort;
+            }
+            if tool == "codex" && type_is(&entry, "type", "session_meta") {
+                let meta = as_dict(entry.get("payload"));
+                let source = meta.and_then(|m| m.get("source"));
+                s.subagent = meta.is_some_and(|m| truthy(m.get("parent_thread_id")))
+                    || source
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|o| o.contains_key("subagent"));
+            }
+            if let Some(c) = cleared {
+                s.cleared_at = Some(c);
+            }
+            if let Some(a) = active {
+                s.activity = s.activity.max(a);
+            }
+            if let Some(Value::String(t)) = title {
+                s.title = t.trim().to_string(); // latest rename wins; an empty one clears it
+            }
+            if let Some(t) = ts_ {
+                if fresh != 0 || read != 0 || inp != 0 {
+                    if t >= midnight {
+                        s.today += fresh;
+                        s.cache_read += read;
+                        s.input_total += inp;
+                    }
+                    if t >= event_cutoff {
+                        new_events.push((t, fresh, read, inp, path.clone()));
+                    }
+                }
+            }
+        }
+        s.mtime = if s.activity != 0.0 {
+            s.activity
+        } else {
+            s.file_mtime
+        };
+        self.events.extend(new_events);
+        true
+    }
+
+    /// Antigravity sessions: one per conversation a running agy holds open. Activity is the
+    /// conversation file's last write (the database or its write-ahead log); a write after a
+    /// quiet spell starts a new job.
+    fn scan_agy(&mut self) {
+        let Some(agy) = open_agy().filter(|a| !a.is_empty()) else {
+            return;
+        };
+        let settings = std::fs::read_to_string(agy_dir().join("settings.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let default = match settings {
+            Some(Value::Object(o)) => o.get("model").map(py_str).unwrap_or_default(),
+            _ => String::new(),
+        };
+        for (target, cwd, args) in agy {
+            let path = PathBuf::from(&target);
+            let written = ["", "-wal"]
+                .iter()
+                .filter_map(|suffix| std::fs::metadata(format!("{target}{suffix}")).ok())
+                .map(|m| mtime_f(&m))
+                .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
+            let Some(written) = written else { continue };
+            let i = self.session("agy", &path);
+            let s = &mut self.sessions[i];
+            if written > s.mtime {
+                if written - s.mtime > QUIET_SECONDS {
+                    s.turn_start = written;
+                }
+                (s.mtime, s.file_mtime, s.activity) = (written, written, written);
+                s.agy_context = agy_context(&path);
+            }
+            s.cwd = cwd;
+            let (model, effort) =
+                agy_model(&flag(&args, "--model").unwrap_or_else(|| default.clone()));
+            if let Some((context, window)) = s.agy_context {
+                (s.context, s.window) = (context, window);
+            }
+            s.model = model;
+            s.effort = flag(&args, "--effort").unwrap_or(effort);
+            // title:"Repository Code Audit"
+            let note = std::fs::read(
+                agy_dir()
+                    .join("annotations")
+                    .join(format!("{}.pbtxt", s.stem())),
+            );
+            s.title = match note {
+                Ok(bytes) => {
+                    let note = String::from_utf8_lossy(&bytes);
+                    match note.split_once("title:") {
+                        Some((_, rest)) => rest
+                            .trim()
+                            .lines()
+                            .next()
+                            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| py_str(&v)))
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    }
+                }
+                Err(_) => String::new(),
+            };
+        }
+    }
+
+    /// Codex keeps thread names outside the rollout logs, in one small index file.
+    fn name_codex(&mut self) {
+        match std::fs::metadata(codex_index()) {
+            Ok(stat) => {
+                let key = (mtime_ns(&stat), stat.size());
+                if Some(key) != self.codex_index {
+                    let mut names = HashMap::new();
+                    if let Ok(bytes) = std::fs::read(codex_index()) {
+                        for line in String::from_utf8_lossy(&bytes).lines() {
+                            if let Ok(Value::Object(e)) = serde_json::from_str::<Value>(line) {
+                                if let Some(Value::String(id)) = e.get("id") {
+                                    names.insert(
+                                        id.clone(),
+                                        str_or_empty(e.get("thread_name")).trim().to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        (self.codex_names, self.codex_index) = (names, Some(key));
+                    } else {
+                        (self.codex_names, self.codex_index) = (HashMap::new(), None);
+                    }
+                }
+            }
+            Err(_) => (self.codex_names, self.codex_index) = (HashMap::new(), None),
+        }
+        for s in self.sessions.iter_mut().filter(|s| s.tool == "codex") {
+            // rollout-<date>T<time>-<thread id>.jsonl
+            let stem: Vec<char> = s.stem().chars().collect();
+            let id: String = stem[stem.len().saturating_sub(36)..].iter().collect();
+            s.title = self.codex_names.get(&id).cloned().unwrap_or_default();
+        }
+    }
+}
+
+impl TokenLog {
+    fn new() -> TokenLog {
+        TokenLog {
+            inner: Mutex::new(Inner {
+                sessions: Vec::new(),
+                index: HashMap::new(),
+                events: VecDeque::new(),
+                day: None,
+                refreshed: 0.0,
+                codex_names: HashMap::new(),
+                codex_index: None,
+            }),
+        }
+    }
+
+    /// Read new log lines. Cheap to call from several widgets: skips if refreshed recently.
+    pub fn refresh(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now();
+        if (0.0..2.0).contains(&(now - g.refreshed)) {
+            return;
+        }
+        g.refreshed = now;
+        let today = chrono::Local::now().date_naive();
+        let midnight = local_ts(&today.and_hms_opt(0, 0, 0).unwrap());
+        if Some(today) != g.day {
+            // new day: start counting from scratch
+            g.day = Some(today);
+            g.sessions.clear();
+            g.index.clear();
+            g.events.clear();
+        }
+        let cutoff = midnight.min(now - EVENT_SECONDS);
+        let candidates = glob_jsonl(&claude_dir(), 1)
+            .into_iter()
+            .map(|p| ("claude", p))
+            .chain(
+                glob_jsonl(&codex_dir(), 3)
+                    .into_iter()
+                    .map(|p| ("codex", p)),
+            );
+        for (tool, path) in candidates {
+            let Ok(stat) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if mtime_f(&stat) < cutoff {
+                continue;
+            }
+            let i = g.session(tool, &path);
+            let s = &g.sessions[i];
+            if mtime_ns(&stat) != s.mtime_ns
+                || ctime_ns(&stat) != s.ctime_ns
+                || stat.size() != s.size
+                || Some((stat.dev(), stat.ino())) != s.identity
+            {
+                g.read_new(i, midnight);
+            }
+        }
+        g.events.retain(|e| e.0 >= now - EVENT_SECONDS);
+        g.name_codex();
+        g.scan_agy();
+    }
+
+    /// Rolling burn: fresh tokens per minute over the last `minutes`.
+    pub fn rate(&self, minutes: f64) -> f64 {
+        let cutoff = now() - minutes * 60.0;
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.events
+            .iter()
+            .filter(|e| e.0 >= cutoff)
+            .map(|e| e.1 as f64)
+            .sum::<f64>()
+            / minutes
+    }
+
+    /// Rolling cache hit % over the last `minutes` (None if there was no input).
+    pub fn cache_hit(&self, minutes: f64) -> Option<f64> {
+        let cutoff = now() - minutes * 60.0;
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let read: i64 = g.events.iter().filter(|e| e.0 >= cutoff).map(|e| e.2).sum();
+        let inp: i64 = g.events.iter().filter(|e| e.0 >= cutoff).map(|e| e.3).sum();
+        (inp != 0).then(|| 100.0 * read as f64 / inp as f64)
+    }
+
+    /// Every session read today, for the --probe-agents comparison against Python.
+    pub fn sessions(&self) -> Vec<Session> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .clone()
+    }
+
+    pub fn total_today(&self) -> i64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .iter()
+            .map(|s| s.today)
+            .sum()
+    }
+
+    /// Open sessions written to in the last `minutes`, newest first. Left out: sessions whose
+    /// process has exited, Codex subagent threads, and a Claude log that a /clear replaced
+    /// (its last write is the /clear itself, in the same project folder).
+    pub fn active(&self, minutes: f64) -> Vec<Session> {
+        let cutoff = now() - minutes * 60.0;
+        let live: Vec<Session> = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.sessions
+                .iter()
+                .filter(|s| s.mtime >= cutoff && !s.subagent)
+                .cloned()
+                .collect()
+        };
+        // Sessions whose process has exited drop out (after a short grace), not after `minutes`.
+        let (claude, codex, agy, now) = (live_claude(), open_codex(), open_agy(), now());
+        let agy: Option<HashSet<String>> = agy.map(|a| a.into_iter().map(|x| x.0).collect());
+        let path_s = |s: &Session| s.path.to_string_lossy().to_string();
+        let live: Vec<Session> = live
+            .into_iter()
+            .filter(|s| {
+                now - s.mtime < LIVE_GRACE
+                    || match s.tool.as_str() {
+                        "claude" => claude.as_ref().is_none_or(|c| c.contains(&s.stem())),
+                        "agy" => agy.as_ref().is_none_or(|a| a.contains(&path_s(s))),
+                        _ => codex.as_ref().is_none_or(|c| c.contains(&path_s(s))),
+                    }
+            })
+            .collect();
+        let clears: Vec<&Session> = live.iter().filter(|c| c.cleared_at.is_some()).collect();
+        let mut keep: Vec<Session> = live
+            .iter()
+            .filter(|s| {
+                !(s.tool == "claude"
+                    && clears.iter().any(|c| {
+                        c.path != s.path
+                            && c.path.parent() == s.path.parent()
+                            && (s.file_mtime - c.cleared_at.unwrap()).abs() <= CLEAR_SLACK
+                    }))
+            })
+            .cloned()
+            .collect();
+        keep.sort_by(|a, b| {
+            b.mtime
+                .partial_cmp(&a.mtime)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        keep
+    }
+}
+
+pub fn shared() -> &'static TokenLog {
+    static SHARED: OnceLock<TokenLog> = OnceLock::new();
+    SHARED.get_or_init(TokenLog::new)
+}

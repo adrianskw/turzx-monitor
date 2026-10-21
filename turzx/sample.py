@@ -1,5 +1,7 @@
 """Fixed data for reproducible layout previews; no widget update methods run."""
 
+import copy
+import os
 from collections import deque
 from datetime import datetime, timedelta
 from math import sin
@@ -110,6 +112,22 @@ def populate(widget: Widget) -> None:
             if name == "landing-page":  # stopped on a permission prompt: shows the bell
                 session.turn_open, session.pending = True, {"toolu_1": "Bash"}
             widget.active.append(session)
+        raw_count = os.environ.get("TURZX_SAMPLE_AGENTS", "3")
+        try:
+            count = int(raw_count)
+        except ValueError:
+            count = 3
+        if not 0 <= count <= 12:
+            count = 3
+        examples = widget.active[:]
+        extra_names = ("backend-refactor", "website-review", "mobile-widget", "forecast-sync",
+                       "session-inspector", "batch-jobs", "terminal-bridge", "research-notes", "release-check")
+        for i in range(3, count):
+            session = copy.deepcopy(examples[i % 3])
+            session.title = extra_names[i - 3]
+            session.cwd = f"/sample/{session.title}"
+            widget.active.append(session)
+        widget.active = widget.active[:count]
     elif isinstance(widget, Burn):
         widget.rate, widget.total_today, widget.cache_hit = 18_500, 3_400_000, 96.0
     elif isinstance(widget, Network):

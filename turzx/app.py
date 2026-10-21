@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
 
-from turzx import session, sun, theme
+from turzx import cubs, session, sun, theme
 from turzx.driver import HEIGHT, WIDTH, PreviewDisplay, TurzxDisplay
 from turzx.widget import REGISTRY, Widget
 import turzx.widgets  # noqa: F401  (registers widgets)
@@ -57,6 +57,24 @@ def _contains(outer: tuple[int, int, int, int], inner: tuple[int, int, int, int]
     ox, oy, ow, oh = outer
     x, y, w, h = inner
     return ox <= x and oy <= y and x + w <= ox + ow and y + h <= oy + oh
+
+
+def _merge_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Coalesce overlapping changed areas before sending partial updates."""
+    merged: list[tuple[int, int, int, int]] = []
+    for box in boxes:
+        i = 0
+        while i < len(merged):
+            other = merged[i]
+            if box[0] < other[2] and other[0] < box[2] and box[1] < other[3] and other[1] < box[3]:
+                box = (min(box[0], other[0]), min(box[1], other[1]),
+                       max(box[2], other[2]), max(box[3], other[3]))
+                merged.pop(i)
+                i = 0
+            else:
+                i += 1
+        merged.append(box)
+    return merged
 
 
 def _env_location() -> dict:
@@ -182,6 +200,14 @@ class App:
         self.slots = slots
         self.cards = list(cards)
         self.preview = preview
+        animation = display_cfg.get("animation")
+        if animation not in (None, "cubs"):
+            raise SystemExit("animation must be 'cubs' or omitted")
+        self.cubs_enabled = animation == "cubs"
+        self._cubs_started = time.monotonic() - cubs.PREVIEW_TIME
+        self._cubs_next = 0.0
+        self._cubs_preview_time: float | None = None
+        self._cubs_frame: cubs.CubFrame | None = None
         self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="widget")
         self.display = None
         self.day_brightness = self.brightness = int(display_cfg.get("brightness", 50))
@@ -229,12 +255,22 @@ class App:
     def repaint(self) -> None:
         """Compose every widget into one full frame (no flash of blank cards)."""
         self.bg = background(self.display.size, self.cards)
-        self.canvas = self.bg.copy()
+        base = self.bg.copy()
         for s in self.slots:
             s.last = render(s, self.bg)
             s.dirty = False
-            self.canvas.paste(s.last, s.box[:2])
+            base.paste(s.last, s.box[:2])
+        if self.cubs_enabled:
+            self.base_canvas = base
+            now = time.monotonic()
+            t = self._cubs_preview_time if self._cubs_preview_time is not None else now - self._cubs_started
+            self._cubs_frame = cubs.frame(t)
+            self.canvas = cubs.compose_region(base, self._cubs_frame, (0, 0, *self.display.size))
+        else:
+            self.canvas = base
         self.display.show_full(self.canvas)
+        if self.cubs_enabled:
+            self._cubs_next = time.monotonic() + cubs.FRAME_INTERVAL
 
     def _theme_stamp(self) -> float | None:
         try:
@@ -316,6 +352,9 @@ class App:
                 s.next_frame = s.widget.next_frame(now)
 
     def flush(self) -> None:
+        if self.cubs_enabled:
+            self._flush_with_cubs()
+            return
         for s in self.slots:
             if not s.dirty:
                 continue
@@ -330,6 +369,48 @@ class App:
                 self.display.show_region(region, x + bbox[0], y + bbox[1])
         if getattr(self.display, "needs_full", False):
             self.display.show_full(self.canvas)
+
+    def _flush_with_cubs(self) -> None:
+        boxes = []
+        for s in self.slots:
+            if not s.dirty:
+                continue
+            s.dirty = False
+            x, y, _, _ = s.box
+            img = render(s, self.bg)
+            bbox = (0, 0, *img.size) if s.last is None else ImageChops.difference(img, s.last).getbbox()
+            s.last = img
+            if bbox:
+                box = x + bbox[0], y + bbox[1], x + bbox[2], y + bbox[3]
+                self.base_canvas.paste(img.crop(bbox), box[:2])
+                boxes.append(box)
+
+        now = time.monotonic()
+        advanced = now >= self._cubs_next
+        if advanced:
+            if self._cubs_frame is not None:
+                boxes.append(self._cubs_frame.box)
+            t = self._cubs_preview_time if self._cubs_preview_time is not None else now - self._cubs_started
+            self._cubs_frame = cubs.frame(t)
+            if self._cubs_frame is not None:
+                boxes.append(self._cubs_frame.box)
+
+        for box in _merge_boxes(boxes):
+            new = cubs.compose_region(self.base_canvas, self._cubs_frame, box)
+            changed = ImageChops.difference(new, self.canvas.crop(box)).getbbox()
+            if changed is None:
+                continue
+            x, y = box[:2]
+            region = new.crop(changed)
+            x += changed[0]
+            y += changed[1]
+            self.canvas.paste(region, (x, y))
+            if not getattr(self.display, "needs_full", False):
+                self.display.show_region(region, x, y)
+        if getattr(self.display, "needs_full", False):
+            self.display.show_full(self.canvas)
+        if advanced:
+            self._cubs_next = time.monotonic() + cubs.FRAME_INTERVAL
 
     def run(self, once: bool = False, sample: bool = False) -> None:
         try:
@@ -347,6 +428,9 @@ class App:
             for slot in self.slots:
                 populate(slot.widget)
                 slot.ready = slot.dirty = True
+            if self.cubs_enabled:
+                self._cubs_preview_time = cubs.PREVIEW_TIME
+                self._cubs_next = 0.0
             self.flush()
             return
         if once:

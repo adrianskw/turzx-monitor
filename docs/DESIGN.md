@@ -79,7 +79,13 @@ and re-enumerates. Consequences:
    runs at connect, after a resend request, after waking from "off", and on a
    theme change, so there's never a flash of blank cards.
 
-Widgets draw with PIL only and never touch the device, which is why
+The optional `cubs` preset keeps an undecorated base canvas and composites its
+transparent pet frames above it. Changed widget areas and the old/new pet bounds
+are merged into partial updates. This restores the underlying readings as the
+pets move; late animation frames are skipped rather than queued for the USB link.
+
+Widgets draw with PIL only (the Rust port: its Pillow-equivalent drawing code) and
+never touch the device, which is why
 `--preview` (PNG output) shows exactly what the screen will show.
 
 ## Session following (`turzx/session.py`)
@@ -231,6 +237,31 @@ These come from iterating on the real panel. Keep them when adding widgets.
   panel. Network rates have their own 2-sample mean. The token burn rate stays a
   5-minute window: tokens arrive in bursts, so a 2 s window would swing between 0
   and huge values.
+
+## Rust port
+
+The screen is driven by the Rust build (`src/`); the Python package is the
+reference it was ported from, and stays in the tree. The rule is pixel
+parity: for every layout, `--preview --once --sample-data` renders the same
+PNG from both, byte for byte in pixels. That rules out using a different text or
+drawing library's "close enough" output, so `src/text.rs`, `src/draw.rs` and
+`src/img.rs` reproduce what Pillow does: FreeType glyph placement with Pillow's
+sub-pixel start offsets, its rounded-rectangle, arc, polygon and wide-line
+rasterization, and its box and Lanczos resampling. `tools/probe_text.py` and
+`tools/probe_draw.py` compare single text and shape cases against Pillow
+(`turzx --probe-text` / `--probe-draw`). Python semantics are copied where they
+show on screen: `round()` is round-half-even, `%` and `//` floor, `f"{v:.0f}"`
+formatting, and a naive local time in a DST gap reads with the pre-transition
+offset.
+
+What the Rust side replaces: psutil with `/proc` and `/sys/class/hwmon` reads
+(`src/sys.rs`), pynvml with NVML loaded at run time (`dlopen`, so the build
+needs no driver), and Python's sqlite3 with rusqlite for agy's conversation
+databases. `turzx --probe-agents` prints the parsed agent-log state as JSON
+lines, to diff against the Python tracker on the same logs.
+
+The `cubs` animation was not ported; the Rust build refuses a layout with
+`[display] animation`. Use `.venv/bin/turzx` for that preset.
 
 ## Dense vertical alternative
 

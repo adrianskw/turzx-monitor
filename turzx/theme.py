@@ -155,9 +155,9 @@ def use_font(family: str | None = None, scale: float | str = "match") -> None:
         try:
             value = float(scale)
         except (TypeError, ValueError) as exc:
-            raise ValueError('font_scale must be "match" or a positive number') from exc
-        if isinstance(scale, bool) or not math.isfinite(value) or value <= 0:
-            raise ValueError('font_scale must be "match" or a positive number')
+            raise ValueError('font_scale must be "match" or a number above 0 and at most 4') from exc
+        if isinstance(scale, bool) or not math.isfinite(value) or not 0 < value <= 4:
+            raise ValueError('font_scale must be "match" or a number above 0 and at most 4')
     FONTS.update(paths)
     font_scale = value
     font.cache_clear()
@@ -413,6 +413,10 @@ class Rolling:
     def add(self, v: float) -> float:
         self.values.append(v)
         return sum(self.values) / len(self.values)
+
+    def current(self) -> float:
+        """The mean without adding a new sample, for a tick with no fresh reading."""
+        return sum(self.values) / len(self.values) if self.values else 0.0
 
 
 def smooth_samples(options: dict, interval: float, default_seconds: float = 2.0) -> int:

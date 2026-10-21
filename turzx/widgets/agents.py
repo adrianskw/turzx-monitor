@@ -417,11 +417,11 @@ class Agents(Widget):
 
     def _draw_detailed(self, d, left, y, w, h, k=1.0):
         """Few sessions (<= `detail_rows`): two lines each. Name + status, then model, a
-        context-fill bar and context tokens. Names stay neutral: the bar shows fill.
+        context-fill bar and context tokens. Names follow `context_colors` when enabled.
         `k` scales everything up for fewer sessions (`grow`)."""
         slot = min((h - 2 * y) / len(self.active), 90 * k)
-        # names shrink with the slot (23 px at 64+, 22 px at 60) so four sessions still fit
-        name_size = min(t.px(23 * k), t.px(slot * 0.36))
+        # Five detail rows keep a readable 20 px name in this card's 48 px slots.
+        name_size = min(t.px(23 * k), t.px(slot * (0.42 if len(self.active) == 5 else 0.36)))
         content = name_size + 29 * k  # name line to the bottom of the detail line
         pad = max(2, (slot - content) / 2)  # centred in its slot: few sessions spread out
         name_f = t.font(name_size, self.name_weight)
@@ -447,8 +447,9 @@ class Agents(Widget):
                 t.icon(d, left, ry + name_size * 0.6 - icon / 2, s.tool, icon)
             self._status(d, status_right, ry, s, name_f)
             name_right = status_right - self._status_width(d, s, name_f) - 12
+            name_color = self._context_color(s) if self.options.get("context_colors", False) else t.TEXT
             d.text((text_x, ry), t.fit_text(d, s.label, name_f, name_right - text_x),
-                   font=name_f, fill=t.TEXT)
+                   font=name_f, fill=name_color)
             # detail line centre
             cy = tops[i][1] + lines[1] / 2 if t.MARGIN is not None else ry + name_size + 21 * k
             ty = cy - (s0 + s1) / 2
@@ -572,8 +573,11 @@ class Agents(Widget):
         if grow and len(self.active) in (1, 2):
             self._draw_hero(d, left, y, w, h, inset=0 if t.MARGIN is not None else 24)
             return
-        if 0 < len(self.active) <= self.detail_rows and (h - 2 * y) / len(self.active) >= 60:
-            self._draw_detailed(d, left, y, w, h)
+        count = len(self.active)
+        detail_slot = (h - 2 * y) / count if count else 0
+        min_slot = 48 if self.detail_rows >= 5 and t.MARGIN is not None else 60
+        if 0 < count <= self.detail_rows and detail_slot >= min_slot:
+            self._draw_detailed(d, left, y, w, h, k=1.15 if count == 3 and detail_slot >= 75 else 1.0)
             return
         row_h = int(self.options.get("row_height", 28))
         name_f = t.font(t.px(row_h * 0.64), self.name_weight)

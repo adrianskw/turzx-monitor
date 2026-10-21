@@ -82,11 +82,17 @@ class Cpu(Widget):
         previous, self._cpu_times = self._cpu_times, current
         if previous is not None and len(previous) == len(current) and current:
             raw = [_core_percent(before, after) for before, after in zip(previous, current)]
-            if all(value is not None for value in raw):
+            valid = [v for v in raw if v is not None]
+            if valid:
                 if len(self._core_avg) != len(raw):
                     self._core_avg = [t.Rolling(self._n) for _ in raw]
-                self.cores = [avg.add(v) for avg, v in zip(self._core_avg, raw)]
-                total = sum(raw) / len(raw)
+                # A core can read None for one tick (e.g. the kernel's per-core iowait
+                # accounting can briefly dip when a waiting task migrates to another
+                # core, which is more common the busier the machine is); keep that
+                # core's last value instead of freezing the whole graph on it.
+                self.cores = [avg.add(v) if v is not None else avg.current()
+                              for avg, v in zip(self._core_avg, raw)]
+                total = sum(valid) / len(valid)
                 self.history.append(self._graph_avg.add(total))
                 self.total = self._avg["total"].add(total)
         sensors = psutil.sensors_temperatures()

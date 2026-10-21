@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -149,6 +150,7 @@ class AiUsage(Widget):
             raise ValueError("dense usage card requires exactly one provider")
         self.data: dict[str, tuple | str] = {p: "…" for p in self.providers}
         self.fetched: dict[str, float] = {}
+        self.tried: dict[str, float] = {}
         self.updated_at: dict[str, float] = {}
         self.errors: dict[str, str] = {}
         self.preview_now: float | None = None
@@ -185,8 +187,13 @@ class AiUsage(Widget):
         """Antigravity's `/usage`, answered in print mode without a model turn or quota. Its
         Gemini group (Flash and Pro share one quota) has a 5-hour and a weekly bucket, each
         a remaining fraction and a reset time; the Claude/GPT group is ignored."""
+        # A lapsed login makes agy open a Google sign-in tab even in print mode; with no
+        # display and BROWSER failing, it just errors and the card shows it as stale.
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        env["BROWSER"] = "false"
         out = subprocess.run([cmd, "-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"],
-                             capture_output=True, text=True, timeout=45, cwd=tempfile.gettempdir())
+                             capture_output=True, text=True, timeout=45, cwd=tempfile.gettempdir(),
+                             stdin=subprocess.DEVNULL, env=env)
         groups = json.loads(out.stdout)["command"]["data"]["groups"]
         group = next(g for g in groups if str(g.get("name", "")).startswith("Gemini"))
         found = {}
@@ -212,8 +219,9 @@ class AiUsage(Widget):
 
     def update(self):
         for p in self.providers:
-            if p in self.fetched and time.monotonic() - self.fetched[p] < FETCH_EVERY.get(p, 0):
+            if p in self.tried and time.monotonic() - self.tried[p] < FETCH_EVERY.get(p, 0):
                 continue
+            self.tried[p] = time.monotonic()  # failures wait out FETCH_EVERY too
             try:
                 cmd = PROVIDERS[p][1]
                 value = self._fetch_agy(cmd) if p == "agy" else self._fetch(cmd)
