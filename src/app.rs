@@ -1,11 +1,11 @@
-//! Main loop: schedule widget updates, redraw what changed, push dirty pixels.
+//! Main loop: schedule widget updates on a fixed worker pool, redraw what changed using
+//! reusable image buffers, and push dirty pixels.
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::driver::{Display, HEIGHT, PreviewDisplay, TurzxDisplay, WIDTH};
@@ -15,7 +15,17 @@ use crate::theme::{self, D};
 use crate::util::now;
 use crate::widget::{Opts, Widget};
 use crate::widgets::{self, weather::coordinates};
-use crate::{log, sun};
+use crate::{log, sun, sys};
+
+/// How often the main loop reports (and trims) its memory.
+const MEMORY_CHECK_SECONDS: f64 = 3600.0;
+/// Heap that survives a trim past this is a leak: exit between frames and let systemd
+/// restart us (normal is ~35 MB).
+const MEMORY_LIMIT_KB: u64 = 400 * 1024;
+/// Persistent background worker threads (bounded count keeps glibc allocator arenas bounded).
+const WORKER_THREADS: usize = 4;
+/// Upper bound on main-loop sleep so SIGINT/SIGTERM is noticed promptly.
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(250);
 
 pub const LAYOUTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/layouts");
 
@@ -23,16 +33,89 @@ pub static RUNNING: AtomicBool = AtomicBool::new(true);
 
 type Box4 = (i32, i32, i32, i32);
 
+enum Event {
+    SlotDone { generation: u64, idx: usize },
+    Session(Mode),
+}
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: VecDeque<Job>,
+    closed: bool,
+}
+
+/// Fixed-size worker pool so widget updates and session checks never churn OS threads.
+struct WorkerPool {
+    state: Arc<(Mutex<PoolState>, Condvar)>,
+}
+
+impl WorkerPool {
+    fn new(threads: usize) -> WorkerPool {
+        let state = Arc::new((
+            Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        for i in 0..threads {
+            let shared = state.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("turzx-worker-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*shared;
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.queue.is_empty() && !g.closed {
+                                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if g.closed && g.queue.is_empty() {
+                                return;
+                            }
+                            g.queue.pop_front()
+                        };
+                        if let Some(job) = job {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
+                    }
+                });
+        }
+        WorkerPool { state }
+    }
+
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.closed {
+            g.queue.push_back(Box::new(job));
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        g.queue.clear();
+        cv.notify_all();
+    }
+}
+
 pub struct Slot {
     pub widget: Arc<dyn Widget>,
     pub opts: Opts,
     pub bx: Box4,    // x, y, w, h
     pub frame: bool, // false: draw inside a shared [[card]] instead of its own
     next_due: f64,
-    job: Option<JoinHandle<()>>,
+    in_flight: bool,
     ready: bool,
     dirty: bool,
-    last: Option<Image>,
+    scratch: Image,      // reusable render target, swapped with `last` each draw
+    last: Option<Image>, // previous rendered frame for diffing
     next_frame: f64,
 }
 
@@ -127,11 +210,58 @@ fn validate_display(display: &toml::Table) -> Result<(), String> {
     Ok(())
 }
 
+pub fn font_scale(value: Option<&toml::Value>) -> Result<Option<f64>, String> {
+    let err =
+        || "font_scale must be \"match\" or a finite number above 0 and at most 4".to_string();
+    let scale = match value {
+        None => return Ok(None),
+        Some(toml::Value::String(s)) if s == "match" => return Ok(None),
+        Some(toml::Value::Integer(n)) => *n as f64,
+        Some(toml::Value::Float(n)) => *n,
+        Some(toml::Value::String(s)) => s.trim().parse::<f64>().map_err(|_| err())?,
+        Some(_) => return Err(err()),
+    };
+    if !scale.is_finite() || scale <= 0.0 || scale > 4.0 {
+        return Err(err());
+    }
+    Ok(Some(scale))
+}
+
+pub fn margin(value: Option<&toml::Value>) -> Result<Option<i32>, String> {
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(n)) if (0..=40).contains(n) => Ok(Some(*n as i32)),
+        Some(_) => Err("margin must be a whole number of pixels from 0 to 40".into()),
+    }
+}
+
+/// Validate and apply `[display]` theme, font, font_scale and margin settings.
+pub fn apply_display_theme(display: &toml::Table) -> Result<(), String> {
+    let get_str = |k: &str| display.get(k).and_then(|v| v.as_str()).map(String::from);
+    let num = |k: &str| match display.get(k) {
+        Some(toml::Value::Integer(i)) => Some(*i as f64),
+        Some(toml::Value::Float(f)) => Some(*f),
+        _ => None,
+    };
+    let lift = match display.get("muted_lift") {
+        None => Some(0.0),
+        Some(_) => Some(num("muted_lift").ok_or("muted_lift must be a number from 0 to 1")?),
+    };
+    let scale = font_scale(display.get("font_scale"))?;
+    let m = margin(display.get("margin"))?;
+    theme::load(&get_str("theme").unwrap_or_else(|| "current".into()), lift)?;
+    theme::use_font(get_str("font").as_deref(), scale)?;
+    theme::set_margin(m);
+    Ok(())
+}
+
 pub fn load_config(path: &Path, sample: bool) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let cfg: toml::Table = text
-        .parse()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    load_config_str(&text, sample).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn load_config_str(text: &str, sample: bool) -> Result<Config, String> {
+    let cfg: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let home = env_location()?; // fills in where the layout gives no location
     let card_tables = section_tables(&cfg, "card")?;
     let widget_tables = section_tables(&cfg, "widget")?;
@@ -234,9 +364,10 @@ pub fn load_config(path: &Path, sample: bool) -> Result<Config, String> {
             bx: *bx,
             frame: *frame,
             next_due: 0.0,
-            job: None,
+            in_flight: false,
             ready: false,
             dirty: true,
+            scratch: Image::rgb(bx.2, bx.3, [0, 0, 0]),
             last: None,
             next_frame: 0.0,
         });
@@ -264,30 +395,30 @@ pub fn load_config(path: &Path, sample: bool) -> Result<Config, String> {
 }
 
 /// Screen background: gap color plus the shared cards that frameless widgets sit in.
-fn background(cards: &[Box4]) -> Image {
+fn background_into(bg: &mut Image, cards: &[Box4]) {
     let t = theme::current();
-    let mut img = Image::rgb(WIDTH, HEIGHT, t.bg);
+    bg.fill_rgb(WIDTH, HEIGHT, t.bg);
     let mut d = D {
-        im: &mut img,
+        im: bg,
         t,
         frameless: false,
     };
     for b in cards {
         d.card_rect(b.0 as f64, b.1 as f64, b.2 as f64, b.3 as f64);
     }
-    img
 }
 
-fn render(slot: &Slot, bg: &Image) -> Image {
+/// Render a slot into its reusable `scratch` buffer without allocating a new Image.
+fn render_into_scratch(slot: &mut Slot, bg: &Image) {
     let (x, y, w, h) = slot.bx;
     let t = theme::current();
-    let mut img = if slot.frame {
-        Image::rgb(w, h, t.bg)
+    if slot.frame {
+        slot.scratch.fill_rgb(w, h, t.bg);
     } else {
-        bg.crop(x, y, x + w, y + h)
-    };
+        bg.crop_into(&mut slot.scratch, x, y, x + w, y + h);
+    }
     let mut d = D {
-        im: &mut img,
+        im: &mut slot.scratch,
         t,
         frameless: !slot.frame,
     };
@@ -301,19 +432,6 @@ fn render(slot: &Slot, bg: &Image) -> Image {
             log::error(&format!("{}.draw failed", widget.kind()));
         }
     }
-    img
-}
-
-fn spawn_update(widget: &Arc<dyn Widget>, once: bool) -> JoinHandle<()> {
-    let w = widget.clone();
-    std::thread::spawn(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if once { w.update_once() } else { w.update() }
-        }));
-        if r.is_err() {
-            log::error(&format!("{}.update failed", w.kind()));
-        }
-    })
 }
 
 /// (latitude, longitude) from [display], else from the first widget that has them.
@@ -351,14 +469,21 @@ fn truthy(t: &toml::Table, k: &str, default: bool) -> bool {
     Opts(t.clone()).truthy(k, default)
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
 pub struct App {
     cfg: toml::Table,
     slots: Vec<Slot>,
     cards: Vec<Box4>,
+    layout_file: Option<PathBuf>,
+    layout_mtime: Option<SystemTime>,
     preview: Option<String>,
     display: Option<Box<dyn Display>>,
     bg: Image,
     canvas: Image,
+    crop_buf: Image,
     day_brightness: i64,
     brightness: i64,
     dim_brightness: i64,
@@ -368,20 +493,31 @@ pub struct App {
     follow_session: bool,
     theme_name: String,
     mode: Mode,
-    mode_job: Option<mpsc::Receiver<Mode>>,
+    session_in_flight: bool,
     next_session_check: f64,
     last_wall: Option<f64>,
     theme_mtime: Option<SystemTime>,
+    next_memory_check: f64,
+    generation: u64,
+    pool: WorkerPool,
+    tx: mpsc::Sender<Event>,
+    rx: mpsc::Receiver<Event>,
 }
 
 impl App {
-    pub fn new(cfg: Config, preview: Option<String>) -> Result<App, String> {
+    pub fn new(
+        cfg: Config,
+        layout_file: Option<PathBuf>,
+        preview: Option<String>,
+    ) -> Result<App, String> {
         let display = cfg.display;
         if display.contains_key("animation") {
-            return Err("animation is not supported by this build (the cubs animation stayed in the Python version)".into());
+            return Err("animation is not supported by this build".into());
         }
         let brightness =
             brightness_value(&display, "brightness", Some(50))?.expect("brightness default");
+        let dim_brightness =
+            brightness_value(&display, "dim_brightness", Some(10))?.expect("dim brightness default");
         let night_brightness = brightness_value(&display, "night_brightness", None)?;
         let location = if night_brightness.is_some() {
             location(&display, &cfg.slots)?
@@ -399,16 +535,20 @@ impl App {
             .and_then(|v| v.as_str())
             .unwrap_or("current")
             .to_string();
+        let layout_mtime = layout_file.as_deref().and_then(file_mtime);
+        let (tx, rx) = mpsc::channel();
         let mut app = App {
-            dim_brightness: brightness_value(&display, "dim_brightness", Some(10))?
-                .expect("dim brightness default"),
+            dim_brightness,
             cfg: display,
             slots: cfg.slots,
             cards: cfg.cards,
+            layout_file,
+            layout_mtime,
             preview,
             display: None,
             bg: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
             canvas: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
+            crop_buf: Image::rgb(0, 0, [0, 0, 0]),
             day_brightness: brightness,
             brightness,
             night_brightness,
@@ -417,10 +557,15 @@ impl App {
             follow_session,
             theme_name,
             mode: Mode::On,
-            mode_job: None,
+            session_in_flight: false,
             next_session_check: 0.0,
             last_wall: None,
             theme_mtime: None,
+            next_memory_check: now() + MEMORY_CHECK_SECONDS,
+            generation: 0,
+            pool: WorkerPool::new(WORKER_THREADS),
+            tx,
+            rx,
         };
         app.update_sun(now());
         app.theme_mtime = app.theme_stamp();
@@ -429,15 +574,15 @@ impl App {
 
     /// A backward wall-clock correction must not defer updates for its duration.
     fn check_clock(&mut self, now: f64) {
-        if let Some(last) = self.last_wall {
-            if now < last - 1.0 {
-                log::info("wall clock moved backward; rescheduling widgets");
-                self.next_session_check = 0.0;
-                self.next_sun_check = 0.0;
-                for s in &mut self.slots {
-                    s.next_due = 0.0;
-                    s.next_frame = 0.0;
-                }
+        if let Some(last) = self.last_wall
+            && now < last - 1.0
+        {
+            log::info("wall clock moved backward; rescheduling widgets");
+            self.next_session_check = 0.0;
+            self.next_sun_check = 0.0;
+            for s in &mut self.slots {
+                s.next_due = 0.0;
+                s.next_frame = 0.0;
             }
         }
         self.last_wall = Some(now);
@@ -464,15 +609,18 @@ impl App {
 
     /// Compose every widget into one full frame (no flash of blank cards).
     fn repaint(&mut self) -> io::Result<()> {
-        self.bg = background(&self.cards);
-        let mut base = self.bg.clone();
+        background_into(&mut self.bg, &self.cards);
+        self.canvas.data.copy_from_slice(&self.bg.data);
         for s in &mut self.slots {
-            let img = render(s, &self.bg);
+            render_into_scratch(s, &self.bg);
             s.dirty = false;
-            base.paste(&img, s.bx.0, s.bx.1);
-            s.last = Some(img);
+            self.canvas.paste(&s.scratch, s.bx.0, s.bx.1);
+            if let Some(last) = s.last.as_mut() {
+                std::mem::swap(&mut s.scratch, last);
+            } else {
+                s.last = Some(s.scratch.clone());
+            }
         }
-        self.canvas = base;
         self.display
             .as_mut()
             .expect("connected")
@@ -482,64 +630,176 @@ impl App {
     fn theme_stamp(&self) -> Option<SystemTime> {
         theme::theme_path(&self.theme_name)
             .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
+            .and_then(|p| file_mtime(&p))
     }
 
-    /// Every couple of seconds: follow lock/screensaver state and theme changes.
+    /// Hot-reload the active layout TOML on disk without tearing down the USB connection.
+    fn reload_layout(&mut self, now: f64) -> io::Result<()> {
+        let Some(path) = self.layout_file.clone() else {
+            return Ok(());
+        };
+        let stamp = file_mtime(&path);
+        if stamp == self.layout_mtime {
+            return Ok(());
+        }
+        self.layout_mtime = stamp;
+        log::info(&format!("layout changed; reloading {}", path.display()));
+        let cfg = match load_config(&path, false) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warning(&format!("layout reload failed; keeping current layout: {e}"));
+                return Ok(());
+            }
+        };
+        if cfg.display.contains_key("animation") {
+            log::warning("layout reload failed: animation is not supported; keeping current layout");
+            return Ok(());
+        }
+        let brightness = match brightness_value(&cfg.display, "brightness", Some(50)) {
+            Ok(Some(v)) => v,
+            Ok(None) => 50,
+            Err(e) => {
+                log::warning(&format!("layout reload failed: {e}; keeping current layout"));
+                return Ok(());
+            }
+        };
+        let dim_brightness = match brightness_value(&cfg.display, "dim_brightness", Some(10)) {
+            Ok(Some(v)) => v,
+            Ok(None) => 10,
+            Err(e) => {
+                log::warning(&format!("layout reload failed: {e}; keeping current layout"));
+                return Ok(());
+            }
+        };
+        let night_brightness = match brightness_value(&cfg.display, "night_brightness", None) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warning(&format!("layout reload failed: {e}; keeping current layout"));
+                return Ok(());
+            }
+        };
+        let loc = if night_brightness.is_some() {
+            match location(&cfg.display, &cfg.slots) {
+                Ok(l) => l,
+                Err(e) => {
+                    log::warning(&format!("layout reload failed: {e}; keeping current layout"));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(e) = apply_display_theme(&cfg.display) {
+            log::warning(&format!("layout theme reload failed; keeping current layout: {e}"));
+            return Ok(());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.cfg = cfg.display;
+        self.slots = cfg.slots;
+        self.cards = cfg.cards;
+        self.day_brightness = brightness;
+        self.brightness = brightness;
+        self.dim_brightness = dim_brightness;
+        self.night_brightness = night_brightness;
+        self.location = loc;
+        self.follow_session = truthy(&self.cfg, "follow_session", true) && self.preview.is_none();
+        self.theme_name = self
+            .cfg
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .unwrap_or("current")
+            .to_string();
+        self.theme_mtime = self.theme_stamp();
+        self.next_sun_check = 0.0;
+        self.update_sun(now);
+        if self.mode == Mode::On
+            && let Some(d) = self.display.as_mut()
+        {
+            d.set_brightness(self.brightness)?;
+        }
+        if self.mode != Mode::Off {
+            self.repaint()?;
+        }
+        Ok(())
+    }
+
+    /// Every couple of seconds: follow lock/screensaver state, theme changes, and layout edits.
     fn watch_session(&mut self, now: f64) -> io::Result<()> {
         self.check_clock(now);
-        if self.update_sun(now) && self.mode == Mode::On {
-            if let Some(d) = self.display.as_mut() {
-                log::info(&format!("brightness {} (sun)", self.brightness));
-                d.set_brightness(self.brightness)?;
-            }
+        if self.update_sun(now)
+            && self.mode == Mode::On
+            && let Some(d) = self.display.as_mut()
+        {
+            log::info(&format!("brightness {} (sun)", self.brightness));
+            d.set_brightness(self.brightness)?;
         }
         if now < self.next_session_check {
             return Ok(());
         }
-        if self.mode_job.is_none() {
-            if self.follow_session {
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(session::mode());
-                });
-                self.mode_job = Some(rx);
-            }
-            let stamp = self.theme_stamp();
-            if stamp != self.theme_mtime {
-                log::info(&format!("theme changed; reloading {}", self.theme_name));
-                match theme::load(&self.theme_name, None) {
-                    Err(e) => log::warning(&format!(
-                        "theme reload failed; retaining current colors: {e}"
-                    )),
-                    Ok(()) => {
-                        self.theme_mtime = stamp;
-                        if self.mode != Mode::Off {
-                            self.repaint()?;
-                        }
+        self.next_session_check = now + 2.0;
+        if self.follow_session && !self.session_in_flight {
+            self.session_in_flight = true;
+            let tx = self.tx.clone();
+            self.pool.spawn(move || {
+                let _ = tx.send(Event::Session(session::mode()));
+            });
+        }
+        self.reload_layout(now)?;
+        let stamp = self.theme_stamp();
+        if stamp != self.theme_mtime {
+            log::info(&format!("theme changed; reloading {}", self.theme_name));
+            match theme::load(&self.theme_name, None) {
+                Err(e) => log::warning(&format!(
+                    "theme reload failed; retaining current colors: {e}"
+                )),
+                Ok(()) => {
+                    self.theme_mtime = stamp;
+                    if self.mode != Mode::Off {
+                        self.repaint()?;
                     }
                 }
             }
         }
-        if let Some(rx) = &self.mode_job {
-            match rx.try_recv() {
-                Ok(new) => {
-                    self.mode_job = None;
-                    self.next_session_check = now + 2.0;
-                    if new != self.mode {
-                        self.apply_mode(new)?;
-                    }
+        Ok(())
+    }
+
+    fn handle_event(&mut self, ev: Event, now: f64) -> io::Result<()> {
+        match ev {
+            Event::SlotDone { generation, idx } => {
+                if generation != self.generation {
+                    return Ok(());
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    log::error("session state check failed; retrying");
-                    self.mode_job = None;
-                    self.next_session_check = now + 2.0;
+                if let Some(s) = self.slots.get_mut(idx) {
+                    s.in_flight = false;
+                    s.ready = true;
+                    s.dirty = true;
+                    // align to wall clock so e.g. the clock ticks right on the second
+                    let mut iv = s.widget.next_delay();
+                    if !iv.is_finite() || iv <= 0.0 {
+                        log::error(&format!(
+                            "{}.next_delay() returned {iv}; using interval {}",
+                            s.widget.kind(),
+                            s.widget.interval()
+                        ));
+                        iv = s.widget.interval();
+                    }
+                    s.next_due = ((now / iv).floor() + 1.0) * iv;
+                    s.next_frame = 0.0; // new data may need a faster animation cadence
                 }
             }
-        } else {
-            self.next_session_check = now + 2.0;
+            Event::Session(new) => {
+                self.session_in_flight = false;
+                if new != self.mode {
+                    self.apply_mode(new)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_events(&mut self, now: f64) -> io::Result<()> {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle_event(ev, now)?;
         }
         Ok(())
     }
@@ -582,32 +842,55 @@ impl App {
 
     fn schedule(&mut self, now: f64) {
         self.check_clock(now);
-        for s in &mut self.slots {
-            if s.job.is_none() && now >= s.next_due {
-                s.job = Some(spawn_update(&s.widget, false));
-            }
-            if s.job.as_ref().is_some_and(|j| j.is_finished()) {
-                let _ = s.job.take().map(|j| j.join());
-                s.ready = true;
-                s.dirty = true;
-                // align to wall clock so e.g. the clock ticks right on the second
-                let mut iv = s.widget.next_delay();
-                if !iv.is_finite() || iv <= 0.0 {
-                    log::error(&format!(
-                        "{}.next_delay() returned {iv}; using interval {}",
-                        s.widget.kind(),
-                        s.widget.interval()
-                    ));
-                    iv = s.widget.interval();
-                }
-                s.next_due = ((now / iv).floor() + 1.0) * iv;
-                s.next_frame = 0.0; // new data may need a faster animation cadence
+        let epoch = self.generation;
+        for (idx, s) in self.slots.iter_mut().enumerate() {
+            if !s.in_flight && now >= s.next_due {
+                s.in_flight = true;
+                let w = s.widget.clone();
+                let tx = self.tx.clone();
+                self.pool.spawn(move || {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.update()));
+                    if r.is_err() {
+                        log::error(&format!("{}.update failed", w.kind()));
+                    }
+                    let _ = tx.send(Event::SlotDone {
+                        generation: epoch,
+                        idx,
+                    });
+                });
             }
             if s.widget.frame_interval().is_some() && s.ready && now >= s.next_frame {
                 // animation: redraw, don't re-fetch
                 s.dirty = true;
                 s.next_frame = s.widget.next_frame(now);
             }
+        }
+    }
+
+    /// Next wall-clock deadline so the main loop sleeps until work is actually due.
+    fn next_wait(&self, now: f64, stop_at: Option<f64>) -> Duration {
+        let mut due = self.next_session_check.min(self.next_memory_check);
+        if self.location.is_some() && self.night_brightness.is_some() {
+            due = due.min(self.next_sun_check);
+        }
+        if let Some(end) = stop_at {
+            due = due.min(end);
+        }
+        if self.mode != Mode::Off {
+            for s in &self.slots {
+                if !s.in_flight {
+                    due = due.min(s.next_due);
+                }
+                if s.widget.frame_interval().is_some() && s.ready {
+                    due = due.min(s.next_frame);
+                }
+            }
+        }
+        let secs = (due - now).max(0.0);
+        if secs == 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(secs).min(MAX_IDLE_WAIT)
         }
     }
 
@@ -619,18 +902,24 @@ impl App {
             }
             s.dirty = false;
             let (x, y, _, _) = s.bx;
-            let img = render(s, &self.bg);
+            render_into_scratch(s, &self.bg);
             let bbox = match &s.last {
-                None => Some((0, 0, img.w, img.h)),
-                Some(last) => img.diff_bbox(last),
+                None => Some((0, 0, s.scratch.w, s.scratch.h)),
+                Some(last) => s.scratch.diff_bbox(last),
             };
             if let Some((x0, y0, x1, y1)) = bbox {
-                let region = img.crop(x0, y0, x1, y1);
-                self.canvas.paste(&region, x + x0, y + y0);
-                s.last = Some(img);
-                display.show_region(&region, x + x0, y + y0)?;
+                s.scratch.crop_into(&mut self.crop_buf, x0, y0, x1, y1);
+                self.canvas.paste(&self.crop_buf, x + x0, y + y0);
+                if let Some(last) = s.last.as_mut() {
+                    std::mem::swap(&mut s.scratch, last);
+                } else {
+                    s.last = Some(s.scratch.clone());
+                }
+                display.show_region(&self.crop_buf, x + x0, y + y0)?;
+            } else if let Some(last) = s.last.as_mut() {
+                std::mem::swap(&mut s.scratch, last);
             } else {
-                s.last = Some(img);
+                s.last = Some(s.scratch.clone());
             }
         }
         if display.needs_full() {
@@ -639,7 +928,7 @@ impl App {
         Ok(())
     }
 
-    pub fn run(&mut self, once: bool, sample: bool) -> Result<(), String> {
+    pub fn run(&mut self, once: bool, sample: bool, duration: Option<f64>) -> Result<(), String> {
         if let Err(e) = self.connect() {
             if self.preview.is_some() {
                 return Err(e.to_string()); // a PNG path error cannot be fixed by reconnecting
@@ -659,35 +948,64 @@ impl App {
             return self.flush().map_err(|e| e.to_string());
         }
         if once {
-            let jobs: Vec<JoinHandle<()>> = self
-                .slots
-                .iter()
-                .map(|s| spawn_update(&s.widget, true))
-                .collect();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while jobs.iter().any(|j| !j.is_finished()) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
+            let epoch = self.generation;
+            let total = self.slots.len();
+            for (idx, s) in self.slots.iter_mut().enumerate() {
+                s.in_flight = true;
+                let w = s.widget.clone();
+                let tx = self.tx.clone();
+                self.pool.spawn(move || {
+                    let r =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.update_once()));
+                    if r.is_err() {
+                        log::error(&format!("{}.update_once failed", w.kind()));
+                    }
+                    let _ = tx.send(Event::SlotDone {
+                        generation: epoch,
+                        idx,
+                    });
+                });
             }
-            let pending = jobs.iter().filter(|j| !j.is_finished()).count();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut finished = 0usize;
+            while finished < total {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match self.rx.recv_timeout(left) {
+                    Ok(Event::SlotDone { generation, idx }) if generation == epoch => {
+                        if let Some(s) = self.slots.get_mut(idx) {
+                            s.in_flight = false;
+                            s.ready = true;
+                            s.dirty = true;
+                        }
+                        finished += 1;
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let pending = total.saturating_sub(finished);
             if pending > 0 {
                 log::warning(&format!(
                     "{pending} widget update(s) did not finish within 60 seconds"
                 ));
             }
-            for (s, j) in self.slots.iter_mut().zip(&jobs) {
-                if j.is_finished() {
-                    s.ready = true;
-                    s.dirty = true;
-                }
-            }
             return self.flush().map_err(|e| e.to_string());
         }
+        let stop_at = duration.map(|d| now() + d);
         while RUNNING.load(Ordering::SeqCst) {
-            let now = now();
+            let t = now();
+            if stop_at.is_some_and(|end| t >= end) {
+                break;
+            }
             let step = (|| -> io::Result<()> {
-                self.watch_session(now)?;
+                self.drain_events(t)?;
+                self.watch_session(t)?;
                 if self.mode != Mode::Off {
-                    self.schedule(now);
+                    self.schedule(t);
                     self.flush()?;
                 }
                 Ok(())
@@ -700,9 +1018,50 @@ impl App {
                 log::error(&format!("display I/O error; reconnecting: {e}"));
                 self.reconnect();
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if t >= self.next_memory_check {
+                self.next_memory_check = t + MEMORY_CHECK_SECONDS;
+                if !self.check_memory() {
+                    return Err("memory limit exceeded; exiting for a clean restart".into());
+                }
+            }
+            let wait = self.next_wait(now(), stop_at);
+            if !wait.is_zero()
+                && let Ok(ev) = self.rx.recv_timeout(wait)
+                && let Err(e) = self.handle_event(ev, now())
+            {
+                if self.preview.is_some() {
+                    return Err(e.to_string());
+                }
+                log::error(&format!("display I/O error; reconnecting: {e}"));
+                self.reconnect();
+            }
         }
         Ok(())
+    }
+
+    /// Log the heap before and after handing freed memory back to the OS: a drop means
+    /// allocator fragmentation, a heap that stays high means a leak. False past the limit.
+    fn check_memory(&self) -> bool {
+        let Some(before) = sys::anon_kb() else {
+            return true;
+        };
+        unsafe { libc::malloc_trim(0) };
+        let after = sys::anon_kb().unwrap_or(before);
+        let mb = |kb: u64| kb as f64 / 1024.0;
+        log::info(&format!(
+            "memory {:.1} MB ({:.1} MB after trim)",
+            mb(before),
+            mb(after)
+        ));
+        if after > MEMORY_LIMIT_KB {
+            log::error(&format!(
+                "memory {:.0} MB is past the {:.0} MB limit; restarting",
+                mb(after),
+                mb(MEMORY_LIMIT_KB)
+            ));
+            return false;
+        }
+        true
     }
 
     fn reconnect(&mut self) {
@@ -724,10 +1083,10 @@ impl App {
 
     /// On exit: don't leave a frozen dashboard lit (unless it was a one-shot render).
     pub fn close(&mut self, once: bool) {
-        if let Some(d) = self.display.as_mut() {
-            if !once {
-                let _ = d.set_brightness(0);
-            }
+        if let Some(d) = self.display.as_mut()
+            && !once
+        {
+            let _ = d.set_brightness(0);
         }
         self.display = None;
     }
@@ -792,5 +1151,134 @@ mod tests {
             cfg.insert("brightness".into(), value);
             assert!(brightness_value(&cfg, "brightness", Some(50)).is_err());
         }
+    }
+
+    #[test]
+    fn font_scale_validation() {
+        assert_eq!(font_scale(None).unwrap(), None);
+        assert_eq!(
+            font_scale(Some(&toml::Value::String("match".into()))).unwrap(),
+            None
+        );
+        assert_eq!(
+            font_scale(Some(&toml::Value::String("0.8".into()))).unwrap(),
+            Some(0.8)
+        );
+        for value in [
+            toml::Value::Integer(0),
+            toml::Value::Float(-1.0),
+            toml::Value::Float(f64::NAN),
+            toml::Value::Float(f64::INFINITY),
+            toml::Value::Float(4.1),
+            toml::Value::Boolean(true),
+        ] {
+            assert!(font_scale(Some(&value)).is_err());
+        }
+    }
+
+    #[test]
+    fn margin_rejects_out_of_range_and_wrapping_values() {
+        assert_eq!(margin(None).unwrap(), None);
+        assert_eq!(margin(Some(&toml::Value::Integer(40))).unwrap(), Some(40));
+        for value in [-1, 41, i64::MAX] {
+            assert!(margin(Some(&toml::Value::Integer(value))).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_config_fixtures_are_rejected() {
+        for bad in [
+            "[[widget]]\ntype = \"clock\"\nbox = [9223372036854775807, 0, 1, 1]\n",
+            "[[widget]]\ntype = \"clock\"\nbox = [0, 0, 100, 100]\n[[widget]]\ntype = \"clock\"\nbox = [50, 0, 100, 100]\n",
+            "[[widget]]\ntype = \"clock\"\nbox = [0, 0, 100, 100]\nframe = false\n",
+            "widget = \"clock\"\n",
+            "[[widget]]\ntype = \"unknown\"\nbox = [0, 0, 100, 100]\n",
+        ] {
+            assert!(load_config_str(bad, true).is_err(), "expected error for: {bad}");
+        }
+        assert!(
+            load_config_str(
+                "[display]\nfont_scale = \"match\"\n[[widget]]\ntype = \"clock\"\nbox = [0, 0, 800, 480]\n",
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn all_committed_layouts_render_sample_data_and_keep_memory_flat() {
+        let mut layouts: Vec<PathBuf> = std::fs::read_dir(LAYOUTS)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+        layouts.sort();
+        assert!(!layouts.is_empty());
+
+        let out = std::env::temp_dir().join(format!("turzx-test-{}.png", std::process::id()));
+        for path in &layouts {
+            let cfg = load_config(path, true).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // Fall back to the built-in default palette when Omarchy theme files are absent
+            // (e.g. headless CI or sandboxed test runs), while still validating font/margin.
+            if let Err(e) = apply_display_theme(&cfg.display) {
+                assert!(
+                    e.contains("colors.toml") || e.contains("No such file"),
+                    "{}: unexpected theme error: {e}",
+                    path.display()
+                );
+                let scale = font_scale(cfg.display.get("font_scale")).unwrap();
+                let m = margin(cfg.display.get("margin")).unwrap();
+                let font = cfg.display.get("font").and_then(|v| v.as_str());
+                let _ = theme::use_font(font, scale);
+                theme::set_margin(m);
+            }
+            let mut app = App::new(
+                cfg,
+                Some(path.clone()),
+                Some(out.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+            app.run(true, true, None)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(out.exists(), "preview not written for {}", path.display());
+        }
+
+        // Stress-test 40 repeated redraws of compact5 to ensure buffer reuse keeps memory flat.
+        let compact5 = Path::new(LAYOUTS).join("compact5.toml");
+        let cfg = load_config(&compact5, true).unwrap();
+        let _ = apply_display_theme(&cfg.display);
+        let mut app = App::new(
+            cfg,
+            Some(compact5),
+            Some(out.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        app.connect().unwrap();
+        for s in &mut app.slots {
+            s.widget.sample();
+            s.ready = true;
+            s.dirty = true;
+        }
+        app.flush().unwrap();
+        let initial_caps: Vec<usize> = app.slots.iter().map(|s| s.scratch.data.capacity()).collect();
+        unsafe { libc::malloc_trim(0) };
+        let rss_before = sys::anon_kb().unwrap_or(0);
+        for _ in 0..40 {
+            for s in &mut app.slots {
+                s.dirty = true;
+            }
+            app.flush().unwrap();
+        }
+        unsafe { libc::malloc_trim(0) };
+        let rss_after = sys::anon_kb().unwrap_or(0);
+        let after_caps: Vec<usize> = app.slots.iter().map(|s| s.scratch.data.capacity()).collect();
+        assert_eq!(initial_caps, after_caps, "slot scratch buffers reallocated");
+        // Allow small allocator variance, fail on any runaway growth (> 8 MB over 40 frames).
+        assert!(
+            rss_after.saturating_sub(rss_before) < 8 * 1024,
+            "anonymous RSS grew from {rss_before} kB to {rss_after} kB over 40 frames"
+        );
+        let _ = std::fs::remove_file(&out);
     }
 }

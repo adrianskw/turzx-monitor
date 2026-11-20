@@ -15,10 +15,13 @@ use crate::widget::{Opts, Widget, interval};
 const PROVIDERS: [(&str, &str, &str, Rgb); 3] = [
     ("claude", "Claude", "claude-usage", [222, 115, 86]),
     ("codex", "Codex", "codex-usage", [116, 170, 156]),
-    ("agy", "Antigravity", "agy", [80, 140, 245]), // Gemini models' shared quota
+    ("agy", "Antigravity", "agy", [80, 140, 245]),
 ];
+/// Dedicated Argon weekly bar/percentage tint: brighter sky-blue paired with Antigravity blue.
+const ARGON_COLOR: Rgb = [135, 185, 255];
 const FORMAT: &str = "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}";
 const WEEK: f64 = 7.0 * 86400.0;
+const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the span.
 
 fn provider(p: &str) -> (&'static str, &'static str, &'static str, Rgb) {
     *PROVIDERS
@@ -244,8 +247,80 @@ enum Value {
     Usage(i64, i64, String, String),
 }
 
+struct ResetGrant {
+    count: u32,
+    expires_at: Option<f64>,
+}
+
+struct ResetInventory {
+    grants: Vec<ResetGrant>,
+    observed_at: f64,
+}
+
+impl ResetInventory {
+    fn parse(data: &serde_json::Value) -> Option<Self> {
+        let grants = data
+            .get("grants")?
+            .as_array()?
+            .iter()
+            .map(|g| {
+                let count = u32::try_from(g.get("count")?.as_u64()?).ok()?;
+                let value = g.get("expires_at")?;
+                let expires_at = if value.is_null() {
+                    None
+                } else {
+                    Some(value.as_f64()?)
+                };
+                Some(ResetGrant { count, expires_at })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            grants,
+            observed_at: data.get("observed_at")?.as_f64()?,
+        })
+    }
+
+    fn status(&self, at: f64) -> Option<(u32, Option<f64>)> {
+        let age = at - self.observed_at;
+        if !age.is_finite() || !(-5.0..=600.0).contains(&age) {
+            return None;
+        }
+        let (mut count, mut expiry): (u32, Option<f64>) = (0, None);
+        for g in &self.grants {
+            if g.count > 1000 || g.expires_at.is_some_and(|t| !t.is_finite()) {
+                return None;
+            }
+            if g.expires_at.is_none_or(|t| t > at) {
+                count = count.checked_add(g.count)?;
+                if g.count > 0
+                    && let Some(end) = g.expires_at
+                {
+                    expiry = Some(expiry.map_or(end, |old| old.min(end)));
+                }
+            }
+        }
+        (count <= 1000).then_some((count, expiry))
+    }
+}
+
+fn fetch_reset_inventory(provider: &str) -> Option<ResetInventory> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/reset_credits.py");
+    let (out, status) = run("/usr/bin/python3", &[script, provider], 20.0, None, None)?;
+    if status != 0 {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let inventory = ResetInventory::parse(&data)?;
+    inventory.status(now())?;
+    Some(inventory)
+}
+
 struct State {
+    agy_argon: Option<(i64, String)>,
     data: HashMap<String, Value>,
+    reset_credits: Option<u32>,
+    reset_inventory: HashMap<String, ResetInventory>,
+    reset_tried: HashMap<String, f64>,
     fetched: HashMap<String, f64>,
     tried: HashMap<String, f64>,
     updated_at: HashMap<String, f64>,
@@ -285,10 +360,32 @@ fn run_cli(
         .ok_or_else(|| "TimeoutExpired".to_string())
 }
 
-/// Antigravity's `/usage`, answered in print mode without a model turn or quota. Its Gemini
-/// group (Flash and Pro share one quota) has a 5-hour and a weekly bucket, each a remaining
-/// fraction and a reset time; the Claude/GPT group is ignored.
-fn fetch_agy(cmd: &str) -> Result<Value, String> {
+/// The codex-usage CLI caches the raw response, including earned reset credits.
+/// Only trust a fresh cache from the usage fetch, and never print its account data.
+fn codex_reset_credits() -> Option<u32> {
+    let path = std::path::PathBuf::from(std::env::var_os("HOME")?)
+        .join(".cache/waybar-ai-usage/codex.json");
+    let modified = path.metadata().ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
+    if age > std::time::Duration::from_secs(75) {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    parse_codex_reset_credits(&data)
+}
+
+fn parse_codex_reset_credits(data: &serde_json::Value) -> Option<u32> {
+    let count = data
+        .get("rate_limit_reset_credits")?
+        .get("available_count")?
+        .as_u64()?;
+    u32::try_from(count).ok()
+}
+
+/// Fetch Gemini and Argon quota pools together; third-party model quotas are excluded.
+/// Returns `(primary_usage, argon_7d)` where `argon_7d` is `Some((pct, reset))` when both
+/// the shared Gemini pool and a weekly Argon pool are reported.
+fn fetch_agy(cmd: &str) -> Result<(Value, Option<(i64, String)>), String> {
     // A lapsed login makes agy open a Google sign-in tab even in print mode; with no
     // display and BROWSER failing, it just errors and the card shows it as stale.
     let mut env: Vec<(String, String)> = std::env::vars()
@@ -310,22 +407,40 @@ fn fetch_agy(cmd: &str) -> Result<Value, String> {
         tmp.to_str(),
     )?;
     let v: serde_json::Value = serde_json::from_str(&out).map_err(json_err)?;
-    let groups = key(key(key(&v, "command")?, "data")?, "groups")?
+    parse_agy_pools(&v)
+}
+
+fn parse_agy_pools(v: &serde_json::Value) -> Result<(Value, Option<(i64, String)>), String> {
+    let groups = key(key(key(v, "command")?, "data")?, "groups")?
         .as_array()
         .ok_or("TypeError")?;
-    let group = groups
+    let gemini = groups
         .iter()
         .find(|g| {
-            g.get("name")
-                .map(|n| {
-                    n.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| n.to_string())
-                })
-                .unwrap_or_default()
-                .starts_with("Gemini")
+            let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            name.starts_with("Gemini") && !name.contains("Argon")
         })
-        .ok_or("StopIteration")?;
+        .and_then(|g| parse_agy_group(g).ok());
+    let argon = groups
+        .iter()
+        .find(|g| {
+            let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            name.starts_with("Gemini") && name.contains("Argon")
+        })
+        .and_then(|g| parse_agy_group(g).ok());
+
+    match (gemini, argon) {
+        (Some(gemini_usage), Some(Value::Usage(_, argon_seven, _, argon_r7))) => {
+            let argon_7d = (argon_r7 != NO_WINDOW).then_some((argon_seven, argon_r7));
+            Ok((gemini_usage, argon_7d))
+        }
+        (Some(gemini_usage), _) => Ok((gemini_usage, None)),
+        (None, Some(argon_usage)) => Ok((argon_usage, None)),
+        (None, None) => Err("ValueError".into()),
+    }
+}
+
+fn parse_agy_group(group: &serde_json::Value) -> Result<Value, String> {
     let mut found: HashMap<&str, (i64, String)> = HashMap::new();
     for b in key(group, "buckets")?.as_array().ok_or("TypeError")? {
         let win = match b.get("window").and_then(|w| w.as_str()) {
@@ -338,8 +453,11 @@ fn fetch_agy(cmd: &str) -> Result<Value, String> {
             serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
             serde_json::Value::String(s) => s.trim().parse().map_err(|_| "ValueError")?,
             _ => return Err("TypeError".into()),
+        };
+        if !left.is_finite() {
+            return Err("ValueError".into());
         }
-        .clamp(0.0, 1.0);
+        let left = left.clamp(0.0, 1.0);
         let reset = if left >= 1.0 {
             "not started".to_string() // an untouched window's reset just trails the clock
         } else {
@@ -350,8 +468,12 @@ fn fetch_agy(cmd: &str) -> Result<Value, String> {
         };
         found.insert(win, (pyround(100.0 * (1.0 - left)) as i64, reset));
     }
-    let (five, r5) = found.get("5h").cloned().ok_or("KeyError")?;
-    let (seven, r7) = found.get("7d").cloned().ok_or("KeyError")?;
+    // A missing bucket is different from an unused bucket whose timer has not started.
+    if found.is_empty() {
+        return Err("ValueError".into());
+    }
+    let (five, r5) = found.get("5h").cloned().unwrap_or((0, NO_WINDOW.into()));
+    let (seven, r7) = found.get("7d").cloned().unwrap_or((0, NO_WINDOW.into()));
     Ok(Value::Usage(five, seven, r5, r7))
 }
 
@@ -424,7 +546,11 @@ impl AiUsage {
             workweek,
             session_pct,
             state: Mutex::new(State {
+                agy_argon: None,
                 data,
+                reset_credits: None,
+                reset_inventory: HashMap::new(),
+                reset_tried: HashMap::new(),
                 fetched: HashMap::new(),
                 tried: HashMap::new(),
                 updated_at: HashMap::new(),
@@ -464,6 +590,25 @@ impl AiUsage {
             );
         }
         pace_pct(reset, win, elapsed)
+    }
+
+    fn resets(&self, s: &State, provider: &str) -> Option<(u32, Option<f64>)> {
+        let status = s
+            .reset_inventory
+            .get(provider)
+            .and_then(|v| v.status(s.preview_now.unwrap_or_else(now)));
+        if provider == "codex"
+            && let Some(count) = s.reset_credits
+        {
+            let raw_count: u64 = s
+                .reset_inventory
+                .get(provider)
+                .map_or(0, |v| v.grants.iter().map(|g| g.count as u64).sum());
+            if status.is_none_or(|v| v.0 != count && raw_count != count as u64) {
+                return Some((count, None));
+            }
+        }
+        status
     }
 
     fn pct_color(d: &D, pct: i64, pace: Option<f64>) -> Rgb {
@@ -515,6 +660,10 @@ impl AiUsage {
             for (((win, bar_h, pct_f, reset_f), (pct, reset)), cy) in
                 rows.iter().zip([(*five, r5), (*seven, r7)]).zip(centers)
             {
+                if reset == NO_WINDOW {
+                    d.text_right(pct_right, cy - size_of(pct_f) * 0.62, "n/a", pct_f, muted);
+                    continue;
+                }
                 d.bar(
                     bx,
                     cy - bar_h / 2.0,
@@ -561,11 +710,11 @@ impl AiUsage {
     }
 
     /// Per provider: logo with "5h 43%   7d 31%" over the bars, then a thick 5h bar and a
-    /// thin 7d bar, each with its reset countdown in a right-hand column. The bars share one
-    /// width (one scale, so the pace ticks line up) and fill the rest of the card.
+    /// thin 7d bar (plus a second thin 7d bar for Antigravity's Argon pool when present),
+    /// each with its reset countdown in the right-hand column. All bars share one scale.
     fn draw_stacked(&self, d: &mut D, s: &State, w: f64, h: f64, y: f64) {
         let (f, small) = (bold(22.0), regular(17.0));
-        let logo = 24.0;
+        let logo: f64 = 24.0;
         let pad = d.t.pad as f64;
         let (text, muted, card) = (d.t.text, d.t.muted, d.t.card);
         let right = w - pad;
@@ -579,30 +728,53 @@ impl AiUsage {
         };
         let n = self.providers.len();
         let block = (h - 2.0 * y) / n as f64;
-        let mut rows = None;
-        if d.t.margin.is_some() {
-            // per provider: header (logo), the 5h bar, the 7d bar with its reset text; 6 px
-            // apart, the spare height between providers, the first and last on the margins
-            let heights = vec![(logo as f64).max(y1 - y0), 16.0, 8f64.max(sy1 - sy0)];
-            let groups = vec![heights.clone(); n];
-            let tops = theme::spread(pad, h - pad, &groups, Some(6.0), 2.0, None);
-            rows = Some(
+        let has_three_bars = |p: &str| {
+            p == "agy"
+                && s.agy_argon.is_some()
+                && matches!(s.data.get(p), Some(Value::Usage(..)))
+        };
+        let any_three_bars = self.providers.iter().any(|p| has_three_bars(p));
+        let logo: f64 = if any_three_bars { 22.0 } else { logo };
+        let bar5_px: f64 = if any_three_bars { 12.0 } else { 16.0 };
+        let bar7_px: f64 = if any_three_bars { 7.0 } else { 8.0 };
+        let head_h = logo.max(y1 - y0);
+        let bar5_h = bar5_px.max(sy1 - sy0);
+        let bar7_h = bar7_px.max(sy1 - sy0);
+        let rows = if d.t.margin.is_some() {
+            let groups: Vec<Vec<f64>> = self
+                .providers
+                .iter()
+                .map(|p| {
+                    if has_three_bars(p) {
+                        vec![head_h, bar5_h, bar7_h, bar7_h]
+                    } else {
+                        vec![head_h, bar5_h, bar7_h]
+                    }
+                })
+                .collect();
+            let inside = if any_three_bars { 5.0 } else { 6.0 };
+            let tops = theme::spread(pad, h - pad, &groups, Some(inside), 2.0, None);
+            Some(
                 tops.iter()
-                    .map(|g| {
+                    .zip(&groups)
+                    .map(|(g, hs)| {
                         g.iter()
-                            .zip(&heights)
+                            .zip(hs)
                             .map(|(top, hh)| *top as f64 + hh / 2.0)
                             .collect::<Vec<f64>>()
                     })
                     .collect::<Vec<_>>(),
-            );
-        }
+            )
+        } else {
+            None
+        };
         for (i, p) in self.providers.iter().enumerate() {
             let color = provider(p).3;
             let top = y + i as f64 * block;
-            let (head, row5, row7) = match &rows {
-                Some(r) => (r[i][0], r[i][1], r[i][2]),
-                None => (top + block * 0.22, top + block * 0.56, top + block * 0.82), // row centres
+            let three_bars = has_three_bars(p);
+            let head = match &rows {
+                Some(r) => r[i][0],
+                None => top + block * if three_bars { 0.18 } else { 0.22 },
             };
             d.icon(pad, px(head - logo / 2.0) as f64, p, logo as i32, 1.0);
             let x = pad + logo + 12.0;
@@ -620,16 +792,182 @@ impl AiUsage {
             let (space, pct_w) = (f.length(" "), f.length("99%"));
             let ty = head - (y0 + y1) / 2.0;
             let end5 = label(d, x, head, "5h", muted) + space + pct_w;
-            d.text_right(end5, ty, &pct_text(*five as f64), &f, text);
+            let five_text = if r5 == NO_WINDOW {
+                "n/a".to_string()
+            } else {
+                pct_text(*five as f64)
+            };
+            d.text_right(
+                end5,
+                ty,
+                &five_text,
+                &f,
+                if r5 == NO_WINDOW { muted } else { text },
+            );
             let end7 = pad + bw;
             label(d, end7 - pct_w - space - f.length("7d"), head, "7d", muted);
-            d.text_right(end7, ty, &pct_text(*seven as f64), &f, text);
-            for (win, cy, bh, pct, pace, reset) in [
-                ("5h", row5, 16.0, *five, pace5, r5),
-                ("7d", row7, 8.0, *seven, pace7, r7),
-            ] {
+            let seven_text = if r7 == NO_WINDOW {
+                "n/a".to_string()
+            } else {
+                pct_text(*seven as f64)
+            };
+            d.text_right(
+                end7,
+                ty,
+                &seven_text,
+                &f,
+                if r7 == NO_WINDOW { muted } else { text },
+            );
+            if three_bars && let Some((argon_pct, _)) = &s.agy_argon {
+                d.text_right(
+                    right,
+                    ty,
+                    &pct_text(*argon_pct as f64),
+                    &f,
+                    ARGON_COLOR,
+                );
+            }
+            if let Some((count, expiry)) = self.resets(s, p) {
+                let seconds = expiry.map(|t| (t - s.preview_now.unwrap_or_else(now)).max(0.0));
+                let caption = if count > 0 {
+                    seconds.map(|r| {
+                        let (unit, span) = if r >= 86400.0 {
+                            ("d", 86400.0)
+                        } else if r >= 3600.0 {
+                            ("h", 3600.0)
+                        } else {
+                            ("m", 60.0)
+                        };
+                        format!("{}{unit}", (r / span).ceil().clamp(1.0, 99.0) as u64)
+                    })
+                } else {
+                    None
+                };
+                // Three tick slots and a three-character expiry share the
+                // five-character timer column, at the same font size.
+                let counter_font = small.clone();
+                let slots = 3;
+                let shown = count.min(slots);
+                let tick_height = px(sy1 - sy0).max(1) as f64;
+                for j in 0..shown {
+                    let tx = px(right - 3.0 - j as f64 * 5.0) as f64;
+                    let top = px(head - tick_height / 2.0) as f64;
+                    if count > slots && j == slots - 1 {
+                        let mid = top + (tick_height / 2.0).floor();
+                        d.rectangle(tx - 1.0, mid - 1.0, tx + 3.0, mid + 1.0, d.t.green);
+                        d.rectangle(tx + 1.0, mid - 3.0, tx + 1.0, mid + 3.0, d.t.green);
+                    } else {
+                        d.rectangle(tx, top, tx + 2.0, top + tick_height - 1.0, d.t.green);
+                    }
+                }
+                if shown > 0
+                    && let Some(caption) = caption
+                {
+                    let (_, cy0, _, cy1) = counter_font.bbox("0");
+                    let c = if seconds.is_some_and(|r| r <= 86400.0) {
+                        d.t.yellow
+                    } else {
+                        muted
+                    };
+                    d.text_right(
+                        right - 19.0,
+                        head - (cy0 + cy1) / 2.0,
+                        &caption,
+                        &counter_font,
+                        c,
+                    );
+                }
+            }
+            struct BarRow<'a> {
+                win: &'a str,
+                cy: f64,
+                bh: f64,
+                pct: i64,
+                pace: Option<f64>,
+                reset: &'a str,
+                color: Rgb,
+            }
+            let mut bar_rows: Vec<BarRow<'_>> = if three_bars {
+                let (row5, row7) = match &rows {
+                    Some(r) => (r[i][1], r[i][2]),
+                    None => (top + block * 0.46, top + block * 0.70),
+                };
+                vec![
+                    BarRow {
+                        win: "5h",
+                        cy: row5,
+                        bh: bar5_px,
+                        pct: *five,
+                        pace: pace5,
+                        reset: r5.as_str(),
+                        color,
+                    },
+                    BarRow {
+                        win: "7d",
+                        cy: row7,
+                        bh: bar7_px,
+                        pct: *seven,
+                        pace: pace7,
+                        reset: r7.as_str(),
+                        color,
+                    },
+                ]
+            } else {
+                let (row5, row7) = match &rows {
+                    Some(r) => (r[i][1], r[i][2]),
+                    None => (top + block * 0.56, top + block * 0.82),
+                };
+                vec![
+                    BarRow {
+                        win: "5h",
+                        cy: row5,
+                        bh: bar5_px,
+                        pct: *five,
+                        pace: pace5,
+                        reset: r5.as_str(),
+                        color,
+                    },
+                    BarRow {
+                        win: "7d",
+                        cy: row7,
+                        bh: bar7_px,
+                        pct: *seven,
+                        pace: pace7,
+                        reset: r7.as_str(),
+                        color,
+                    },
+                ]
+            };
+            if three_bars && let Some((argon_pct, argon_reset)) = &s.agy_argon {
+                let row_argon = match &rows {
+                    Some(r) => r[i][3],
+                    None => top + block * 0.88,
+                };
+                bar_rows.push(BarRow {
+                    win: "7d",
+                    cy: row_argon,
+                    bh: bar7_px,
+                    pct: *argon_pct,
+                    pace: self.pace(s, p, argon_reset, "7d"),
+                    reset: argon_reset.as_str(),
+                    color: ARGON_COLOR,
+                });
+            }
+            for BarRow {
+                win,
+                cy,
+                bh,
+                pct,
+                pace,
+                reset,
+                color: bar_color,
+            } in bar_rows
+            {
+                if reset == NO_WINDOW {
+                    continue;
+                }
                 let by = px(cy - bh / 2.0) as f64;
-                d.bar(pad, by, bw, bh, pct as f64, Some(color), 1.0);
+                d.bar(pad, by, bw, bh, pct as f64, Some(bar_color), 1.0);
                 if win == "7d" && self.session_pct != 0.0 && bw * self.session_pct / 100.0 >= 2.0 {
                     // Skip notches too close to distinguish on this bar.
                     for k in 1..(100.0 / self.session_pct).ceil() as i64 {
@@ -681,6 +1019,10 @@ impl AiUsage {
             [("5h", *five, r5, 16.0, 13.0), ("7d", *seven, r7, 47.0, 8.0)]
         {
             d.text(51.0, y, label, &bold(13.0), muted);
+            if reset == NO_WINDOW {
+                d.text_right(w - 77.0, y - 2.0, "n/a", &bold(17.0), muted);
+                continue;
+            }
             d.bar(82.0, y + 5.0, 177.0, bar_h, pct as f64, Some(color), 1.0);
             let pace = self.pace(s, p, reset, label);
             if let Some(pace) = pace {
@@ -724,12 +1066,47 @@ impl Widget for AiUsage {
                 s.tried.insert(p.clone(), mono()); // failures wait out fetch_every too
             }
             let cmd = provider(p).2;
-            let result = if p == "agy" {
-                fetch_agy(cmd)
+            let (result, agy_argon) = if p == "agy" {
+                match fetch_agy(cmd) {
+                    Ok((usage, argon)) => (Ok(usage), Some(argon)),
+                    Err(error) => (Err(error), None),
+                }
             } else {
-                fetch(cmd)
+                (fetch(cmd), None)
+            };
+            let reset_credits = if p == "codex" && result.is_ok() {
+                codex_reset_credits()
+            } else {
+                None
+            };
+            let poll_resets = if matches!(p.as_str(), "claude" | "codex") && result.is_ok() {
+                let mut s = self.state.lock().unwrap();
+                let due = s.reset_tried.get(p).is_none_or(|t| mono() - t >= 300.0);
+                if due {
+                    s.reset_tried.insert(p.clone(), mono());
+                }
+                due
+            } else {
+                false
+            };
+            let inventory = if poll_resets {
+                fetch_reset_inventory(p)
+            } else {
+                None
             };
             let mut s = self.state.lock().unwrap();
+            if let Some(argon) = agy_argon {
+                s.agy_argon = argon;
+            }
+            if poll_resets || result.is_err() {
+                s.reset_inventory.remove(p);
+                if let Some(inventory) = inventory {
+                    s.reset_inventory.insert(p.clone(), inventory);
+                }
+            }
+            if p == "codex" {
+                s.reset_credits = reset_credits;
+            }
             match result {
                 Ok(v) => {
                     s.data.insert(p.clone(), v);
@@ -753,9 +1130,35 @@ impl Widget for AiUsage {
         let examples = [
             ("claude", 43, 31, "2h42m", "4d06h"),
             ("codex", 26, 54, "1h17m", "2d12h"),
-            ("agy", 18, 22, "3h12m", "5d02h"),
+            ("agy", 18, 26, "3h12m", "2d04h"),
         ];
         let at = crate::sample::now();
+        s.agy_argon = self
+            .providers
+            .iter()
+            .any(|p| p == "agy")
+            .then(|| (22, "5d02h".into()));
+        s.reset_credits = self.providers.iter().any(|p| p == "codex").then_some(3);
+        s.reset_inventory.insert(
+            "claude".into(),
+            ResetInventory {
+                grants: vec![],
+                observed_at: at,
+            },
+        );
+        s.reset_inventory.insert(
+            "codex".into(),
+            ResetInventory {
+                grants: [18000.0, 2073600.0, 2160000.0]
+                    .into_iter()
+                    .map(|seconds| ResetGrant {
+                        count: 1,
+                        expires_at: Some(at + seconds),
+                    })
+                    .collect(),
+                observed_at: at,
+            },
+        );
         for p in &self.providers {
             let (_, a, b, c, e) = *examples.iter().find(|x| x.0 == p).unwrap();
             s.data
@@ -819,6 +1222,10 @@ impl Widget for AiUsage {
             {
                 let ry = by + block / 2.0 - 36.0 + j as f64 * 38.0;
                 d.text(74.0, ry, win, &fb, muted);
+                if reset == NO_WINDOW {
+                    d.text_right(pct_right, ry, "n/a", &fb, muted);
+                    continue;
+                }
                 d.bar(bx, ry + 8.0, bw, 14.0, pct as f64, Some(color), 1.0);
                 let pace = self.pace(&s, p, reset, win);
                 if let Some(pace) = pace {
@@ -844,5 +1251,124 @@ impl Widget for AiUsage {
                 d.text(74.0, by + block - 15.0, &age, &regular(12.0), muted);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_pools_keep_valid_windows_when_another_pool_is_malformed() {
+        let response = serde_json::json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "5h", "remaining_fraction": 1.0}
+            ]},
+            {"name": "Gemini 4 Argon", "buckets": [
+                {"window": "weekly", "remaining_fraction": "NaN"}
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 1.0}
+            ]}
+        ]}}});
+        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let Value::Usage(_, _, _, r7) = usage else {
+            panic!("usage expected")
+        };
+        assert_eq!(r7, NO_WINDOW);
+        assert!(argon.is_none());
+    }
+
+    #[test]
+    fn saved_reset_expiry_updates_between_fetches() {
+        let data = serde_json::json!({"observed_at": 100.0, "grants": [
+            {"count": 1, "expires_at": 150.0}, {"count": 2, "expires_at": 300.0}
+        ]});
+        let inventory = ResetInventory::parse(&data).unwrap();
+        assert_eq!(inventory.status(149.0), Some((3, Some(150.0))));
+        assert_eq!(inventory.status(150.0), Some((2, Some(300.0))));
+        assert_eq!(inventory.status(701.0), None);
+    }
+
+    #[test]
+    fn earned_reset_count_is_optional_and_distinct_from_purchased_credits() {
+        assert_eq!(
+            parse_codex_reset_credits(&serde_json::json!({
+                "credits": {"balance": "0"},
+                "rate_limit_reset_credits": {"available_count": 3}
+            })),
+            Some(3)
+        );
+        assert_eq!(
+            parse_codex_reset_credits(&serde_json::json!({
+                "rate_limit_reset_credits": {"available_count": 0}
+            })),
+            Some(0)
+        );
+        assert_eq!(parse_codex_reset_credits(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_codex_reset_credits(&serde_json::json!({
+                "rate_limit_reset_credits": {"available_count": -1}
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn both_gemini_and_argon_pools_produce_primary_and_argon_7d() {
+        let response = serde_json::json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.74, "reset_time": "2099-01-02T00:00:00Z"},
+                {"window": "5h", "remaining_fraction": 0.82, "reset_time": "2099-01-01T00:00:00Z"}
+            ]},
+            {"name": "Gemini 4 Argon", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.78, "reset_time": "2099-01-03T00:00:00Z"}
+            ]}
+        ]}}});
+        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let Value::Usage(five, seven, r5, r7) = usage else {
+            panic!("expected usage");
+        };
+        assert_eq!((five, seven), (18, 26));
+        assert!(r5.ends_with('s'));
+        assert!(r7.ends_with('s'));
+        let (argon_pct, argon_reset) = argon.expect("argon 7d expected");
+        assert_eq!(argon_pct, 22);
+        assert!(argon_reset.ends_with('s'));
+    }
+
+    #[test]
+    fn argon_only_quota_has_no_five_hour_window() {
+        let response = serde_json::json!({"command": {"data": {"groups": [
+            {"name": "Gemini 4 Argon", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.7, "reset_time": "2099-01-01T00:00:00Z"}
+            ]}
+        ]}}});
+        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let Value::Usage(five, seven, r5, r7) = usage else {
+            panic!("expected usage");
+        };
+        assert_eq!((five, seven, r5.as_str()), (0, 30, NO_WINDOW));
+        assert_eq!(shown_reset(&r5, "5h"), "");
+        assert_eq!(pace_pct(&r5, "5h", 0.0), None);
+        assert!(r7.ends_with('s'));
+        assert!(argon.is_none());
+    }
+
+    #[test]
+    fn gemini_fallback_keeps_its_five_hour_window() {
+        let response = serde_json::json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 1.0},
+                {"window": "5h", "remaining_fraction": 0.8, "reset_time": "2099-01-01T00:00:00Z"}
+            ]}
+        ]}}});
+        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let Value::Usage(five, _, r5, _) = usage else {
+            panic!("expected usage");
+        };
+        assert_eq!(five, 20);
+        assert_ne!(r5, NO_WINDOW);
+        assert!(argon.is_none());
     }
 }

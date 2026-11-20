@@ -65,8 +65,9 @@ pub fn strftime(dt: &NaiveDateTime, fmt: &str) -> String {
     s
 }
 
-/// Run a command and return its stdout, or None if it could not start or ran past
-/// `timeout` (then it is killed). Stdin is closed.
+/// Run a command and return its stdout. The deadline covers both the child and its
+/// stdout pipe, which a descendant may keep open after the child exits. Output is
+/// bounded so a misbehaving command cannot grow the dashboard without limit.
 pub fn run(
     cmd: &str,
     args: &[&str],
@@ -75,7 +76,12 @@ pub fn run(
     cwd: Option<&str>,
 ) -> Option<(String, i32)> {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
+    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    if !timeout.is_finite() || timeout <= 0.0 {
+        return None;
+    }
     let mut c = Command::new(cmd);
     c.args(args)
         .stdin(Stdio::null())
@@ -89,30 +95,67 @@ pub fn run(
     }
     let mut child = c.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = stdout.read_to_end(&mut s);
-        s
-    });
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    let mut out = Vec::new();
+    let mut eof = false;
+    let mut status = None;
+    let result = loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(s) => status = s,
+                Err(_) => break None,
             }
         }
+        if eof && let Some(status) = status {
+            break Some((
+                String::from_utf8_lossy(&out).to_string(),
+                status.code().unwrap_or(-1),
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break None;
+        }
+        if eof {
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            continue;
+        }
+        // Wake periodically to reap a child that exits while a descendant holds
+        // the pipe open without writing anything.
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP,
+            revents: 0,
+        };
+        let wait_ms = left.as_millis().clamp(1, 50) as i32;
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            break None;
+        }
+        if pfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+            break None;
+        }
+        let mut buf = [0u8; 8192];
+        match stdout.read(&mut buf) {
+            Ok(0) => eof = true,
+            Ok(n) if out.len() + n <= MAX_OUTPUT => out.extend_from_slice(&buf[..n]),
+            Ok(_) | Err(_) => break None,
+        }
     };
-    let out = reader.join().ok()?;
-    Some((
-        String::from_utf8_lossy(&out).to_string(),
-        status.code().unwrap_or(-1),
-    ))
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 /// The path of an executable on $PATH, like shutil.which().
@@ -129,4 +172,39 @@ pub fn which(cmd: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(cmd))
         .find(|p| ok(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_output_and_exit_status() {
+        assert_eq!(
+            run("/bin/sh", &["-c", "printf ok"], 1.0, None, None),
+            Some(("ok".into(), 0))
+        );
+    }
+
+    #[test]
+    fn inherited_stdout_cannot_outlive_deadline() {
+        let start = Instant::now();
+        let result = run("/bin/sh", &["-c", "sleep 1 & printf ok"], 0.15, None, None);
+        assert_eq!(result, None);
+        assert!(start.elapsed().as_secs_f64() < 0.8);
+    }
+
+    #[test]
+    fn command_output_is_bounded() {
+        assert_eq!(
+            run(
+                "/bin/sh",
+                &["-c", "head -c 5000000 /dev/zero"],
+                5.0,
+                None,
+                None
+            ),
+            None
+        );
+    }
 }

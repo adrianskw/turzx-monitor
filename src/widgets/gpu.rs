@@ -49,16 +49,29 @@ fn nvml() -> Option<&'static Nvml> {
             (!p.is_null()).then_some(p)
         };
         Some(Nvml {
-            init: std::mem::transmute::<*mut c_void, _>(sym(c"nvmlInit_v2")?),
-            handle_by_index: std::mem::transmute::<*mut c_void, _>(sym(
-                c"nvmlDeviceGetHandleByIndex_v2",
+            init: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(sym(
+                c"nvmlInit_v2",
             )?),
-            utilization: std::mem::transmute::<*mut c_void, _>(sym(
-                c"nvmlDeviceGetUtilizationRates",
-            )?),
-            temperature: std::mem::transmute::<*mut c_void, _>(sym(c"nvmlDeviceGetTemperature")?),
-            memory: std::mem::transmute::<*mut c_void, _>(sym(c"nvmlDeviceGetMemoryInfo")?),
-            power: std::mem::transmute::<*mut c_void, _>(sym(c"nvmlDeviceGetPowerUsage")?),
+            handle_by_index: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(c_uint, *mut Handle) -> c_int,
+            >(sym(c"nvmlDeviceGetHandleByIndex_v2")?),
+            utilization: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(Handle, *mut Utilization) -> c_int,
+            >(sym(c"nvmlDeviceGetUtilizationRates")?),
+            temperature: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(Handle, c_int, *mut c_uint) -> c_int,
+            >(sym(c"nvmlDeviceGetTemperature")?),
+            memory: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(Handle, *mut MemoryInfo) -> c_int,
+            >(sym(c"nvmlDeviceGetMemoryInfo")?),
+            power: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(Handle, *mut c_uint) -> c_int,
+            >(sym(c"nvmlDeviceGetPowerUsage")?),
         })
     })
     .as_ref()

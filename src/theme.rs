@@ -3,14 +3,16 @@
 //! spacing in force for this frame.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::draw;
 use crate::img::{Filter, Image, Rgb};
 use crate::text::Font;
 
-pub const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/turzx/assets");
+const ICON_CLAUDE: &[u8] = include_bytes!("../assets/claude.png");
+const ICON_CODEX: &[u8] = include_bytes!("../assets/codex.png");
+const ICON_AGY: &[u8] = include_bytes!("../assets/agy.png");
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -190,11 +192,10 @@ fn hex(c: &toml::Value) -> Result<Rgb, String> {
 /// for later reloads) brightens MUTED toward TEXT: the theme's dark foreground is dimmer
 /// on the panel than on a monitor.
 pub fn load(name: &str, lift: Option<f64>) -> Result<(), String> {
-    if let Some(lift) = lift {
-        if !(0.0..=1.0).contains(&lift) {
+    if let Some(lift) = lift
+        && !(0.0..=1.0).contains(&lift) {
             return Err("muted_lift must be between 0 and 1".into());
         }
-    }
     let path = theme_path(name)?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let colors: toml::Table = text
@@ -338,6 +339,9 @@ pub fn font(size: f64, weight: &str) -> Arc<Font> {
     }
     let px_size = px(size * f.scale).max(1);
     let font = Arc::new(Font::open(&f.paths[wi], px_size, size).unwrap_or_else(|e| panic!("{e}")));
+    if f.cache.len() >= 128 {
+        f.cache.clear();
+    }
     f.cache.insert(key, font.clone());
     font
 }
@@ -357,31 +361,44 @@ pub fn size_of(f: &Font) -> f64 {
 
 // ---- icons ----------------------------------------------------------------
 
+fn icon_bytes(name: &str) -> &'static [u8] {
+    match name {
+        "claude" => ICON_CLAUDE,
+        "codex" => ICON_CODEX,
+        "agy" => ICON_AGY,
+        other => panic!("unknown embedded icon {other:?}"),
+    }
+}
+
+type IconCache = Mutex<HashMap<(String, i32), Arc<Image>>>;
+type FadedIconCache = Mutex<HashMap<(String, i32, u64), Arc<Image>>>;
+
 fn icon_image(name: &str, size: i32) -> Arc<Image> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, i32), Arc<Image>>>> = OnceLock::new();
+    static CACHE: OnceLock<IconCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(im) = cache.lock().unwrap().get(&(name.to_string(), size)) {
         return im.clone();
     }
-    let path = Path::new(ASSETS).join(format!("{name}.png"));
-    let src = Image::load_png(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let src = Image::from_png_bytes(icon_bytes(name))
+        .unwrap_or_else(|e| panic!("embedded icon {name}: {e}"));
     let im = Arc::new(src.resize(size, size, Filter::Lanczos));
-    cache
-        .lock()
-        .unwrap()
-        .insert((name.to_string(), size), im.clone());
+    let mut c = cache.lock().unwrap();
+    if c.len() >= 64 {
+        c.clear();
+    }
+    c.insert((name.to_string(), size), im.clone());
     im
 }
 
 fn faded_icon(name: &str, size: i32, alpha: f64) -> Arc<Image> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, i32, u64), Arc<Image>>>> = OnceLock::new();
+    static CACHE: OnceLock<FadedIconCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let key = (name.to_string(), size, alpha.to_bits());
     if let Some(im) = cache.lock().unwrap().get(&key) {
         return im.clone();
     }
     let mut im = (*icon_image(name, size)).clone();
-    for p in im.data.chunks_exact_mut(4) {
+    for p in im.data.as_chunks_mut::<4>().0 {
         p[3] = (p[3] as f64 * alpha) as u8;
     }
     let im = Arc::new(im);
@@ -561,11 +578,10 @@ pub fn spread(
         between = (spare - n_in as f64 * inside) / n_between as f64;
     } else {
         inside = spare / (n_in as f64 + ratio * n_between as f64);
-        if let Some(m) = max_within {
-            if inside > m {
+        if let Some(m) = max_within
+            && inside > m {
                 inside = m;
             }
-        }
         between = (spare - n_in as f64 * inside) / n_between as f64;
     }
     inside = inside.floor().max(0.0);
@@ -738,6 +754,7 @@ impl D<'_> {
 
     /// Bar whose fill is exact to the pixel, quantized to `step` percent. Its edges are
     /// snapped (not x and w apart), so a bar ends on the pixel its right edge rounds to.
+    #[allow(clippy::too_many_arguments)]
     pub fn bar(&mut self, x: f64, y: f64, w: f64, h: f64, pct: f64, color: Option<Rgb>, step: f64) {
         let (x, y, w, h) = snap_box(x, y, w, h);
         if w <= 0 || h <= 0 {
@@ -772,6 +789,7 @@ impl D<'_> {
     }
 
     /// Vertical bar filling bottom-up, exact to the pixel, quantized to `step` percent.
+    #[allow(clippy::too_many_arguments)]
     pub fn vbar(&mut self, x: f64, y: f64, w: f64, h: f64, pct: f64, color: Rgb, step: f64) {
         let (x, y, w, h) = snap_box(x, y, w, h);
         if w <= 0 || h <= 0 {
@@ -804,6 +822,7 @@ impl D<'_> {
     }
 
     /// Area graph. dim draws it faint, for use as a background behind text.
+    #[allow(clippy::too_many_arguments)]
     pub fn sparkline(
         &mut self,
         x: f64,

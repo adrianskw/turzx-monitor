@@ -664,11 +664,10 @@ fn agy_model(name: &str) -> (String, String) {
         .join("-");
     match effort {
         None => {
-            if let Some((base, tail)) = model.rsplit_once('-') {
-                if !base.is_empty() && AGY_EFFORTS.contains(&tail) {
+            if let Some((base, tail)) = model.rsplit_once('-')
+                && !base.is_empty() && AGY_EFFORTS.contains(&tail) {
                     return (base.into(), tail.into());
                 }
-            }
             (model, String::new())
         }
         Some(e) => (model, e.trim_end_matches(')').trim().to_lowercase()),
@@ -1031,11 +1030,10 @@ impl Inner {
             if ctx != 0 {
                 s.context = ctx; // latest turn wins: the current context size
             }
-            if truthy(window.as_ref()) {
-                if let Some(w) = window.as_ref().and_then(|w| w.as_i64()) {
+            if truthy(window.as_ref())
+                && let Some(w) = window.as_ref().and_then(|w| w.as_i64()) {
                     s.window = Some(w);
                 }
-            }
             if let Some(p) = prompt {
                 s.turn_start = p;
             }
@@ -1063,8 +1061,8 @@ impl Inner {
             if let Some(Value::String(t)) = title {
                 s.title = t.trim().to_string(); // latest rename wins; an empty one clears it
             }
-            if let Some(t) = ts_ {
-                if fresh != 0 || read != 0 || inp != 0 {
+            if let Some(t) = ts_
+                && (fresh != 0 || read != 0 || inp != 0) {
                     if t >= midnight {
                         s.today += fresh;
                         s.cache_read += read;
@@ -1074,7 +1072,6 @@ impl Inner {
                         new_events.push((t, fresh, read, inp, path.clone()));
                     }
                 }
-            }
         }
         s.mtime = if s.activity != 0.0 {
             s.activity
@@ -1158,14 +1155,13 @@ impl Inner {
                     let mut names = HashMap::new();
                     if let Ok(bytes) = std::fs::read(codex_index()) {
                         for line in String::from_utf8_lossy(&bytes).lines() {
-                            if let Ok(Value::Object(e)) = serde_json::from_str::<Value>(line) {
-                                if let Some(Value::String(id)) = e.get("id") {
+                            if let Ok(Value::Object(e)) = serde_json::from_str::<Value>(line)
+                                && let Some(Value::String(id)) = e.get("id") {
                                     names.insert(
                                         id.clone(),
                                         str_or_empty(e.get("thread_name")).trim().to_string(),
                                     );
                                 }
-                            }
                         }
                         (self.codex_names, self.codex_index) = (names, Some(key));
                     } else {
@@ -1210,11 +1206,14 @@ impl TokenLog {
         let today = chrono::Local::now().date_naive();
         let midnight = local_ts(&today.and_hms_opt(0, 0, 0).unwrap());
         if Some(today) != g.day {
-            // new day: start counting from scratch
+            // new day: start counting from scratch and release previous day's capacity
             g.day = Some(today);
             g.sessions.clear();
+            g.sessions.shrink_to_fit();
             g.index.clear();
+            g.index.shrink_to_fit();
             g.events.clear();
+            g.events.shrink_to_fit();
         }
         let cutoff = midnight.min(now - EVENT_SECONDS);
         let candidates = glob_jsonl(&claude_dir(), 1)
@@ -1266,15 +1265,6 @@ impl TokenLog {
         let read: i64 = g.events.iter().filter(|e| e.0 >= cutoff).map(|e| e.2).sum();
         let inp: i64 = g.events.iter().filter(|e| e.0 >= cutoff).map(|e| e.3).sum();
         (inp != 0).then(|| 100.0 * read as f64 / inp as f64)
-    }
-
-    /// Every session read today, for the --probe-agents comparison against Python.
-    pub fn sessions(&self) -> Vec<Session> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .clone()
     }
 
     pub fn total_today(&self) -> i64 {

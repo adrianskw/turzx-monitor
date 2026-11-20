@@ -92,6 +92,8 @@ impl Widget for Clock {
 
 // ---- clock_weather --------------------------------------------------------------
 
+type SunCache = Option<(i64, Option<(f64, f64)>)>;
+
 /// Clock and weather in one card: time | current conditions | hourly list.
 pub struct ClockWeather {
     opts: Opts,
@@ -102,7 +104,7 @@ pub struct ClockWeather {
     fetching: Arc<AtomicBool>,
     /// align = "time": the time card in the same row (its options and box size)
     partner: Option<(Opts, i32, i32)>,
-    sun_cache: Mutex<Option<(i64, Option<(f64, f64)>)>>,
+    sun_cache: Mutex<SunCache>,
 }
 
 /// What _row_time_geometry measures: (date font, date column right, time right, time
@@ -784,11 +786,10 @@ impl ClockWeather {
         let now = local_ts(&self.now());
         let minute = (now / 60.0).floor() as i64;
         let mut cache = self.sun_cache.lock().unwrap();
-        if let Some((m, v)) = *cache {
-            if m == minute {
+        if let Some((m, v)) = *cache
+            && m == minute {
                 return v;
             }
-        }
         let (lat, lon) = self.weather.location?;
         let found = sun::events(lat, lon, now, now + 36.0 * 3600.0);
         let rise = found.iter().find(|e| e.1).map(|e| e.0);
@@ -918,12 +919,11 @@ impl ClockWeather {
         let icon = glyph(snap.code, snap.is_day);
         let icon_left = o.truthy("icon_left", false);
         let mut matched = None;
-        if o.is("align", "time") {
-            if let Some((popts, pw, ph)) = &self.partner {
+        if o.is("align", "time")
+            && let Some((popts, pw, ph)) = &self.partner {
                 let g = Self::row_time_geometry(popts, &d.t, (*pw - d.t.pad) as f64, *ph as f64);
                 matched = Some((size_of(&g.time_f), g.time_y + g.dy1));
             }
-        }
         let temp_f;
         let mut icon_f = None;
         let mut ib = (0.0, 0.0, 0.0, 0.0);

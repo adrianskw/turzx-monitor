@@ -84,7 +84,7 @@ power_crit = 210
 [[widget]]
 type = "ai_usage"
 box = [0, 220, 315, 260]
-providers = ["claude", "codex", "agy"]  # agy: Antigravity's Gemini quota (Flash + Pro share it)
+providers = ["claude", "codex", "agy"]  # agy: Gemini and Argon quota pools
 window_labels = false
 arrangement = "stacked"
 pace_7d = "workweek"    # 7d tick follows a routine: work 9-18 weekdays, lighter mornings,

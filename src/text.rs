@@ -75,6 +75,18 @@ pub struct Font {
 unsafe impl Send for Font {}
 unsafe impl Sync for Font {}
 
+impl Drop for Font {
+    fn drop(&mut self) {
+        if !self.face.is_null() {
+            let _lock = ft_lock();
+            unsafe {
+                ft::FT_Done_Face(self.face);
+            }
+            self.face = std::ptr::null_mut();
+        }
+    }
+}
+
 impl Font {
     pub fn open(path: &str, size: i32, layout_size: f64) -> Result<Font, String> {
         let _lock = ft_lock();
@@ -109,7 +121,7 @@ impl Font {
     }
 
     fn ascender(&self) -> i64 {
-        unsafe { (*(*self.face).size).metrics.ascender as i64 }
+        unsafe { (*(*self.face).size).metrics.ascender }
     }
 
     /// Glyphs and positions from raqm (HarfBuzz shaping, bidi), in 26.6 units.
@@ -181,10 +193,10 @@ impl Font {
                 };
                 ft::FT_Glyph_Get_CBox(glyph, ft::FT_GLYPH_BBOX_PIXELS as _, &mut bbox);
                 ft::FT_Done_Glyph(glyph);
-                x_max = x_max.max(bbox.xMax as i64 + px);
-                x_min = x_min.min(bbox.xMin as i64 + px);
-                y_max = y_max.max(bbox.yMax as i64 + py);
-                y_min = y_min.min(bbox.yMin as i64 + py);
+                x_max = x_max.max(bbox.xMax + px);
+                x_min = x_min.min(bbox.xMin + px);
+                y_max = y_max.max(bbox.yMax + py);
+                y_min = y_min.min(bbox.yMin + py);
             }
         }
         let y_anchor = if glyphs.is_empty() {
@@ -245,7 +257,7 @@ impl Font {
                 let xx = px + (*slot).bitmap_left as i64;
                 let mut yy = -(py + (*slot).bitmap_top as i64);
                 if !bitmap.buffer.is_null()
-                    && bitmap.pixel_mode as u32 == ft::FT_PIXEL_MODE_GRAY as u32
+                    && bitmap.pixel_mode as u32 == ft::FT_PIXEL_MODE_GRAY
                 {
                     let mut x0 = 0i64;
                     let mut x1 = bitmap.width as i64;

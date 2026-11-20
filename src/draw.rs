@@ -259,6 +259,7 @@ pub fn wide_line(im: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, ink: &[u8],
 }
 
 /// ImagingDrawRectangle. Inclusive corners; callers guarantee x1 >= x0, y1 >= y0.
+#[allow(clippy::too_many_arguments)]
 pub fn rectangle(
     im: &mut Image,
     x0: i32,
@@ -761,6 +762,7 @@ fn pie_side_tree(a: i32, b: i32, w: i32, al: f32) -> ClipNode {
     ClipNode::join(ClipType::And, l, ClipNode::clip(b1, -a1, 0.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clip_ellipse(
     im: &mut Image,
     x0: i32,
@@ -794,6 +796,7 @@ fn clip_ellipse(
 }
 
 /// ImagingDrawEllipse (fill, or an outline `width` thick).
+#[allow(clippy::too_many_arguments)]
 pub fn ellipse(
     im: &mut Image,
     x0: i32,
@@ -823,6 +826,7 @@ pub fn ellipse(
 }
 
 /// ImagingDrawArc.
+#[allow(clippy::too_many_arguments)]
 pub fn arc(
     im: &mut Image,
     x0: i32,
@@ -851,6 +855,7 @@ pub fn arc(
 }
 
 /// ImagingDrawPieslice.
+#[allow(clippy::too_many_arguments)]
 pub fn pieslice(
     im: &mut Image,
     x0: i32,
@@ -982,7 +987,7 @@ pub fn rounded_rectangle(im: &mut Image, xy: (f64, f64, f64, f64), radius: f64, 
     }
     if full_x {
         rectangle(im, x0, y0 + r + 1, x1, y1 - r - 1, ink, true, 0);
-    } else if x1 - r - 1 >= x0 + r + 1 {
+    } else if x1 - r > x0 + r + 1 {
         rectangle(im, x0 + r + 1, y0, x1 - r - 1, y1, ink, true, 0);
     }
     if !full_x && !full_y {

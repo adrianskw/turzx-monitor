@@ -187,14 +187,13 @@ impl WeatherSource {
         let lock = fetch_lock(&url);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let hit = cache().lock().unwrap().get(&url).cloned();
-        if let Some((at, snap)) = hit {
-            if now() - at < CACHE_SECONDS {
+        if let Some((at, snap)) = hit
+            && now() - at < CACHE_SECONDS {
                 let mut st = self.state.lock().unwrap();
                 st.snapshot = Some(snap);
                 st.error = None;
                 return;
             }
-        }
         match fetch(&url) {
             Ok(snap) => {
                 let snap = Arc::new(snap);

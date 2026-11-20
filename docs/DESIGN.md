@@ -34,9 +34,9 @@ payloads get a `0x00` inserted after every 249 bytes. Handshake reply:
 **Pixel formats.**
 - Full frames: 800×480 BGRA, 4 bytes per pixel, landscape, row-major.
 - Partial updates on ROM ≤ 88: 3-byte BGR. The reference code hints that ROM ≤ 88
-  reads the low bits of B/G as alpha. `scripts/colortest.py` checked this: plain
-  BGR, alpha-forced BGR and full frames rendered identically. 4-byte BGRA partials
-  are *rejected* on ROM 88.
+  reads the low bits of B/G as alpha. `scripts/colortest.py` (now retired in git
+  history) verified this: plain BGR, alpha-forced BGR and full frames rendered
+  identically. 4-byte BGRA partials are *rejected* on ROM 88.
 
 **Partial update layout.** Each row is sent as `3-byte (y*800 + x)`, then a
 `2-byte width`, then the pixels. A header gives the total size and a counter.
@@ -64,40 +64,45 @@ and re-enumerates. Consequences:
   clock.
 - If the screen still wedges, unplugging and replugging it recovers it.
 
-## Render pipeline (`turzx/app.py`)
+## Render pipeline (`src/app.rs`)
 
-1. A layout gives a list of **slots**, each a widget plus a box.
-2. `schedule()` runs each widget's `update()` on a thread pool when it is due.
-   Slow sources (the usage CLIs, the weather HTTP call) therefore never block the
-   screen. Due times align to the wall clock, so the clock flips exactly on the
-   minute.
-3. When an update finishes, that slot is marked dirty. `flush()` renders the
-   widget into a fresh image of its box size and compares it with the previous
-   image (`ImageChops.difference().getbbox()`). Only the changed rectangle is
-   sent. A clock minute change is a few thousand pixels, not a full frame.
-4. `repaint()` composes every widget into one canvas and sends a full frame. It
-   runs at connect, after a resend request, after waking from "off", and on a
-   theme change, so there's never a flash of blank cards.
+1. A layout gives a list of **slots**, each a widget plus a box and a pre-allocated
+   reusable `scratch` image buffer.
+2. `schedule()` dispatches each due widget's `update()` onto a fixed 4-thread
+   `WorkerPool`. Slow sources (the usage CLIs, the weather HTTP call) never block
+   the screen, and a bounded worker count avoids OS thread-creation churn and
+   unbounded glibc allocator arenas. Due times align to the wall clock, so the
+   clock flips on the minute.
+3. Workers send a completion event back to the main loop over an `mpsc` channel.
+   The main loop sleeps via `recv_timeout()` until the exact next due deadline
+   (widget update, animation frame, session/sun/memory check, capped at 250 ms for
+   signal responsiveness) instead of busy-polling.
+4. `flush()` renders each dirty widget into its reusable `scratch` buffer, diffs
+   against `last`, crops the changed rectangle into a reusable `crop_buf`, swaps
+   `scratch` and `last` in place, and sends only the changed pixels. `TurzxDisplay`
+   reuses its pixel/body/packet transfer buffers across updates.
+5. `repaint()` composes every widget into one canvas and sends a full frame. It
+   runs at connect, after a resend request, after waking from "off", on a theme
+   change, and on a live layout TOML reload, so there's never a flash of blank
+   cards and no USB teardown is needed when tweaking a layout.
 
-The optional `cubs` preset keeps an undecorated base canvas and composites its
-transparent pet frames above it. Changed widget areas and the old/new pet bounds
-are merged into partial updates. This restores the underlying readings as the
-pets move; late animation frames are skipped rather than queued for the USB link.
+Widgets draw through `theme::D` only and never touch the device, which is why
+`--preview` (PNG output) shows what the screen will show.
 
-Widgets draw with PIL only (the Rust port: its Pillow-equivalent drawing code) and
-never touch the device, which is why
-`--preview` (PNG output) shows exactly what the screen will show.
-
-## Session following (`turzx/session.py`)
+## Session following (`src/session.rs`)
 
 This Omarchy version has no hypridle and no idle/lock hooks, so the app polls
-every 2 s on the thread pool:
+every 2 s on the worker pool:
 
 | check | how | effect |
 |---|---|---|
 | locked | `omarchy-shell lock isLocked` (not `-q`, which also suppresses the answer) | off |
-| all monitors DPMS-off | `hyprctl monitors -j` | off |
-| screensaver | a Hyprland client with class `org.omarchy.screensaver` | dim |
+| all monitors DPMS-off | Hyprland UNIX IPC socket `j/monitors` (`hyprctl` fallback) | off |
+| screensaver | Hyprland UNIX IPC socket `j/clients` for class `org.omarchy.screensaver` (`hyprctl` fallback) | dim |
+
+Talking directly to `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`
+avoids spawning `hyprctl` subprocesses every 2 seconds while keeping bounded
+timeouts and a 2 MB response cap.
 
 The first screensaver check used `pgrep -f`, which matched unrelated command
 lines that happened to contain the class name. Matching the window class avoids
@@ -107,8 +112,8 @@ that.
 
 The systemd user service is wanted by `graphical-session.target`. Under UWSM
 that session environment already includes `HYPRLAND_INSTANCE_SIGNATURE`,
-`WAYLAND_DISPLAY` and `OMARCHY_PATH`, so `hyprctl`, `omarchy-shell` and the usage
-CLIs all work from the service.
+`WAYLAND_DISPLAY` and `OMARCHY_PATH`, so the Hyprland socket, `omarchy-shell`,
+and the usage CLIs all work from the service.
 
 ## Theming
 
@@ -187,12 +192,31 @@ These come from iterating on the real panel. Keep them when adding widgets.
 - **cpu.** Package power comes from RAPL energy deltas at
   `/sys/class/powercap/intel-rapl:0/energy_uj`, which also exists on AMD and is
   world-readable here. Temperature is k10temp `Tctl`.
-- **gpu.** NVML (`nvidia-ml-py`); in-process, cheaper than running `nvidia-smi`.
+- **gpu.** NVML loaded at run time via `dlopen` (`libnvidia-ml.so.1`); in-process,
+  cheaper than running `nvidia-smi` and requires no NVIDIA headers at build time.
 - **ai_usage.** Runs the same `claude-usage` / `codex-usage` CLIs as the Omarchy
   bar widgets, with `--format "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}"` for
   output that's easy to parse. The **pace tick** marks how much of the window has
   elapsed, derived from the reset countdown. A percentage more than 5 points
-  ahead of pace turns yellow, and ≥ 80 % turns red.
+  ahead of pace turns yellow, and ≥ 80 % turns red. In the stacked layout,
+  Claude and Codex show one green tick per saved reset in the header's right
+  column. A compact `5h`/`2d` countdown to the nearest credit expiry sits to their
+  left, amber within a day. Up to three ticks and a three-character expiry share
+  the timer column at the same 17 px font size as the countdowns below; tick slots
+  stay fixed as the count changes. Expired credits disappear between inventory polls.
+  `scripts/reset_credits.py` runs with system Python and uses the usage CLIs' existing
+  browser login to read Claude's `cedar_ember` grants and Codex's reset inventory
+  every five minutes, with a 20-second process deadline and no immediate retries.
+  It returns only counts and timestamps. Failed/stale inventories hide the expiry;
+  Codex can still show its count from the fresh ordinary usage cache. These private
+  endpoints may change; missing inventory never prevents normal usage updates.
+  In the stacked layout, Antigravity uses the same header and full-width bar
+  alignment as Claude and Codex, showing three bars when both pools are present:
+  Gemini `5h`, Gemini `7d`, and a sky-blue Argon `7d` bar (with Argon's 7d %
+  right-aligned in the header's right column and each bar's reset timer
+  right-aligned beside it). Both pools come from the same five-minute
+  Antigravity fetch; Gemini Web has a separate quota. Failed fetches retain the
+  last readings with a stale marker.
 - **weather.** Open-Meteo, no key, one request for current, daily high/low and
   hourly data, every 10 min. It sometimes returns 503 "overloaded" or times out;
   `next_delay()` retries after 60 s on error. The hourly strip shows 5 hours,
@@ -238,30 +262,32 @@ These come from iterating on the real panel. Keep them when adding widgets.
   5-minute window: tokens arrive in bursts, so a 2 s window would swing between 0
   and huge values.
 
-## Rust port
+## Rust architecture & memory discipline
 
-The screen is driven by the Rust build (`src/`); the Python package is the
-reference it was ported from, and stays in the tree. The rule is pixel
-parity: for every layout, `--preview --once --sample-data` renders the same
-PNG from both, byte for byte in pixels. That rules out using a different text or
-drawing library's "close enough" output, so `src/text.rs`, `src/draw.rs` and
-`src/img.rs` reproduce what Pillow does: FreeType glyph placement with Pillow's
-sub-pixel start offsets, its rounded-rectangle, arc, polygon and wide-line
-rasterization, and its box and Lanczos resampling. `tools/probe_text.py` and
-`tools/probe_draw.py` compare single text and shape cases against Pillow
-(`turzx --probe-text` / `--probe-draw`). Python semantics are copied where they
-show on screen: `round()` is round-half-even, `%` and `//` floor, `f"{v:.0f}"`
-formatting, and a naive local time in a DST gap reads with the pre-transition
-offset.
+The dashboard is implemented solely in Rust (`src/`). The original Python
+implementation and `cubs` animation were retired once the Rust port reached
+pixel parity (the last Python-only state is preserved on the `python-final` git
+tag). `src/text.rs`, `src/draw.rs` and `src/img.rs` implement FreeType/raqm text
+layout, shapes, and image operations directly, and `assets/*.png` are embedded
+into the binary via `include_bytes!`.
 
-What the Rust side replaces: psutil with `/proc` and `/sys/class/hwmon` reads
-(`src/sys.rs`), pynvml with NVML loaded at run time (`dlopen`, so the build
-needs no driver), and Python's sqlite3 with rusqlite for agy's conversation
-databases. `turzx --probe-agents` prints the parsed agent-log state as JSON
-lines, to diff against the Python tracker on the same logs.
+System data comes directly from `/proc` and `/sys/class/hwmon` (`src/sys.rs`),
+NVML is loaded at run time via `dlopen` (`src/widgets/gpu.rs`), and Antigravity
+conversation databases are read via `rusqlite`. Only `scripts/reset_credits.py`
+still invokes system `/usr/bin/python3` to reuse `waybar-ai-usage`'s browser
+cookie loader.
 
-The `cubs` animation was not ported; the Rust build refuses a layout with
-`[display] animation`. Use `.venv/bin/turzx` for that preset.
+To prevent long-running memory growth:
+- `src/app.rs` uses a fixed 4-thread `WorkerPool`, reusable per-slot `scratch`
+  image buffers, and a reusable `crop_buf`.
+- `src/driver.rs` reuses `pixel_buf`, `body_buf`, `chunk_buf`, and `msg_buf`
+  across updates (bounded by one 800×480 frame).
+- `src/text.rs` frees FreeType faces (`FT_Done_Face`) in `Drop for Font`.
+- Font and icon caches in `src/theme.rs` are capped (128 fonts, 64 icons, 256
+  faded icons), and `src/agentlog.rs` clears and shrinks its session/event
+  buffers at local midnight.
+- `src/app.rs` runs an hourly `malloc_trim(0)` and exits cleanly for systemd to
+  restart if anonymous RSS ever exceeds 400 MB.
 
 ## Dense vertical alternative
 
@@ -275,9 +301,40 @@ when no more than three sessions are active, it draws larger CPU/GPU histories
 from the already sampled hardware widgets. Dense readings allow `100%` rather
 than showing the capped `99%` used by older layouts.
 
+## Retired layouts (recoverable from git)
+
+Older intermediate layouts were pruned from `layouts/` so only `default`,
+`compact5`, and `dense-vertical` remain active, but every retired layout is
+preserved in git history (`git show 1fcea65:layouts/<name>.toml` or
+`git show python-final:layouts/cubs.toml`) if we want to return to or
+cherry-pick an arrangement:
+
+- **`compact`**: 170 / 90 / 220 px rows; glyph-first CPU/GPU/RAM at 34 px with
+  3-digit watts and icon labels; weather icon and AM/PM behind values; 7 hourly
+  columns; bottom shared card (`[0, 260, 800, 220]`) with `burn` (50 px) over
+  unlabeled `ai_usage` (`claude`, `codex`) on the left (370 px) and single-row
+  `agents` with a blinking working dot on the right (430 px).
+- **`compact2`**: Same glyph-first style as `compact`, compressing the top band
+  into a 140 px horizontal `arrangement = "row"` (date column, time, temperature,
+  hi/lo/humidity, 5-hour list), giving the middle CPU/GPU/RAM row 110 px and
+  bottom card 230 px (`burn` + unlabeled `ai_usage` + `agents`).
+- **`compact3`**: "One box per job" grid (vertical splits at `x=331`/`362` and
+  `x=662`): top-left time box (362×110, date on right), top-middle current
+  weather (300×110), right-edge 1-column 7-hour `forecast` (138×220) with
+  `memory` (138×90) beneath it, tall 200 px CPU & GPU cards (331 px wide each),
+  and a 170 px bottom card sized for `burn` + unlabeled `ai_usage` on the left
+  and 4 `agents` rows + "+N more" on the right.
+- **`compact4`**: Re-proportioned `compact3` with a single vertical seam at
+  `x=331` through every row and forecast seam at `x=662`: time & weather
+  (331×110 each), 9-hour full-column `forecast` (138×270), shorter 120 px CPU &
+  GPU cards with a 662×40 `memory` strip (`style = "strip"`) underneath, and a
+  roomier 210 px bottom card (`burn` + unlabeled `ai_usage` on the left, 36 px
+  `agents` rows for 4 sessions on the right).
+- **`cubs`** (Python-only, on tag `python-final`): `compact5` widgets with
+  `[display] animation = "cubs"` compositing two original animated cub pets
+  walking across the hardware graphs and descending the right side.
+
 ## Ideas not yet done
 
-- Per-core bars could use 5 % steps (27 px wide bars allow it).
 - A full-width strip freed by a denser layout could hold now-playing (MPRIS),
   the next calendar event, or disk I/O and NVMe temperature.
-- Night brightness schedule.

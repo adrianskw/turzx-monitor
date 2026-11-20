@@ -108,12 +108,11 @@ impl Cpu {
             .ok()?;
         let now = mono();
         let mut power = None;
-        if let Some((t0, e0)) = s.energy {
-            if uj >= e0 && now > t0 {
+        if let Some((t0, e0)) = s.energy
+            && uj >= e0 && now > t0 {
                 // skip counter wraparound and repeated timestamps
                 power = Some((uj - e0) as f64 / 1e6 / (now - t0));
             }
-        }
         s.energy = Some((now, uj));
         power
     }

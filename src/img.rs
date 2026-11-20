@@ -68,6 +68,20 @@ impl Image {
     /// Pillow crop: pixels outside the image come out zero.
     pub fn crop(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Image {
         let mut out = Image::new(x1 - x0, y1 - y0, self.ch, &[0, 0, 0, 0]);
+        self.crop_into(&mut out, x0, y0, x1, y1);
+        out
+    }
+
+    /// Crop `[x0..x1, y0..y1]` into an existing image buffer, reusing its heap allocation.
+    pub fn crop_into(&self, out: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let w = (x1 - x0).max(0);
+        let h = (y1 - y0).max(0);
+        let len = w as usize * h as usize * self.ch;
+        out.w = w;
+        out.h = h;
+        out.ch = self.ch;
+        out.data.clear();
+        out.data.resize(len, 0);
         for y in 0..out.h {
             let sy = y + y0;
             if sy < 0 || sy >= self.h {
@@ -83,7 +97,19 @@ impl Image {
             let n = (hi - lo) as usize * self.ch;
             out.data[d..d + n].copy_from_slice(&self.data[s..s + n]);
         }
-        out
+    }
+
+    /// Fill an existing RGB image in place without reallocating.
+    pub fn fill_rgb(&mut self, w: i32, h: i32, c: Rgb) {
+        let (w, h) = (w.max(0), h.max(0));
+        let pixels = w as usize * h as usize;
+        self.w = w;
+        self.h = h;
+        self.ch = 3;
+        self.data.resize(pixels * 3, 0);
+        for px in self.data.as_chunks_mut::<3>().0 {
+            px.copy_from_slice(&c);
+        }
     }
 
     /// Clip a paste of a w×h source at (dx, dy): (dx, dy, sx, sy, w, h) or None.
@@ -260,7 +286,7 @@ impl Image {
 
     fn map_rgba(&self, f: impl Fn([u8; 4]) -> [u8; 4]) -> Image {
         let mut out = self.clone();
-        for p in out.data.chunks_exact_mut(4) {
+        for p in out.data.as_chunks_mut::<4>().0 {
             let q = f([p[0], p[1], p[2], p[3]]);
             p.copy_from_slice(&q);
         }
@@ -296,8 +322,8 @@ impl Image {
         Ok(())
     }
 
-    pub fn load_png(path: &std::path::Path) -> std::io::Result<Image> {
-        let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+    pub fn from_png_bytes(bytes: &[u8]) -> std::io::Result<Image> {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = dec.read_info().map_err(std::io::Error::other)?;
         let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
@@ -307,11 +333,11 @@ impl Image {
         let data: Vec<u8> = match info.color_type {
             png::ColorType::Rgba => buf,
             png::ColorType::Rgb => buf
-                .chunks_exact(3)
+                .as_chunks::<3>().0.iter()
                 .flat_map(|p| [p[0], p[1], p[2], 255])
                 .collect(),
             png::ColorType::GrayscaleAlpha => buf
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .flat_map(|p| [p[0], p[0], p[0], p[1]])
                 .collect(),
             png::ColorType::Grayscale => buf.iter().flat_map(|&v| [v, v, v, 255]).collect(),
@@ -390,9 +416,9 @@ fn coeffs(in_size: i32, out_size: i32, filter: Filter) -> (Vec<(i32, i32)>, Vec<
         xmax -= xmin;
         let mut k = vec![0f64; ksize];
         let mut ww = 0.0;
-        for x in 0..xmax as usize {
+        for (x, slot) in k.iter_mut().take(xmax as usize).enumerate() {
             let w = filter.eval((x as f64 + xmin as f64 - center + 0.5) * inv);
-            k[x] = w;
+            *slot = w;
             ww += w;
         }
         if ww != 0.0 {

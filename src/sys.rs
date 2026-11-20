@@ -33,6 +33,19 @@ pub fn core_percent(before: &[f64; 10], after: &[f64; 10]) -> Option<f64> {
     Some((100.0 * (elapsed - idle) / elapsed).clamp(0.0, 100.0))
 }
 
+/// This process's anonymous resident memory (heap and stacks, not mapped files), in kB.
+pub fn anon_kb() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("RssAnon:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// hwmon temperature sensors by chip name: [(label, °C)].
 pub fn temperatures() -> HashMap<String, Vec<(String, f64)>> {
     let mut out: HashMap<String, Vec<(String, f64)>> = HashMap::new();

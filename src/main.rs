@@ -4,7 +4,6 @@ mod draw;
 mod driver;
 mod img;
 mod log;
-mod probe;
 mod sample;
 mod session;
 mod sun;
@@ -17,7 +16,7 @@ mod widgets;
 
 use std::sync::atomic::Ordering;
 
-const USAGE: &str = "usage: turzx [-h] [-l LAYOUT] [-c CONFIG] [--list] [--preview [PNG]] [--once] [--sample-data] [-v]";
+const USAGE: &str = "usage: turzx [-h] [-l LAYOUT] [-c CONFIG] [--list] [--preview [PNG]] [--once] [--duration SECS] [--sample-data] [-v]";
 
 struct Args {
     layout: String,
@@ -25,6 +24,7 @@ struct Args {
     list: bool,
     preview: Option<String>,
     once: bool,
+    duration: Option<f64>,
     sample: bool,
     verbose: bool,
 }
@@ -41,6 +41,7 @@ fn parse_args(args: &[String]) -> Args {
         list: false,
         preview: None,
         once: false,
+        duration: None,
         sample: false,
         verbose: false,
     };
@@ -51,12 +52,22 @@ fn parse_args(args: &[String]) -> Args {
             .cloned()
             .unwrap_or_else(|| fail(&format!("argument {name}: expected one argument")))
     };
+    let parse_duration = |s: &str| -> f64 {
+        let v: f64 = s
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| fail(&format!("--duration must be a positive number: {s}")));
+        if !v.is_finite() || v <= 0.0 {
+            fail("--duration must be a positive finite number");
+        }
+        v
+    };
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "{USAGE}\n\nDrive the Turzx 5\" USB screen.\n\n  -l, --layout LAYOUT  layout name in layouts/ (default: $TURZX_LAYOUT or 'default')\n  -c, --config CONFIG  path to a layout TOML (overrides --layout)\n  --list               list available layouts\n  --preview [PNG]      render to a PNG instead of the screen (default preview.png)\n  --once               render one frame and exit\n  --sample-data        fill widgets with fixed sample data (needs --preview --once)\n  -v, --verbose        debug logging"
+                    "{USAGE}\n\nDrive the Turzx 5\" USB screen.\n\n  -l, --layout LAYOUT  layout name in layouts/ (default: $TURZX_LAYOUT or 'default')\n  -c, --config CONFIG  path to a layout TOML (overrides --layout)\n  --list               list available layouts\n  --preview [PNG]      render to a PNG instead of the screen (default preview.png)\n  --once               render one frame and exit\n  --duration SECS      run for SECS seconds and exit (useful with --preview)\n  --sample-data        fill widgets with fixed sample data (needs --preview --once)\n  -v, --verbose        debug logging"
                 );
                 std::process::exit(0);
             }
@@ -64,6 +75,7 @@ fn parse_args(args: &[String]) -> Args {
             "-c" | "--config" => a.config = Some(value(&mut i, "-c/--config")),
             "--list" => a.list = true,
             "--once" => a.once = true,
+            "--duration" => a.duration = Some(parse_duration(&value(&mut i, "--duration"))),
             "--sample-data" => a.sample = true,
             "-v" | "--verbose" => a.verbose = true,
             "--preview" => {
@@ -77,6 +89,9 @@ fn parse_args(args: &[String]) -> Args {
             }
             _ if arg.starts_with("--layout=") => a.layout = arg["--layout=".len()..].into(),
             _ if arg.starts_with("--config=") => a.config = Some(arg["--config=".len()..].into()),
+            _ if arg.starts_with("--duration=") => {
+                a.duration = Some(parse_duration(&arg["--duration=".len()..]))
+            }
             _ if arg.starts_with("--preview=") => {
                 a.preview = Some(arg["--preview=".len()..].into())
             }
@@ -87,53 +102,8 @@ fn parse_args(args: &[String]) -> Args {
     a
 }
 
-fn font_scale(value: Option<&toml::Value>) -> Result<Option<f64>, String> {
-    let err =
-        || "font_scale must be \"match\" or a finite number above 0 and at most 4".to_string();
-    let scale = match value {
-        None => return Ok(None),
-        Some(toml::Value::String(s)) if s == "match" => return Ok(None),
-        Some(toml::Value::Integer(n)) => *n as f64,
-        Some(toml::Value::Float(n)) => *n,
-        Some(toml::Value::String(s)) => s.trim().parse::<f64>().map_err(|_| err())?,
-        Some(_) => return Err(err()),
-    };
-    if !scale.is_finite() || scale <= 0.0 || scale > 4.0 {
-        return Err(err());
-    }
-    Ok(Some(scale))
-}
-
-fn margin(value: Option<&toml::Value>) -> Result<Option<i32>, String> {
-    match value {
-        None => Ok(None),
-        Some(toml::Value::Integer(n)) if (0..=40).contains(n) => Ok(Some(*n as i32)),
-        Some(_) => Err("margin must be a whole number of pixels from 0 to 40".into()),
-    }
-}
-
 fn run() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    match argv.first().map(String::as_str) {
-        Some("--probe-text") => {
-            let [_, input, output] = argv.as_slice() else {
-                fail("--probe-text requires an input and output path");
-            };
-            return probe::text_cases(input, output);
-        }
-        Some("--probe-agents") => {
-            print!("{}", probe::agents());
-            return Ok(());
-        }
-        Some("--probe-draw") => {
-            let [_, input, output] = argv.as_slice() else {
-                fail("--probe-draw requires an input and output path");
-            };
-            let cases = std::fs::read_to_string(input).map_err(|e| e.to_string())?;
-            return std::fs::write(output, probe::draw_cases(&cases)).map_err(|e| e.to_string());
-        }
-        _ => {}
-    }
     let args = parse_args(&argv);
     log::set_verbose(args.verbose);
     if args.list {
@@ -157,33 +127,20 @@ fn run() -> Result<(), String> {
     if args.sample && !(args.preview.is_some() && args.once) {
         fail("--sample-data requires --preview and --once");
     }
+    if args.once && args.duration.is_some() {
+        fail("--once and --duration cannot be combined");
+    }
     let path = app::layout_path(&args.layout, args.config.as_deref());
     if !path.exists() {
         return Err(format!("layout not found: {} (try --list)", path.display()));
     }
     log::info(&format!("layout {}", path.display()));
     let cfg = app::load_config(&path, args.sample)?;
-    let display = cfg.display.clone();
-    let get_str = |k: &str| display.get(k).and_then(|v| v.as_str()).map(String::from);
-    let num = |k: &str| match display.get(k) {
-        Some(toml::Value::Integer(i)) => Some(*i as f64),
-        Some(toml::Value::Float(f)) => Some(*f),
-        _ => None,
-    };
-    let lift = match display.get("muted_lift") {
-        None => None,
-        Some(_) => Some(num("muted_lift").ok_or("muted_lift must be a number from 0 to 1")?),
-    };
-    theme::load(&get_str("theme").unwrap_or_else(|| "current".into()), lift)?;
-    theme::use_font(
-        get_str("font").as_deref(),
-        font_scale(display.get("font_scale"))?,
-    )?;
-    theme::set_margin(margin(display.get("margin"))?);
+    app::apply_display_theme(&cfg.display)?;
     install_signals();
-    let mut app = app::App::new(cfg, args.preview.clone())?;
-    let result = app.run(args.once, args.sample);
-    app.close(args.once);
+    let mut app = app::App::new(cfg, Some(path), args.preview.clone())?;
+    let result = app.run(args.once, args.sample, args.duration);
+    app.close(args.once || args.duration.is_some());
     result
 }
 
@@ -202,42 +159,5 @@ fn main() {
     if let Err(e) = run() {
         log::error(&e);
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn font_scale_matches_python_validation() {
-        assert_eq!(font_scale(None).unwrap(), None);
-        assert_eq!(
-            font_scale(Some(&toml::Value::String("match".into()))).unwrap(),
-            None
-        );
-        assert_eq!(
-            font_scale(Some(&toml::Value::String("0.8".into()))).unwrap(),
-            Some(0.8)
-        );
-        for value in [
-            toml::Value::Integer(0),
-            toml::Value::Float(-1.0),
-            toml::Value::Float(f64::NAN),
-            toml::Value::Float(f64::INFINITY),
-            toml::Value::Float(4.1),
-            toml::Value::Boolean(true),
-        ] {
-            assert!(font_scale(Some(&value)).is_err());
-        }
-    }
-
-    #[test]
-    fn margin_rejects_out_of_range_and_wrapping_values() {
-        assert_eq!(margin(None).unwrap(), None);
-        assert_eq!(margin(Some(&toml::Value::Integer(40))).unwrap(), Some(40));
-        for value in [-1, 41, i64::MAX] {
-            assert!(margin(Some(&toml::Value::Integer(value))).is_err());
-        }
     }
 }

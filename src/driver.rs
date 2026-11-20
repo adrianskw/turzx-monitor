@@ -45,28 +45,33 @@ pub trait Display {
     }
 }
 
-/// Insert a 0x00 after every 249 bytes, as the firmware expects.
-fn chunk_join(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / 249 + 1);
+/// Insert a 0x00 after every 249 bytes, as the firmware expects, reusing `out`.
+fn chunk_join_into(data: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let needed = data.len() + data.len() / 249 + 1;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     for (i, chunk) in data.chunks(249).enumerate() {
         if i > 0 {
             out.push(0);
         }
         out.extend_from_slice(chunk);
     }
-    out
 }
 
-fn pixels(image: &Image, bgra: bool) -> Vec<u8> {
-    let n = (image.w * image.h) as usize;
-    let mut out = Vec::with_capacity(n * if bgra { 4 } else { 3 });
+fn pixels_into(image: &Image, bgra: bool, out: &mut Vec<u8>) {
+    out.clear();
+    let needed = (image.w * image.h) as usize * if bgra { 4 } else { 3 };
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     for p in image.data.chunks_exact(image.ch) {
         out.extend_from_slice(&[p[2], p[1], p[0]]);
         if bgra {
             out.push(if image.ch == 4 { p[3] } else { 255 });
         }
     }
-    out
 }
 
 // ---- port discovery (what pyserial's comports() reads from sysfs) ----
@@ -317,6 +322,11 @@ pub struct TurzxDisplay {
     count: u32,
     rom: i64,
     needs_full: bool,
+    // Reusable scratch buffers (bounded by one 800x480 frame) to avoid per-update heap churn.
+    pixel_buf: Vec<u8>,
+    body_buf: Vec<u8>,
+    chunk_buf: Vec<u8>,
+    msg_buf: Vec<u8>,
 }
 
 impl TurzxDisplay {
@@ -324,11 +334,11 @@ impl TurzxDisplay {
         let mut port = port.to_string();
         if port == "auto" {
             let mut found = find_port();
-            if found.is_none() {
-                if let Some(sleep_port) = find_sleep_port() {
-                    log::info(&format!("waking sleeping display on {sleep_port}"));
-                    found = wake(&sleep_port, 15);
-                }
+            if found.is_none()
+                && let Some(sleep_port) = find_sleep_port()
+            {
+                log::info(&format!("waking sleeping display on {sleep_port}"));
+                found = wake(&sleep_port, 15);
             }
             port = found.ok_or_else(|| {
                 io::Error::new(
@@ -345,6 +355,10 @@ impl TurzxDisplay {
             count: 0,
             rom: 87,
             needs_full: false,
+            pixel_buf: Vec::new(),
+            body_buf: Vec::new(),
+            chunk_buf: Vec::new(),
+            msg_buf: Vec::new(),
         };
         d.hello()?;
         d.send(STOP_VIDEO, &[], 0, None)?;
@@ -355,6 +369,27 @@ impl TurzxDisplay {
         Ok(d)
     }
 
+    fn send_buf(
+        serial: &Serial,
+        msg: &mut Vec<u8>,
+        cmd: &[u8],
+        payload: &[u8],
+        pad: u8,
+        read: Option<usize>,
+    ) -> io::Result<Vec<u8>> {
+        msg.clear();
+        msg.extend_from_slice(cmd);
+        msg.extend_from_slice(payload);
+        if !msg.len().is_multiple_of(PACKET) {
+            msg.resize(msg.len().div_ceil(PACKET) * PACKET, pad);
+        }
+        serial.write_all(msg)?;
+        match read {
+            Some(n) => serial.read(n),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn send(
         &mut self,
         cmd: &[u8],
@@ -362,17 +397,7 @@ impl TurzxDisplay {
         pad: u8,
         read: Option<usize>,
     ) -> io::Result<Vec<u8>> {
-        let mut msg = Vec::with_capacity(cmd.len() + payload.len() + PACKET);
-        msg.extend_from_slice(cmd);
-        msg.extend_from_slice(payload);
-        if msg.len() % PACKET != 0 {
-            msg.resize(msg.len().div_ceil(PACKET) * PACKET, pad);
-        }
-        self.serial.write_all(&msg)?;
-        match read {
-            Some(n) => self.serial.read(n),
-            None => Ok(Vec::new()),
-        }
+        Self::send_buf(&self.serial, &mut self.msg_buf, cmd, payload, pad, read)
     }
 
     fn hello(&mut self) -> io::Result<()> {
@@ -429,7 +454,7 @@ impl Display for TurzxDisplay {
         } else {
             image
         };
-        let data = pixels(image, true);
+        pixels_into(image, true, &mut self.pixel_buf);
         self.send(PRE_UPDATE_BITMAP, &[], 0, None)?;
         self.send(START_DISPLAY_BITMAP, &[], 0x2C, None)?;
         self.send(
@@ -438,7 +463,15 @@ impl Display for TurzxDisplay {
             0,
             None,
         )?;
-        self.send(&[], &chunk_join(&data), 0, Some(1024))?;
+        chunk_join_into(&self.pixel_buf, &mut self.chunk_buf);
+        Self::send_buf(
+            &self.serial,
+            &mut self.msg_buf,
+            &[],
+            &self.chunk_buf,
+            0,
+            Some(1024),
+        )?;
         self.send(QUERY_STATUS, &[], 0, Some(1024))?;
         self.count = 0;
         self.needs_full = false;
@@ -455,25 +488,30 @@ impl Display for TurzxDisplay {
             (image, x, y)
         };
         let bgra = self.rom > 88;
-        let data = pixels(image, bgra);
+        pixels_into(image, bgra, &mut self.pixel_buf);
         let stride = w as usize * if bgra { 4 } else { 3 };
-        let mut body = Vec::with_capacity(h as usize * (stride + 5));
+        self.body_buf.clear();
         for row in 0..h {
             let at = ((y + row) * WIDTH + x) as u32;
-            body.extend_from_slice(&at.to_be_bytes()[1..]);
-            body.extend_from_slice(&(w as u16).to_be_bytes());
-            body.extend_from_slice(&data[row as usize * stride..(row as usize + 1) * stride]);
+            self.body_buf.extend_from_slice(&at.to_be_bytes()[1..]);
+            self.body_buf.extend_from_slice(&(w as u16).to_be_bytes());
+            self.body_buf
+                .extend_from_slice(&self.pixel_buf[row as usize * stride..(row as usize + 1) * stride]);
         }
-        let mut header = UPDATE_BITMAP.to_vec();
-        header.extend_from_slice(&((body.len() + 2) as u32).to_be_bytes()[1..]);
-        header.extend_from_slice(&[0, 0, 0]);
-        header.extend_from_slice(&self.count.to_be_bytes());
-        if body.len() > PACKET {
-            body = chunk_join(&body);
-        }
-        body.extend_from_slice(&[0xEF, 0x69]);
-        self.send(&[], &header, 0, None)?;
-        self.send(&[], &body, 0, None)?;
+        let mut header = [0u8; 14];
+        header[..4].copy_from_slice(UPDATE_BITMAP);
+        header[4..7].copy_from_slice(&((self.body_buf.len() + 2) as u32).to_be_bytes()[1..]);
+        header[10..14].copy_from_slice(&self.count.to_be_bytes());
+        let payload = if self.body_buf.len() > PACKET {
+            chunk_join_into(&self.body_buf, &mut self.chunk_buf);
+            self.chunk_buf.extend_from_slice(&[0xEF, 0x69]);
+            &self.chunk_buf
+        } else {
+            self.body_buf.extend_from_slice(&[0xEF, 0x69]);
+            &self.body_buf
+        };
+        Self::send_buf(&self.serial, &mut self.msg_buf, &[], &header, 0, None)?;
+        Self::send_buf(&self.serial, &mut self.msg_buf, &[], payload, 0, None)?;
         let raw = self.send(QUERY_STATUS, &[], 0, Some(1024))?;
         let end = raw.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         let status = String::from_utf8_lossy(&raw[..end]).to_string();
@@ -561,6 +599,10 @@ mod tests {
                 count: 0,
                 rom: 88,
                 needs_full: false,
+                pixel_buf: Vec::new(),
+                body_buf: Vec::new(),
+                chunk_buf: Vec::new(),
+                msg_buf: Vec::new(),
             },
             unsafe { File::from_raw_fd(master) },
         )

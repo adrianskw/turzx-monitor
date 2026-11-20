@@ -197,11 +197,13 @@ pub struct Network {
     state: Mutex<NetState>,
 }
 
+type NetSample = (f64, HashMap<String, (f64, f64)>);
+
 struct NetState {
     down: VecDeque<f64>,
     up: VecDeque<f64>,
     n: usize,
-    last: Option<(f64, HashMap<String, (f64, f64)>)>,
+    last: Option<NetSample>,
 }
 
 impl Network {

@@ -761,6 +761,7 @@ impl Agents {
 
     /// Few sessions (<= `detail_rows`): two lines each. Name + status, then model, a
     /// context-fill bar and context tokens. Names follow `context_colors` when enabled.
+    #[allow(clippy::too_many_arguments)]
     fn draw_detailed(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64, k: f64) {
         let t = d.t.clone();
         let pad = t.pad as f64;
@@ -874,6 +875,7 @@ impl Agents {
     /// margin beyond the rows' (without a [display] margin); status, % and bar end together.
     /// With a margin, the lines run from the top margin to the bottom one, evenly spaced
     /// (two sessions: twice the gap between them).
+    #[allow(clippy::too_many_arguments)]
     fn draw_hero(&self, d: &mut D, st: &State, left: f64, y: f64, w: f64, h: f64, inset: f64) {
         let pad = d.t.pad as f64;
         let right = w - pad - inset;
@@ -963,6 +965,7 @@ impl Agents {
     /// A large name and status, the model and effort, then its context as "60K of 258K",
     /// the fill % and a bar on a line of its own, the lines' ink starting at `tops`. `k`
     /// scales it (1: one session).
+    #[allow(clippy::too_many_arguments)]
     fn draw_big(
         &self,
         d: &mut D,
@@ -1340,7 +1343,8 @@ impl Widget for Agents {
         st.active.clear();
         // one job running 14 min (dot between yellow and red), idle 3 and 22 min (timer
         // green-yellow and red); contexts span normal -> yellow -> red
-        let sessions: [(&str, &str, f64, f64, i64, i64, i64, Option<i64>); 3] = [
+        type SampleSession<'a> = (&'a str, &'a str, f64, f64, i64, i64, i64, Option<i64>);
+        let sessions: [SampleSession<'_>; 3] = [
             (
                 "codex",
                 "turzx-5in-display",
