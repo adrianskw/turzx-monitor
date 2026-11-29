@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="450" font-family="Noto Sans, sans-serif">
+<circle cx="225" cy="225" r="225" fill="#000"/>
+<text x="225" y="232" text-anchor="middle" font-size="150" font-weight="300" fill="#fff">5:22</text>
+<line x1="225" y1="268" x2="225" y2="352" stroke="#3c4043" stroke-width="2"/>
+<text x="205" y="300" text-anchor="end" font-size="28" fill="#fff">Saturday</text>
+<text x="205" y="338" text-anchor="end" font-size="28" fill="#9aa0a6">Nov 28</text>
+<g transform="translate(245 276) scale(1.6)" fill="none" stroke="#ffb27a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="M4.93 4.93l1.41 1.41"/><path d="M20 12h2"/><path d="M19.07 4.93l-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></g>
+<text x="288" y="310" font-size="36" fill="#fff">71°</text>
+<text x="245" y="345" font-size="22" fill="#9aa0a6"><tspan fill="#f28b82">↑</tspan>78  <tspan fill="#8ab4f8">↓</tspan>63</text>
+</svg>

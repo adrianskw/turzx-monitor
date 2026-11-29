@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Watch helper: device connection, install, screenshots, logs.
+# Run `watch help` for commands. Uses $WATCH_SERIAL, else .watch-serial, else
+# the only connected device.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+serial() {
+    if [[ -n "${WATCH_SERIAL:-}" ]]; then echo "$WATCH_SERIAL"; return; fi
+    if [[ -f .watch-serial ]] && adb devices | grep -q "^$(cat .watch-serial)\s*device$"; then
+        cat .watch-serial; return
+    fi
+    mapfile -t devs < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
+    case ${#devs[@]} in
+        0) echo "No device. Run 'watch emu' or 'watch connect'." >&2; exit 1 ;;
+        1) echo "${devs[0]}" ;;
+        *) echo "Several devices: ${devs[*]}. Set WATCH_SERIAL or run 'watch use <serial>'." >&2; exit 1 ;;
+    esac
+}
+a() { adb -s "$(serial)" "$@"; }
+
+# module path like watchfaces/meridian -> gradle :watchfaces:meridian
+gradle_path() { echo ":${1//\//:}"; }
+apk_of() { ls -t "$1"/build/outputs/apk/debug/*.apk 2>/dev/null | head -1; }
+app_id() { grep -oP 'applicationId\s*=\s*"\K[^"]+' "$1/build.gradle.kts"; }
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+    devices) adb devices -l ;;
+    use) echo "$1" > .watch-serial; echo "Using $1" ;;
+    pair)
+        # On the watch: Settings > Developer options > Wireless debugging >
+        # Pair new device. Gives IP:PORT and a 6-digit code.
+        adb pair "$1" ${2:+"$2"} ;;
+    connect)
+        # No arg: find the watch via mDNS (wireless debugging must be on) and use
+        # its stable mDNS name as the serial. Or pass the IP:PORT from the
+        # Wireless debugging screen (not the pairing port).
+        if [[ -n "${1:-}" ]]; then
+            adb connect "$1"; echo "$1" > .watch-serial
+        else
+            svc="$(adb mdns services | awk '$2=="_adb-tls-connect._tcp" {print $1; exit}')"
+            [[ -n "$svc" ]] || { echo "Watch not found on the network. Is Wireless debugging on?" >&2; exit 1; }
+            name="$svc._adb-tls-connect._tcp"
+            adb devices | grep -q "^$name" || adb connect "$(adb mdns services | awk '$2=="_adb-tls-connect._tcp" {print $3; exit}')" >/dev/null
+            echo "$name" > .watch-serial; echo "Connected: $name"
+        fi ;;
+    emu)
+        avd="${1:-pw5}"
+        nohup emulator -avd "$avd" -no-snapshot-save >/dev/null 2>&1 &
+        adb wait-for-device
+        until [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do sleep 2; done
+        echo emulator-5554 > .watch-serial
+        echo "Emulator $avd booted." ;;
+    info)
+        a shell getprop ro.product.model
+        echo "API $(a shell getprop ro.build.version.sdk)  release $(a shell getprop ro.build.version.release)"
+        a shell wm size; a shell wm density ;;
+    build)
+        mise exec -- "$ROOT/gradlew" -q "$(gradle_path "$1"):assembleDebug" ;;
+    install)
+        mise exec -- "$ROOT/gradlew" -q "$(gradle_path "$1"):assembleDebug"
+        a install -r "$(apk_of "$1")" ;;
+    face)
+        # Build, install and activate a watch face module.
+        "$0" install "$1"
+        a shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE \
+            --es operation set-watchface --es watchFaceId "$(app_id "$1")" ;;
+    tile)
+        # watch tile apps/health HealthTileService
+        # Re-adds the tile (forces a fresh layout; the carousel caches old ones),
+        # puts it first, and swipes to it. show-tile isn't supported on Wear OS 7.
+        "$0" install "$1"
+        id="$(app_id "$1")"
+        for op in remove-tile add-tile; do
+            a shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE \
+                --es operation "$op" --ecn component "$id/$id.$2" | tail -1
+        done
+        a shell input keyevent KEYCODE_WAKEUP; sleep 1
+        a shell input keyevent KEYCODE_BACK; sleep 1
+        a shell input swipe 420 240 60 240 250; sleep 2 ;;
+    run)
+        "$0" install "$1"
+        a shell monkey -p "$(app_id "$1")" -c android.intent.category.LAUNCHER 1 >/dev/null ;;
+    validate)
+        # WFF XSD validation. Version defaults to the manifest's format version.
+        mod="$1"
+        ver="${2:-$(grep -zoP 'watchface.format.version"\s*android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml" | tr -d '\0' || true)}"
+        [ -n "$ver" ] || { echo "can't read the WFF version from $mod's manifest; pass it: watch validate $mod 4" >&2; exit 1; }
+        mise exec -- java -jar tools/wff/wff-validator.jar "$ver" "$mod"/src/main/res/raw/*.xml ;;
+    memory)
+        mod="$1"
+        ver="$(grep -oP 'watchface.format.version"\s*android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml")"
+        mise exec -- "$ROOT/gradlew" -q "$(gradle_path "$mod"):assembleRelease"
+        mise exec -- java -jar tools/wff/memory-footprint.jar --watch-face "$(ls -t "$mod"/build/outputs/apk/release/*.apk | head -1)" \
+            --schema-version "$ver" --ambient-limit-mb 10 --active-limit-mb 100 ;;
+    shot)
+        # watch shot [name] -> shots/<name>.png (round-masked); prints the path.
+        mkdir -p shots
+        out="shots/${1:-$(date +%H%M%S)}.png"
+        a exec-out screencap -p > "$out"
+        magick "$out" \( +clone -threshold 101% -fill white -draw "circle %[fx:w/2],%[fx:h/2] %[fx:w/2],0" \) \
+            -alpha off -compose copy_opacity -composite "$out"
+        echo "$ROOT/$out" ;;
+    ambient)
+        # watch ambient on|off: force ambient mode to check the AOD look.
+        if [[ "${1:-on}" == on ]]; then
+            a shell input keyevent KEYCODE_SLEEP
+        else
+            a shell input keyevent KEYCODE_WAKEUP
+        fi ;;
+    apps) a shell cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --brief | grep / | sort ;;
+    log) a logcat "${@}" ;;
+    shell) a shell "$@" ;;
+    help|*)
+        cat <<'USAGE'
+watch devices | use SERIAL | pair IP:PORT [CODE] | connect [IP:PORT] | emu [avd] | info
+watch build|install|run MODULE           e.g. apps/launcher
+watch face MODULE                        build, install and set a watch face
+watch tile MODULE ServiceClass           install, add and show a tile
+watch validate MODULE [wff-version]      XSD-check watchface XML
+watch memory MODULE                      WFF memory footprint check
+watch shot [name]                        screenshot -> shots/name.png
+watch ambient on|off                     toggle always-on/ambient
+watch apps                               list launchable activities
+watch log [logcat args] | shell CMD...
+USAGE
+        ;;
+esac

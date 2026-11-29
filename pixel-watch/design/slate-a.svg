@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="450" font-family="Noto Sans, sans-serif">
+<circle cx="225" cy="225" r="225" fill="#000"/>
+<text x="225" y="138" text-anchor="middle" font-size="26" letter-spacing="3" fill="#9aa0a6">SAT <tspan fill="#ffb27a">28</tspan></text>
+<text x="225" y="272" text-anchor="middle" font-size="150" font-weight="300" fill="#fff">5:22</text>
+<g transform="translate(164 304) scale(1.75)" fill="none" stroke="#ffb27a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="M4.93 4.93l1.41 1.41"/><path d="M20 12h2"/><path d="M19.07 4.93l-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></g>
+<text x="214" y="340" font-size="40" font-weight="400" fill="#fff">71°</text>
+</svg>

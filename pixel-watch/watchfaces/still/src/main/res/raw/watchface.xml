@@ -1,0 +1,351 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Still: a centred stack. Every row sits on the dial's vertical axis:
+    day and date ("Sun Nov 29")         tap: Calendar
+    weather (temperature, icon, high/low) tap: Weather
+    the time, bold, hour in the accent  tap: Alarms
+    next event, then when/where         tap: the event (Calendar's complication)
+    next alarm, or the running timer    tap: Clock (the complication's own action)
+  Above them all, only while a coding agent waits on a prompt: "● Codex waiting" in amber, from
+  the Turzx watch app's complication (tap: refresh).
+  Wrist down (ambient) the face rests: everything dims and the event and alarm lines are gone.
+  When the wrist comes up they fade in over the last ~40% of the wake transition, after the time
+  has started to brighten (Variant startOffset; a Transform Animation doesn't replay on wake). A
+  running timer and a waiting agent stay at rest, dimmed.
+  The time is centred on the dial for one- and two-digit hours. The weather row hangs on its
+  icon, which sits on the axis. An untimed event recedes into the secondary colour, and "No events
+  today" isn't drawn at all. The alarm and timer lines stay hidden while idle (their sources say
+  "Set").
+  Watch Face Format v4, 450x450 canvas. Weather icons are slate's wx_*.png.
+-->
+<WatchFace width="450" height="450">
+  <Metadata key="CLOCK_TYPE" value="DIGITAL" />
+  <Metadata key="PREVIEW_TIME" value="10:08:32" />
+
+  <UserConfigurations>
+    <!-- [0] accent (hour, weather icon, timer), [1] secondary text -->
+    <ColorConfiguration id="palette" displayName="theme_label" defaultValue="olive">
+      <ColorOption id="olive" displayName="theme_olive" colors="#FFADB57D #FF9EA294" />
+      <ColorOption id="ember" displayName="theme_ember" colors="#FFFFB27A #FF9AA0A6" />
+      <ColorOption id="glacier" displayName="theme_glacier" colors="#FF8AD4FF #FF98A4AE" />
+      <ColorOption id="mono" displayName="theme_mono" colors="#FFFFFFFF #FF9A9A9A" />
+    </ColorConfiguration>
+  </UserConfigurations>
+
+  <Scene backgroundColor="#FF000000">
+
+    <!-- Day and date, on top: the narrower row sits where the dial is narrower. Tap: Calendar. -->
+    <PartText name="date" x="95" y="61" width="260" height="41">
+      <Launch target="CALENDAR" />
+      <Variant mode="AMBIENT" target="alpha" value="190" />
+      <Text align="CENTER">
+        <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+          <Template>%s %s %d<Parameter expression="[DAY_OF_WEEK_S]" /><Parameter expression="[MONTH_S]" /><Parameter expression="[DAY]" /></Template>
+        </Font>
+      </Text>
+    </PartText>
+
+    <!-- Weather, just above the time: the icon sits on the axis, with the temperature to its left
+         and today's high/low to its right (the two sides are near-equal widths, and the icon is
+         nudged 11 px left to even them out). No computed positions: nothing here depends on data
+         that might not have loaded. Tap: the Weather app, whose data the face shows. -->
+    <Group name="weather" x="0" y="106" width="450" height="48">
+      <Launch target="com.google.android.apps.weather/com.google.android.wearable.weather.pixel.ui.activity.WeatherActivity" />
+      <Variant mode="AMBIENT" target="alpha" value="190" />
+      <Condition>
+        <Expressions>
+          <Expression name="available">[WEATHER.IS_AVAILABLE]</Expression>
+        </Expressions>
+        <Compare expression="available">
+          <PartText name="temperature" x="0" y="0" width="188" height="48">
+            <Text align="END">
+              <Font family="SYNC_TO_DEVICE" size="34" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                <Template>%d°<Parameter expression="[WEATHER.TEMPERATURE]" /></Template>
+              </Font>
+            </Text>
+          </PartText>
+          <Group name="icon" x="194" y="4" width="40" height="40">
+                <Condition>
+                  <Expressions>
+                <Expression name="clear_day">[WEATHER.IS_DAY] &amp;&amp; ([WEATHER.CONDITION] == 1 || [WEATHER.CONDITION] == 8)</Expression>
+                <Expression name="clear_night">([WEATHER.CONDITION] == 1 || [WEATHER.CONDITION] == 8)</Expression>
+                <Expression name="partly_day">[WEATHER.IS_DAY] &amp;&amp; ([WEATHER.CONDITION] == 14)</Expression>
+                <Expression name="partly_night">([WEATHER.CONDITION] == 14)</Expression>
+                <Expression name="cloudy">([WEATHER.CONDITION] == 2)</Expression>
+                <Expression name="fog">([WEATHER.CONDITION] == 3 || [WEATHER.CONDITION] == 13)</Expression>
+                <Expression name="drizzle">([WEATHER.CONDITION] == 12)</Expression>
+                <Expression name="rain">([WEATHER.CONDITION] == 6)</Expression>
+                <Expression name="heavy_rain">([WEATHER.CONDITION] == 4)</Expression>
+                <Expression name="snow">([WEATHER.CONDITION] == 5 || [WEATHER.CONDITION] == 7 || [WEATHER.CONDITION] == 11)</Expression>
+                <Expression name="sleet">([WEATHER.CONDITION] == 10)</Expression>
+                <Expression name="thunder">([WEATHER.CONDITION] == 9)</Expression>
+                <Expression name="windy">([WEATHER.CONDITION] == 15)</Expression>
+                  </Expressions>
+              <Compare expression="clear_day">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_sun" /></PartImage>
+              </Compare>
+              <Compare expression="clear_night">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_moon" /></PartImage>
+              </Compare>
+              <Compare expression="partly_day">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_partly_day" /></PartImage>
+              </Compare>
+              <Compare expression="partly_night">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_partly_night" /></PartImage>
+              </Compare>
+              <Compare expression="cloudy">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_cloud" /></PartImage>
+              </Compare>
+              <Compare expression="fog">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_fog" /></PartImage>
+              </Compare>
+              <Compare expression="drizzle">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_drizzle" /></PartImage>
+              </Compare>
+              <Compare expression="rain">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_rain" /></PartImage>
+              </Compare>
+              <Compare expression="heavy_rain">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_heavy_rain" /></PartImage>
+              </Compare>
+              <Compare expression="snow">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_snow" /></PartImage>
+              </Compare>
+              <Compare expression="sleet">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_sleet" /></PartImage>
+              </Compare>
+              <Compare expression="thunder">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_thunder" /></PartImage>
+              </Compare>
+              <Compare expression="windy">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_wind" /></PartImage>
+              </Compare>
+                </Condition>
+          </Group>
+          <Condition>
+            <Expressions>
+              <Expression name="today">[WEATHER.DAYS.0.IS_AVAILABLE]</Expression>
+            </Expressions>
+            <Compare expression="today">
+              <PartText name="range" x="240" y="4" width="170" height="48" alpha="150">
+                <Text align="START">
+                  <Font family="SYNC_TO_DEVICE" size="23" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                    <Template>%d°/%d°<Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_HIGH]" /><Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_LOW]" /></Template>
+                  </Font>
+                </Text>
+              </PartText>
+            </Compare>
+          </Condition>
+        </Compare>
+      </Condition>
+    </Group>
+
+    <!-- Time: bold, the hour in the accent and the minutes in warm white, centred on the dial.
+         WFF has no mixed-colour text, so hour, colon and minutes are separate runs. The device
+         font (Roboto) has tabular digits (86.1 wide at 150, colon 42.3), so only the hour's digit
+         count moves the split point. Tapping it opens the alarms. -->
+    <Group name="time" x="0" y="142" width="450" height="170">
+      <Launch target="ALARM" />
+      <Condition>
+        <Expressions>
+          <Expression name="single">[HOUR_1_12] &lt; 10</Expression>
+        </Expressions>
+        <Compare expression="single">
+          <DigitalClock x="0" y="0" width="450" height="170">
+            <Variant mode="AMBIENT" target="alpha" value="210" />
+            <TimeText x="0" y="0" width="161" height="170" format="h" hourFormat="12" align="END">
+              <Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="[CONFIGURATION.palette.0]" />
+            </TimeText>
+            <TimeText x="203" y="0" width="247" height="170" format="mm" hourFormat="12" align="START">
+              <Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="#FFF7F1E8" />
+            </TimeText>
+          </DigitalClock>
+          <PartText x="161" y="0" width="42" height="170">
+            <Variant mode="AMBIENT" target="alpha" value="210" />
+            <Text align="CENTER"><Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="#FFF7F1E8">:</Font></Text>
+          </PartText>
+        </Compare>
+        <Default>
+          <DigitalClock x="0" y="0" width="450" height="170">
+            <Variant mode="AMBIENT" target="alpha" value="210" />
+            <TimeText x="0" y="0" width="204" height="170" format="h" hourFormat="12" align="END">
+              <Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="[CONFIGURATION.palette.0]" />
+            </TimeText>
+            <TimeText x="246" y="0" width="204" height="170" format="mm" hourFormat="12" align="START">
+              <Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="#FFF7F1E8" />
+            </TimeText>
+          </DigitalClock>
+          <PartText x="204" y="0" width="42" height="170">
+            <Variant mode="AMBIENT" target="alpha" value="210" />
+            <Text align="CENTER"><Font family="SYNC_TO_DEVICE" size="150" weight="BOLD" color="#FFF7F1E8">:</Font></Text>
+          </PartText>
+        </Default>
+      </Condition>
+    </Group>
+
+    <!-- Next event: what, then when (and where). Untimed, it recedes into the secondary colour.
+         Calendar's empty state is the untitled 15-character "No events today"; WFF can't compare
+         strings, so that length stands in and the line is left out. Tap: the event. -->
+    <ComplicationSlot slotId="0" displayName="slot_event" x="55" y="290" width="340" height="70"
+        supportedTypes="LONG_TEXT SHORT_TEXT" isCustomizable="TRUE">
+      <DefaultProviderPolicy
+          primaryProvider="com.google.android.calendar/com.google.android.apps.calendar.wear.complication.NextEventComplicationService"
+          primaryProviderType="LONG_TEXT"
+          defaultSystemProvider="NEXT_EVENT" defaultSystemProviderType="LONG_TEXT" />
+      <BoundingBox x="0" y="0" width="340" height="70" />
+      <Variant mode="AMBIENT" target="alpha" value="0" duration="0.6" startOffset="0.4" />
+      <Complication type="LONG_TEXT">
+        <Condition>
+          <Expressions>
+            <Expression name="timed"><![CDATA[textLength([COMPLICATION.TITLE]) > 0]]></Expression>
+            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 0 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
+          </Expressions>
+          <Compare expression="timed">
+            <PartText x="0" y="0" width="340" height="38">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="#FFF7F1E8">
+                  <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+            <PartText x="0" y="38" width="340" height="32">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="24" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+          </Compare>
+          <Compare expression="untimed">
+            <PartText x="0" y="0" width="340" height="38">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+          </Compare>
+        </Condition>
+      </Complication>
+      <Complication type="SHORT_TEXT">
+        <Condition>
+          <Expressions>
+            <Expression name="timed"><![CDATA[textLength([COMPLICATION.TITLE]) > 0]]></Expression>
+            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 0 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
+          </Expressions>
+          <Compare expression="timed">
+            <PartText x="0" y="0" width="340" height="38">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="#FFF7F1E8">
+                  <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+            <PartText x="0" y="38" width="340" height="32">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="24" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Template>%s<Parameter expression="[COMPLICATION.TITLE]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+          </Compare>
+          <Compare expression="untimed">
+            <PartText x="0" y="0" width="340" height="38">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Template>%s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+          </Compare>
+        </Condition>
+      </Complication>
+    </ComplicationSlot>
+
+    <!-- Next alarm. Tap: Clock's alarms. (The runtime stores each slot's chosen source by slot
+         order and keeps it across reinstalls; a changed default only applies after an uninstall.) -->
+    <ComplicationSlot slotId="2" displayName="slot_alarm" x="105" y="364" width="240" height="38"
+        supportedTypes="SHORT_TEXT" isCustomizable="TRUE">
+      <DefaultProviderPolicy
+          primaryProvider="com.google.android.deskclock/com.google.android.deskclock.complications.NextAlarmProviderService"
+          primaryProviderType="SHORT_TEXT"
+          defaultSystemProvider="NEXT_EVENT" defaultSystemProviderType="SHORT_TEXT" />
+      <BoundingBox x="0" y="0" width="240" height="38" />
+      <Variant mode="AMBIENT" target="alpha" value="0" duration="0.6" startOffset="0.4" />
+      <Complication type="SHORT_TEXT">
+        <Condition>
+          <Expressions>
+            <Expression name="set"><![CDATA[textLength([COMPLICATION.TEXT]) > 3]]></Expression>
+          </Expressions>
+          <Compare expression="set">
+        <PartText x="0" y="0" width="240" height="38">
+              <Text align="CENTER" ellipsis="TRUE">
+                <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <InlineImage resource="ic_alarm" width="23" height="23" />
+                  <Template> %s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+                </Font>
+              </Text>
+            </PartText>
+          </Compare>
+        </Condition>
+      </Complication>
+    </ComplicationSlot>
+
+    <!-- Running timer, drawn over the alarm line (black plate) only while it runs. Tap: Clock's timer. -->
+    <ComplicationSlot slotId="1" displayName="slot_timer" x="105" y="364" width="240" height="38"
+        supportedTypes="SHORT_TEXT" isCustomizable="TRUE">
+      <DefaultProviderPolicy
+          primaryProvider="com.google.android.deskclock/com.google.android.deskclock.complications.TimerProviderService"
+          primaryProviderType="SHORT_TEXT"
+          defaultSystemProvider="EMPTY" defaultSystemProviderType="SHORT_TEXT" />
+      <BoundingBox x="0" y="0" width="240" height="38" />
+      <Variant mode="AMBIENT" target="alpha" value="150" />
+      <Complication type="SHORT_TEXT">
+        <Condition>
+          <Expressions>
+            <Expression name="running"><![CDATA[textLength([COMPLICATION.TEXT]) > 3]]></Expression>
+          </Expressions>
+          <Compare expression="running">
+            <PartDraw x="0" y="0" width="240" height="38">
+              <Rectangle x="0" y="0" width="240" height="38">
+                <Fill color="#FF000000" />
+              </Rectangle>
+            </PartDraw>
+            <PartText x="0" y="0" width="240" height="38">
+          <Text align="CENTER" ellipsis="TRUE">
+            <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.0]">
+              <InlineImage resource="ic_timer" width="23" height="23" />
+              <Template> %s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+            </Font>
+          </Text>
+        </PartText>
+          </Compare>
+        </Condition>
+      </Complication>
+    </ComplicationSlot>
+
+    <!-- A waiting agent (Turzx's "waiting agent" source): drawn above the weather only while an
+         agent is stopped on a prompt; the source sends no data otherwise, so the slot stays empty.
+         Last in the file so it takes a fresh slot (stored sources follow slot order). Tap: asks the
+         phone for a fresh reading. -->
+    <ComplicationSlot slotId="3" displayName="slot_agent" x="80" y="29" width="290" height="35"
+        supportedTypes="SHORT_TEXT" isCustomizable="TRUE">
+      <DefaultProviderPolicy
+          primaryProvider="dev.turzx.usage/dev.turzx.usage.WaitingComplication"
+          primaryProviderType="SHORT_TEXT"
+          defaultSystemProvider="EMPTY" defaultSystemProviderType="SHORT_TEXT" />
+      <BoundingBox x="0" y="0" width="290" height="35" />
+      <Variant mode="AMBIENT" target="alpha" value="170" />
+      <Complication type="SHORT_TEXT">
+        <PartText x="0" y="0" width="290" height="35">
+          <Text align="CENTER" ellipsis="TRUE">
+            <Font family="SYNC_TO_DEVICE" size="23" weight="MEDIUM" color="#FFEDC078">
+              <Template>● %s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
+            </Font>
+          </Text>
+        </PartText>
+      </Complication>
+    </ComplicationSlot>
+
+  </Scene>
+</WatchFace>

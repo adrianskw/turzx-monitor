@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Still</string>
+    <string name="theme_label">Accent</string>
+    <string name="theme_olive">Olive</string>
+    <string name="theme_ember">Ember</string>
+    <string name="theme_glacier">Glacier</string>
+    <string name="theme_mono">Mono</string>
+    <string name="slot_event">Next event</string>
+    <string name="slot_timer">Timer</string>
+    <string name="slot_alarm">Next alarm</string>
+    <string name="slot_agent">Waiting agent</string>
+</resources>
