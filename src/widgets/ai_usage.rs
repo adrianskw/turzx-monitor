@@ -22,17 +22,14 @@ const ARGON_COLOR: Rgb = [135, 185, 255];
 const FORMAT: &str = "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}";
 const WEEK: f64 = 7.0 * 86400.0;
 const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the span.
+const DEFAULT_USAGE_INTERVAL: f64 = 60.0;
+const RESET_INVENTORY_INTERVAL: f64 = 300.0;
 
 fn provider(p: &str) -> (&'static str, &'static str, &'static str, Rgb) {
     *PROVIDERS
         .iter()
         .find(|x| x.0 == p)
         .expect("validated provider")
-}
-
-/// Seconds between fetches where a provider's CLI is slow to start (agy takes ~4 s).
-fn fetch_every(p: &str) -> f64 {
-    if p == "agy" { 300.0 } else { 0.0 }
 }
 
 fn window_secs(window: &str) -> f64 {
@@ -322,7 +319,6 @@ struct State {
     reset_inventory: HashMap<String, ResetInventory>,
     reset_tried: HashMap<String, f64>,
     fetched: HashMap<String, f64>,
-    tried: HashMap<String, f64>,
     updated_at: HashMap<String, f64>,
     errors: HashMap<String, String>,
     preview_now: Option<f64>,
@@ -499,9 +495,71 @@ fn fetch(cmd: &str) -> Result<Value, String> {
 }
 
 impl AiUsage {
+    pub(crate) fn provider_names() -> impl Iterator<Item = &'static str> {
+        PROVIDERS.iter().map(|entry| entry.0)
+    }
+
+    pub(crate) fn providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    pub(crate) fn phone_usage(&self) -> Vec<serde_json::Value> {
+        use serde_json::json;
+
+        let s = self.state.lock().unwrap();
+        self.providers
+            .iter()
+            .map(|p| {
+                let updated = s.updated_at.get(p).copied();
+                let window = |pct: i64, reset: &str, label: &str| {
+                    if reset == NO_WINDOW {
+                        return serde_json::Value::Null;
+                    }
+                    let reset_at = updated
+                        .zip(parse_duration(reset))
+                        .map(|(base, seconds)| base + seconds);
+                    json!({
+                        "used_percent": pct.clamp(0, 100),
+                        "reset_at": reset_at,
+                        "unstarted": not_started(reset),
+                        "pace_percent": self.pace(&s, p, reset, label).map(f64::round),
+                    })
+                };
+                let (short, weekly) = match s.data.get(p) {
+                    Some(Value::Usage(five, seven, r5, r7)) => {
+                        (window(*five, r5, "5h"), window(*seven, r7, "7d"))
+                    }
+                    _ => (serde_json::Value::Null, serde_json::Value::Null),
+                };
+                let argon = if p == "agy" {
+                    s.agy_argon
+                        .as_ref()
+                        .map(|(pct, reset)| window(*pct, reset, "7d"))
+                } else {
+                    None
+                };
+                let resets = self.resets(&s, p).map(|(count, expires)| {
+                    json!({
+                        "available": count,
+                        "next_expiry_at": expires,
+                    })
+                });
+                json!({
+                    "id": p,
+                    "observed_at": updated,
+                    "stale": updated.is_none() || self.freshness_text(&s, p).is_some(),
+                    "short": short,
+                    "weekly": weekly,
+                    "argon": argon,
+                    "saved_resets": resets,
+                })
+            })
+            .collect()
+    }
+
     pub fn new(opts: Opts) -> Result<AiUsage, String> {
-        let interval = interval(&opts, 60.0)?;
-        let names: Vec<&str> = PROVIDERS.iter().map(|p| p.0).collect();
+        let interval = interval(&opts, DEFAULT_USAGE_INTERVAL)?;
+        let names: Vec<&str> = Self::provider_names().collect();
         let err = || format!("providers must be a nonempty list of: {}", names.join(", "));
         let providers: Vec<String> = match opts.get("providers") {
             None => names.iter().map(|s| s.to_string()).collect(),
@@ -552,7 +610,6 @@ impl AiUsage {
                 reset_inventory: HashMap::new(),
                 reset_tried: HashMap::new(),
                 fetched: HashMap::new(),
-                tried: HashMap::new(),
                 updated_at: HashMap::new(),
                 errors: HashMap::new(),
                 preview_now: None,
@@ -570,7 +627,7 @@ impl AiUsage {
         let updated = *s.updated_at.get(p)?;
         let now = s.preview_now.unwrap_or_else(now);
         let age = (now - updated).max(0.0);
-        if s.errors.contains_key(p) || age >= 2.0 * self.interval.max(fetch_every(p)) {
+        if s.errors.contains_key(p) || age >= 2.0 * self.interval {
             return Some(format!("updated {} ago", theme::duration_text(age)));
         }
         None
@@ -1058,13 +1115,6 @@ impl Widget for AiUsage {
 
     fn update(&self) {
         for p in &self.providers {
-            {
-                let mut s = self.state.lock().unwrap();
-                if s.tried.get(p).is_some_and(|t| mono() - t < fetch_every(p)) {
-                    continue;
-                }
-                s.tried.insert(p.clone(), mono()); // failures wait out fetch_every too
-            }
             let cmd = provider(p).2;
             let (result, agy_argon) = if p == "agy" {
                 match fetch_agy(cmd) {
@@ -1081,7 +1131,10 @@ impl Widget for AiUsage {
             };
             let poll_resets = if matches!(p.as_str(), "claude" | "codex") && result.is_ok() {
                 let mut s = self.state.lock().unwrap();
-                let due = s.reset_tried.get(p).is_none_or(|t| mono() - t >= 300.0);
+                let due = s
+                    .reset_tried
+                    .get(p)
+                    .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
                 if due {
                     s.reset_tried.insert(p.clone(), mono());
                 }
@@ -1257,6 +1310,20 @@ impl Widget for AiUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_provider_uses_the_default_minute_for_quota_freshness() {
+        let usage = AiUsage::new(Opts::default()).unwrap();
+        assert_eq!(usage.interval(), 60.0);
+        let mut state = usage.state.lock().unwrap();
+        for provider in AiUsage::provider_names() {
+            state.updated_at.insert(provider.into(), 100.0);
+            state.preview_now = Some(219.0);
+            assert!(usage.freshness_text(&state, provider).is_none(), "{provider}");
+            state.preview_now = Some(220.0);
+            assert!(usage.freshness_text(&state, provider).is_some(), "{provider}");
+        }
+    }
 
     #[test]
     fn quota_pools_keep_valid_windows_when_another_pool_is_malformed() {

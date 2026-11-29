@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/usage_provider"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/provider_row_height"
+    android:layout_marginBottom="@dimen/provider_row_gap"
+    android:baselineAligned="false"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+
+    <LinearLayout
+        android:layout_width="@dimen/provider_icon_column"
+        android:layout_height="match_parent"
+        android:layout_marginEnd="@dimen/quota_pair_gap"
+        android:gravity="center"
+        android:orientation="vertical">
+
+        <ImageView
+            android:id="@+id/provider_icon"
+            android:contentDescription="@null"
+            android:layout_width="@dimen/provider_icon_size"
+            android:layout_height="@dimen/provider_icon_size"
+            android:scaleType="fitCenter" />
+
+        <LinearLayout
+            android:id="@+id/reset_credits"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:gravity="center_vertical"
+            android:importantForAccessibility="yes"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/credit_expiry"
+                style="@style/PanelMono"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="1dp"
+                android:importantForAccessibility="no"
+                android:textColor="@color/credit"
+                android:textSize="13sp" />
+
+            <include android:id="@+id/credit_one" layout="@layout/usage_credit_tick" />
+            <include android:id="@+id/credit_two" layout="@layout/usage_credit_tick" />
+            <include android:id="@+id/credit_three" layout="@layout/usage_credit_tick" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/quota_first"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="@dimen/quota_pair_gap"
+        android:layout_weight="1" />
+
+    <FrameLayout
+        android:id="@+id/quota_second"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1" />
+</LinearLayout>

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="24dp"
+            android:height="24dp"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <group
+                android:name="ring"
+                android:pivotX="12"
+                android:pivotY="12"
+                android:scaleX="0.45"
+                android:scaleY="0.45">
+                <path
+                    android:name="halo"
+                    android:fillAlpha="0.55"
+                    android:fillColor="@color/agent_waiting"
+                    android:pathData="M12,1a11,11 0,1 1,0 22a11,11 0,1 1,0 -22z" />
+            </group>
+            <path
+                android:fillColor="@color/agent_waiting"
+                android:pathData="M12,7.5a4.5,4.5 0,1 1,0 9a4.5,4.5 0,1 1,0 -9z" />
+        </vector>
+    </aapt:attr>
+    <target android:name="ring">
+        <aapt:attr name="android:animation">
+            <set>
+                <objectAnimator
+                    android:duration="1600"
+                    android:interpolator="@android:interpolator/decelerate_quad"
+                    android:propertyName="scaleX"
+                    android:repeatCount="infinite"
+                    android:valueFrom="0.45"
+                    android:valueTo="1"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="1600"
+                    android:interpolator="@android:interpolator/decelerate_quad"
+                    android:propertyName="scaleY"
+                    android:repeatCount="infinite"
+                    android:valueFrom="0.45"
+                    android:valueTo="1"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+    <target android:name="halo">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="1600"
+                android:interpolator="@android:interpolator/decelerate_quad"
+                android:propertyName="fillAlpha"
+                android:repeatCount="infinite"
+                android:valueFrom="0.55"
+                android:valueTo="0"
+                android:valueType="floatType" />
+        </aapt:attr>
+    </target>
+</animated-vector>

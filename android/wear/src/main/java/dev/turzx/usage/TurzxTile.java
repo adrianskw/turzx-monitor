@@ -1,0 +1,89 @@
+package dev.turzx.usage;
+
+import androidx.concurrent.futures.CallbackToFutureAdapter;
+import androidx.wear.protolayout.LayoutElementBuilders.Layout;
+import androidx.wear.protolayout.ResourceBuilders.AndroidImageResourceByResId;
+import androidx.wear.protolayout.ResourceBuilders.ImageResource;
+import androidx.wear.protolayout.ResourceBuilders.Resources;
+import androidx.wear.protolayout.TimelineBuilders.Timeline;
+import androidx.wear.protolayout.TimelineBuilders.TimelineEntry;
+import androidx.wear.tiles.EventBuilders.TileAddEvent;
+import androidx.wear.tiles.RequestBuilders.ResourcesRequest;
+import androidx.wear.tiles.RequestBuilders.TileRequest;
+import androidx.wear.tiles.TileBuilders.Tile;
+import androidx.wear.tiles.TileService;
+
+import com.google.common.util.concurrent.ListenableFuture;
+
+import org.jspecify.annotations.NonNull;
+
+import dev.turzx.usage.wear.R;
+
+abstract class TurzxTile extends TileService {
+    /**
+     * Image resources are referenced by Android resource ID, which can change between builds. Tying
+     * the version to the install time makes the renderer drop cached resources after an update
+     * instead of drawing a blank tile.
+     */
+    private String resourcesVersion() {
+        try {
+            return "turzx-" + getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
+            return "turzx";
+        }
+    }
+
+    abstract boolean showsAgents();
+
+    @NonNull @Override
+    protected ListenableFuture<Tile> onTileRequest(@NonNull TileRequest request) {
+        var device = request.getDeviceConfiguration();
+        int width = device == null ? 192 : device.getScreenWidthDp();
+        var state = request.getCurrentState();
+        boolean tapped = WatchTileLayout.REFRESH.equals(state.getLastClickableId());
+        if (tapped) {
+            WatchStore.requestRefresh(this, true);
+        }
+        var reading = WatchStore.read(this);
+        EventLog.log(this, "watch", "tile", "tile", showsAgents() ? "agents" : "usage", "tap", tapped,
+                "age_ms", EventLog.age(reading.fetchedAt()), "stale", reading.stale());
+        if (reading.state().isEmpty()) {
+            WatchStore.hydrate(this);
+        }
+        var layout = new Layout.Builder()
+                .setRoot(new WatchTileLayout(this, width).render(reading, showsAgents()))
+                .build();
+        var timeline = new Timeline.Builder().addTimelineEntry(
+                new TimelineEntry.Builder().setLayout(layout).build()).build();
+        var tile = new Tile.Builder().setResourcesVersion(resourcesVersion()).setTileTimeline(timeline)
+                .setFreshnessIntervalMillis(RefreshCadence.DEFAULT_MILLIS).build();
+        return CallbackToFutureAdapter.getFuture(completer -> {
+            completer.set(tile);
+            return "Turzx tile";
+        });
+    }
+
+    @NonNull @Override
+    protected ListenableFuture<Resources> onTileResourcesRequest(@NonNull ResourcesRequest request) {
+        var resources = new Resources.Builder().setVersion(resourcesVersion())
+                .addIdToImageMapping("claude", image(R.drawable.logo_claude))
+                .addIdToImageMapping("codex", image(R.drawable.logo_codex))
+                .addIdToImageMapping("agy", image(R.drawable.logo_agy))
+                .build();
+        return CallbackToFutureAdapter.getFuture(completer -> {
+            completer.set(resources);
+            return "Turzx tile resources";
+        });
+    }
+
+    @Override
+    protected void onTileAddEvent(@NonNull TileAddEvent request) {
+        WatchStore.hydrate(this);
+        WatchStore.requestRefresh(this, false);
+    }
+
+    private static ImageResource image(int resource) {
+        return new ImageResource.Builder().setAndroidResourceByResId(
+                new AndroidImageResourceByResId.Builder().setResourceId(resource).build()).build();
+    }
+}

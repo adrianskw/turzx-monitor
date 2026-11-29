@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::companion::{self, Companion};
 use crate::driver::{Display, HEIGHT, PreviewDisplay, TurzxDisplay, WIDTH};
 use crate::img::Image;
 use crate::session::{self, Mode};
@@ -26,6 +27,7 @@ const MEMORY_LIMIT_KB: u64 = 400 * 1024;
 const WORKER_THREADS: usize = 4;
 /// Upper bound on main-loop sleep so SIGINT/SIGTERM is noticed promptly.
 const MAX_IDLE_WAIT: Duration = Duration::from_millis(250);
+const DISPLAY_RETRY: Duration = Duration::from_secs(3);
 
 pub const LAYOUTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/layouts");
 
@@ -36,6 +38,10 @@ type Box4 = (i32, i32, i32, i32);
 enum Event {
     SlotDone { generation: u64, idx: usize },
     Session(Mode),
+    DisplayOpened {
+        level: i64,
+        result: io::Result<TurzxDisplay>,
+    },
 }
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -117,6 +123,24 @@ pub struct Slot {
     scratch: Image,      // reusable render target, swapped with `last` each draw
     last: Option<Image>, // previous rendered frame for diffing
     next_frame: f64,
+}
+
+impl Slot {
+    fn new(widget: Arc<dyn Widget>, opts: Opts, bx: Box4, frame: bool) -> Self {
+        Self {
+            widget,
+            opts,
+            bx,
+            frame,
+            next_due: 0.0,
+            in_flight: false,
+            ready: false,
+            dirty: true,
+            scratch: Image::rgb(bx.2, bx.3, [0, 0, 0]),
+            last: None,
+            next_frame: 0.0,
+        }
+    }
 }
 
 fn parse_box(value: Option<&toml::Value>, label: &str) -> Result<Box4, String> {
@@ -358,19 +382,7 @@ pub fn load_config_str(text: &str, sample: bool) -> Result<Config, String> {
             .collect();
         let widget = widgets::make(kind, opts.clone(), partner, sources, sample)
             .map_err(|e| format!("{label}: {e}"))?;
-        slots.push(Slot {
-            widget,
-            opts: opts.clone(),
-            bx: *bx,
-            frame: *frame,
-            next_due: 0.0,
-            in_flight: false,
-            ready: false,
-            dirty: true,
-            scratch: Image::rgb(bx.2, bx.3, [0, 0, 0]),
-            last: None,
-            next_frame: 0.0,
-        });
+        slots.push(Slot::new(widget, opts.clone(), *bx, *frame));
     }
     // agents' dense view shows the CPU/GPU graphs: hand it widgets made after it too
     let sources: Vec<(String, Arc<dyn Widget>)> = slots
@@ -476,11 +488,15 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 pub struct App {
     cfg: toml::Table,
     slots: Vec<Slot>,
+    visible_slots: usize,
+    companion: Option<Companion>,
     cards: Vec<Box4>,
     layout_file: Option<PathBuf>,
     layout_mtime: Option<SystemTime>,
     preview: Option<String>,
     display: Option<Box<dyn Display>>,
+    opening_display: bool,
+    next_display_retry: Option<Instant>,
     bg: Image,
     canvas: Image,
     crop_buf: Image,
@@ -540,12 +556,16 @@ impl App {
         let mut app = App {
             dim_brightness,
             cfg: display,
+            visible_slots: cfg.slots.len(),
             slots: cfg.slots,
+            companion: None,
             cards: cfg.cards,
             layout_file,
             layout_mtime,
             preview,
             display: None,
+            opening_display: false,
+            next_display_retry: None,
             bg: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
             canvas: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
             crop_buf: Image::rgb(0, 0, [0, 0, 0]),
@@ -572,6 +592,24 @@ impl App {
         Ok(app)
     }
 
+    pub(crate) fn enable_companion(&mut self, dir: &Path) -> Result<(), String> {
+        self.companion = Some(Companion::start(dir)?);
+        self.sync_companion_widgets();
+        Ok(())
+    }
+
+    fn sync_companion_widgets(&mut self) {
+        let Some(companion) = &self.companion else {
+            return;
+        };
+        let visible = &self.slots[..self.visible_slots];
+        for widget in companion::missing_widgets(visible.iter().map(|slot| &slot.widget)) {
+            self.slots
+                .push(Slot::new(widget, Opts::default(), (0, 0, 0, 0), false));
+        }
+        companion.set_widgets(self.slots.iter().map(|slot| &slot.widget));
+    }
+
     /// A backward wall-clock correction must not defer updates for its duration.
     fn check_clock(&mut self, now: f64) {
         if let Some(last) = self.last_wall
@@ -588,30 +626,78 @@ impl App {
         self.last_wall = Some(now);
     }
 
+    fn display_options(&self) -> (String, bool) {
+        let port = self
+            .cfg
+            .get("port")
+            .and_then(|value| value.as_str())
+            .unwrap_or("auto");
+        (port.to_owned(), truthy(&self.cfg, "flip", false))
+    }
+
+    fn brightness_for(&self, mode: Mode) -> i64 {
+        match mode {
+            Mode::On => self.brightness,
+            Mode::Dim => self.dim_brightness,
+            Mode::Off => 0,
+        }
+    }
+
+    fn screen_visible(&self) -> bool {
+        self.display.is_some() && self.mode != Mode::Off
+    }
+
     fn connect(&mut self) -> io::Result<()> {
         let display: Box<dyn Display> = match &self.preview {
             Some(p) => Box::new(PreviewDisplay::new(p)),
             None => {
-                let port = self
-                    .cfg
-                    .get("port")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("auto")
-                    .to_string();
-                let flip = truthy(&self.cfg, "flip", false);
-                Box::new(TurzxDisplay::open(&port, self.brightness, flip)?)
+                let (port, flip) = self.display_options();
+                Box::new(TurzxDisplay::open(
+                    &port,
+                    self.brightness_for(self.mode),
+                    flip,
+                )?)
             }
         };
         self.display = Some(display);
-        self.mode = Mode::On;
         self.repaint()
+    }
+
+    fn open_display_when_due(&mut self) {
+        if self.display.is_some()
+            || self.opening_display
+            || self.next_display_retry.is_some_and(|retry| Instant::now() < retry)
+        {
+            return;
+        }
+        self.opening_display = true;
+        let (port, flip) = self.display_options();
+        let level = self.brightness_for(self.mode);
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            // USB discovery and the firmware handshake can take several seconds.
+            let result = TurzxDisplay::open(&port, level, flip);
+            let _ = tx.send(Event::DisplayOpened { level, result });
+        });
+    }
+
+    fn display_failed(&mut self, error: io::Error) -> Result<(), String> {
+        if self.preview.is_some() {
+            return Err(error.to_string());
+        }
+        if self.next_display_retry.is_none() {
+            log::warning(&format!("display unavailable, retrying: {error}"));
+        }
+        self.display = None;
+        self.next_display_retry = Some(Instant::now() + DISPLAY_RETRY);
+        Ok(())
     }
 
     /// Compose every widget into one full frame (no flash of blank cards).
     fn repaint(&mut self) -> io::Result<()> {
         background_into(&mut self.bg, &self.cards);
         self.canvas.data.copy_from_slice(&self.bg.data);
-        for s in &mut self.slots {
+        for s in &mut self.slots[..self.visible_slots] {
             render_into_scratch(s, &self.bg);
             s.dirty = false;
             self.canvas.paste(&s.scratch, s.bx.0, s.bx.1);
@@ -695,7 +781,9 @@ impl App {
         }
         self.generation = self.generation.wrapping_add(1);
         self.cfg = cfg.display;
+        self.visible_slots = cfg.slots.len();
         self.slots = cfg.slots;
+        self.sync_companion_widgets();
         self.cards = cfg.cards;
         self.day_brightness = brightness;
         self.brightness = brightness;
@@ -717,7 +805,7 @@ impl App {
         {
             d.set_brightness(self.brightness)?;
         }
-        if self.mode != Mode::Off {
+        if self.screen_visible() {
             self.repaint()?;
         }
         Ok(())
@@ -754,7 +842,7 @@ impl App {
                 )),
                 Ok(()) => {
                     self.theme_mtime = stamp;
-                    if self.mode != Mode::Off {
+                    if self.screen_visible() {
                         self.repaint()?;
                     }
                 }
@@ -793,6 +881,21 @@ impl App {
                     self.apply_mode(new)?;
                 }
             }
+            Event::DisplayOpened { level, result } => {
+                self.opening_display = false;
+                let mut display = result?;
+                let current_level = self.brightness_for(self.mode);
+                if current_level != level {
+                    display.set_brightness(current_level)?;
+                }
+                self.display = Some(Box::new(display));
+                if self.screen_visible() {
+                    self.repaint()?;
+                }
+                if self.next_display_retry.take().is_some() {
+                    log::info("display reconnected");
+                }
+            }
         }
         Ok(())
     }
@@ -825,17 +928,12 @@ impl App {
         log::info(&format!("session {} -> {}", self.mode.name(), new.name()));
         let was_off = self.mode == Mode::Off;
         self.mode = new;
-        let level = match new {
-            Mode::On => self.brightness,
-            Mode::Dim => self.dim_brightness,
-            Mode::Off => 0,
-        };
-        self.display
-            .as_mut()
-            .expect("connected")
-            .set_brightness(level)?;
-        if was_off && new != Mode::Off {
-            self.repaint()?; // frames were skipped while off
+        let level = self.brightness_for(new);
+        if let Some(display) = self.display.as_mut() {
+            display.set_brightness(level)?;
+            if was_off && new != Mode::Off {
+                self.repaint()?; // frames were skipped while off
+            }
         }
         Ok(())
     }
@@ -843,7 +941,12 @@ impl App {
     fn schedule(&mut self, now: f64) {
         self.check_clock(now);
         let epoch = self.generation;
+        let screen_visible = self.screen_visible();
         for (idx, s) in self.slots.iter_mut().enumerate() {
+            let visible = screen_visible && idx < self.visible_slots;
+            if !visible && !(self.companion.is_some() && companion::shares(s.widget.kind())) {
+                continue;
+            }
             if !s.in_flight && now >= s.next_due {
                 s.in_flight = true;
                 let w = s.widget.clone();
@@ -859,7 +962,7 @@ impl App {
                     });
                 });
             }
-            if s.widget.frame_interval().is_some() && s.ready && now >= s.next_frame {
+            if visible && s.widget.frame_interval().is_some() && s.ready && now >= s.next_frame {
                 // animation: redraw, don't re-fetch
                 s.dirty = true;
                 s.next_frame = s.widget.next_frame(now);
@@ -876,27 +979,31 @@ impl App {
         if let Some(end) = stop_at {
             due = due.min(end);
         }
-        if self.mode != Mode::Off {
-            for s in &self.slots {
+        let screen_visible = self.screen_visible();
+        for (idx, s) in self.slots.iter().enumerate() {
+            let visible = screen_visible && idx < self.visible_slots;
+            if visible || (self.companion.is_some() && companion::shares(s.widget.kind())) {
                 if !s.in_flight {
                     due = due.min(s.next_due);
                 }
-                if s.widget.frame_interval().is_some() && s.ready {
+                if visible && s.widget.frame_interval().is_some() && s.ready {
                     due = due.min(s.next_frame);
                 }
             }
         }
-        let secs = (due - now).max(0.0);
-        if secs == 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(secs).min(MAX_IDLE_WAIT)
+        let mut wait = Duration::from_secs_f64((due - now).max(0.0)).min(MAX_IDLE_WAIT);
+        if self.display.is_none()
+            && !self.opening_display
+            && let Some(retry) = self.next_display_retry
+        {
+            wait = wait.min(retry.saturating_duration_since(Instant::now()));
         }
+        wait
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let display = self.display.as_mut().expect("connected");
-        for s in &mut self.slots {
+        for s in &mut self.slots[..self.visible_slots] {
             if !s.dirty {
                 continue;
             }
@@ -929,12 +1036,8 @@ impl App {
     }
 
     pub fn run(&mut self, once: bool, sample: bool, duration: Option<f64>) -> Result<(), String> {
-        if let Err(e) = self.connect() {
-            if self.preview.is_some() {
-                return Err(e.to_string()); // a PNG path error cannot be fixed by reconnecting
-            }
-            log::error(&format!("display init failed; retrying: {e}"));
-            self.reconnect();
+        if once || sample || self.preview.is_some() {
+            self.connect().map_err(|e| e.to_string())?;
         }
         if !RUNNING.load(Ordering::SeqCst) {
             return Ok(());
@@ -1004,19 +1107,15 @@ impl App {
             let step = (|| -> io::Result<()> {
                 self.drain_events(t)?;
                 self.watch_session(t)?;
-                if self.mode != Mode::Off {
-                    self.schedule(t);
+                self.schedule(t);
+                self.open_display_when_due();
+                if self.screen_visible() {
                     self.flush()?;
                 }
                 Ok(())
             })();
             if let Err(e) = step {
-                // serial link dropped (unplug, screen reset, suspend)
-                if self.preview.is_some() {
-                    return Err(e.to_string());
-                }
-                log::error(&format!("display I/O error; reconnecting: {e}"));
-                self.reconnect();
+                self.display_failed(e)?;
             }
             if t >= self.next_memory_check {
                 self.next_memory_check = t + MEMORY_CHECK_SECONDS;
@@ -1029,11 +1128,7 @@ impl App {
                 && let Ok(ev) = self.rx.recv_timeout(wait)
                 && let Err(e) = self.handle_event(ev, now())
             {
-                if self.preview.is_some() {
-                    return Err(e.to_string());
-                }
-                log::error(&format!("display I/O error; reconnecting: {e}"));
-                self.reconnect();
+                self.display_failed(e)?;
             }
         }
         Ok(())
@@ -1062,23 +1157,6 @@ impl App {
             return false;
         }
         true
-    }
-
-    fn reconnect(&mut self) {
-        self.display = None;
-        while RUNNING.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(3));
-            if !RUNNING.load(Ordering::SeqCst) {
-                break;
-            }
-            match self.connect() {
-                Ok(()) => return,
-                Err(e) => {
-                    log::warning(&format!("reconnect failed: {e}"));
-                    self.display = None;
-                }
-            }
-        }
     }
 
     /// On exit: don't leave a frozen dashboard lit (unless it was a one-shot render).

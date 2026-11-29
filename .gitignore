@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
 *.egg-info/
-preview.png
+/preview.png
 target/
+/.turzx-phone/

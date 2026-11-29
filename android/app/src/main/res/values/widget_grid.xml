@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <integer name="widget_columns">5</integer>
+    <integer name="widget_rows">4</integer>
+    <dimen name="widget_default_height">455dp</dimen>
+    <dimen name="widget_default_width">406dp</dimen>
+</resources>

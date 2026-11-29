@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="dashboard_page_padding">18dp</dimen>
+    <dimen name="panel_padding_horizontal">18dp</dimen>
+    <dimen name="panel_padding_vertical">11dp</dimen>
+    <dimen name="panel_header_height">48dp</dimen>
+    <dimen name="provider_row_height">44dp</dimen>
+    <dimen name="provider_row_gap">10dp</dimen>
+    <dimen name="provider_icon_column">40dp</dimen>
+    <dimen name="provider_icon_size">26dp</dimen>
+    <dimen name="quota_pair_gap">14dp</dimen>
+    <dimen name="agent_header_height">32dp</dimen>
+    <dimen name="agent_divider_margin">6dp</dimen>
+    <dimen name="agent_divider_height">1dp</dimen>
+    <dimen name="agent_row_height">50dp</dimen>
+    <dimen name="agent_row_compact_height">34dp</dimen>
+    <dimen name="agent_icon_size">18dp</dimen>
+    <dimen name="agent_icon_gap">8dp</dimen>
+    <dimen name="agent_text_inset">26dp</dimen>
+    <dimen name="agent_context_width">44dp</dimen>
+    <dimen name="agent_elapsed_width">50dp</dimen>
+    <dimen name="agent_status_size">22dp</dimen>
+    <dimen name="agent_status_gap">6dp</dimen>
+</resources>

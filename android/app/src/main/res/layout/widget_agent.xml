@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two-line agent row: topic and time, then model and context fill; status dot on the right. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_agent"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/agent_row_height"
+    android:baselineAligned="false"
+    android:gravity="center_vertical"
+    android:importantForAccessibility="yes"
+    android:orientation="horizontal">
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/agent_icon"
+                android:layout_width="@dimen/agent_icon_size"
+                android:layout_height="@dimen/agent_icon_size"
+                android:layout_marginEnd="@dimen/agent_icon_gap"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter" />
+
+            <TextView
+                android:id="@+id/agent_topic"
+                style="@style/PanelLabel"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:importantForAccessibility="no"
+                android:textSize="20sp" />
+
+            <TextView
+                android:id="@+id/agent_elapsed"
+                style="@style/PanelMono"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:importantForAccessibility="no"
+                android:minWidth="@dimen/agent_elapsed_width"
+                android:textColor="@color/text_primary"
+                android:textSize="17sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/agent_text_inset"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/agent_model"
+                style="@style/PanelMeta"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:importantForAccessibility="no"
+                android:textSize="15sp" />
+
+            <ProgressBar
+                android:id="@+id/agent_context_bar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="@dimen/agent_context_width"
+                android:layout_height="8dp"
+                android:layout_marginStart="10dp"
+                android:importantForAccessibility="no"
+                android:indeterminate="false"
+                android:maxHeight="8dp"
+                android:minHeight="0dp"
+                android:minWidth="0dp"
+                android:progressDrawable="@drawable/quota_progress"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <include layout="@layout/agent_status" />
+</LinearLayout>

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="usage_tile">Turzx Usage</string>
+    <string name="agents_tile">Turzx Agents</string>
+    <string name="usage_heading">Usage</string>
+    <string name="agents_heading">Agents</string>
+    <string name="usage_tile_description">Claude, Codex, and Antigravity quotas and resets</string>
+    <string name="agents_tile_description">Agent topics, activity, and elapsed time</string>
+    <string name="enable_watch_sync">Open Turzx Usage on your phone and turn on Watch sync.</string>
+    <string name="connect_desktop_on_phone">Connect your desktop in Turzx Usage on your phone.</string>
+    <string name="waiting_for_desktop">Waiting for the desktop</string>
+    <string name="watch_desktop_unavailable">Desktop unavailable</string>
+    <string name="watch_cached">Cached · %1$s</string>
+    <string name="watch_updated">%1$s</string>
+    <string name="watch_percent">%1$d%%</string>
+    <string name="watch_no_usage">No quota readings</string>
+    <string name="watch_quota_stale">Some quotas stale</string>
+    <string name="watch_no_agents">No active sessions</string>
+    <string name="watch_agents_unavailable">No agent reading yet</string>
+    <!-- Counts sit before invariant words, matching the phone summary. -->
+    <string name="watch_agent_summary" tools:ignore="PluralsCandidate">%1$d working · %2$d waiting?</string>
+    <string name="watch_agent_meta">%1$s · %2$s</string>
+    <string name="watch_count_working" tools:ignore="PluralsCandidate">%1$d working</string>
+    <string name="watch_count_waiting" tools:ignore="PluralsCandidate">%1$d waiting</string>
+    <string name="watch_count_idle" tools:ignore="PluralsCandidate">%1$d idle</string>
+    <string name="watch_agent_overflow" tools:ignore="PluralsCandidate">+%1$d more</string>
+    <string name="watch_agent_cached_title">Last seen</string>
+    <string name="watch_crd_days">%1$dd</string>
+    <string name="watch_hours">%1$dh</string>
+    <!-- A quota reset that is due, beside its percentage. -->
+    <string name="watch_reset_now">now</string>
+    <string name="watch_just_now">Just now</string>
+    <string name="complication_agents">Turzx agents</string>
+    <string name="complication_waiting">Turzx waiting agent</string>
+    <string name="complication_waiting_one">%1$s waiting</string>
+    <string name="watch_context_description">%1$d%% of context used</string>
+</resources>

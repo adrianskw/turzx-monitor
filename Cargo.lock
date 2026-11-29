@@ -665,10 +665,13 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "freetype-sys",
+ "httparse",
  "libc",
  "png",
  "rusqlite",
+ "rustls",
  "serde_json",
+ "subtle",
  "toml",
  "ureq",
 ]

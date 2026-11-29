@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="widget_description">AI usage, reset timers, and desktop agents</string>
+    <string name="usage_heading">Usage</string>
+    <string name="widget_refresh">Refresh widget</string>
+    <string name="refresh_every">Update every %1$s</string>
+    <string name="refresh_scope">App, home-screen widget, and watch</string>
+    <string name="refresh_minutes">%1$d min</string>
+    <string name="refresh_hour">hour</string>
+    <string name="live_refresh_title">Turzx updates</string>
+    <string name="watch_sync">Watch sync</string>
+    <string name="live_refresh_notification">Checking the desktop every %1$s</string>
+    <string name="live_refresh_slow_down">Use 15 minutes</string>
+    <string name="widget_agents_heading">Agents</string>
+    <string name="sample_data">Sample data</string>
+    <string name="connect_desktop">Connect desktop</string>
+    <string name="desktop_settings">Desktop settings</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="pairing_code">Desktop pairing code</string>
+    <string name="invalid_pairing_code">Check the pairing code from Turzx.</string>
+    <string name="refresh">Refresh</string>
+    <string name="connecting">Connecting to desktop…</string>
+    <string name="desktop_unavailable">Desktop unavailable</string>
+    <string name="cached_reading">Cached · %1$s</string>
+    <string name="no_usage">No usage readings</string>
+    <string name="live_usage">Updated %1$s</string>
+    <string name="stale_usage">Some readings are stale</string>
+    <string name="stale_provider">%1$s · stale</string>
+    <string name="window_unavailable">%1$s —</string>
+    <string name="agents_unavailable">No agent reading yet</string>
+    <string name="agents_last_seen">Last seen %1$s</string>
+    <string name="no_agents">No active sessions</string>
+    <string name="agent_context_percent">%1$d%%</string>
+    <string name="agent_model_effort">%1$s · %2$s</string>
+    <string name="agent_row_description">%1$s, %2$s, %3$s</string>
+    <string name="agent_row_detail">%1$s, %2$s</string>
+    <string name="agent_context_description">%1$s context</string>
+    <string name="agent_row_overflow">%1$s · +%2$d</string>
+    <string name="agent_status_separator">\u0020·\u0020</string>
+    <plurals name="agent_count_working">
+        <item quantity="one">%1$d working</item>
+        <item quantity="other">%1$d working</item>
+    </plurals>
+    <plurals name="agent_count_waiting">
+        <item quantity="one">%1$d waiting?</item>
+        <item quantity="other">%1$d waiting?</item>
+    </plurals>
+    <plurals name="agent_count_idle">
+        <item quantity="one">%1$d idle</item>
+        <item quantity="other">%1$d idle</item>
+    </plurals>
+    <plurals name="agent_count">
+        <item quantity="one">%1$d session</item>
+        <item quantity="other">%1$d sessions</item>
+    </plurals>
+    <string name="pin_widget" tools:ignore="PluralsCandidate">Add %1$d × %2$d widget</string>
+    <string name="pin_instructions">Open Widgets from your home screen and choose Turzx Usage.</string>
+    <string name="window_usage">%1$s %2$d%%</string>
+    <string name="quota_description">%1$s, %2$d%% used, resets in %3$s</string>
+    <plurals name="credit_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <string name="credit_days_short">%1$dd</string>
+    <plurals name="saved_resets">
+        <item quantity="one">%1$d saved reset</item>
+        <item quantity="other">%1$d saved resets</item>
+    </plurals>
+    <string name="reset_expiry_description">%1$s, next expires in %2$s</string>
+</resources>

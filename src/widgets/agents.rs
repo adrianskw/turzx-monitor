@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::f64::consts::PI;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::agentlog::{self, MAX_RATE_MINUTES, Session};
@@ -65,6 +65,7 @@ struct State {
     total_today: i64,
     cache_hit: Option<f64>,
     active: Vec<Session>,
+    observed_at: Option<f64>,
     preview_now: Option<f64>,
     solo_since: Option<f64>, // when the session count last became one
 }
@@ -89,6 +90,96 @@ pub struct Agents {
 }
 
 impl Agents {
+    pub(crate) fn phone_agents(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let s = self.state.lock().unwrap();
+        let now = self.now(&s);
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut sessions = Vec::new();
+        let mut working = 0;
+        let mut waiting = 0;
+        let mut idle = 0;
+        for agent in &s.active {
+            let (status, since) = if self.waiting(&s, agent) {
+                waiting += 1;
+                ("possibly_waiting", agent.mtime)
+            } else if now - agent.mtime >= self.working_seconds {
+                idle += 1;
+                ("idle", agent.mtime)
+            } else {
+                working += 1;
+                (
+                    "working",
+                    if agent.turn_start > 0.0 {
+                        agent.turn_start
+                    } else {
+                        agent.mtime
+                    },
+                )
+            };
+            if sessions.len() >= 50 {
+                continue;
+            }
+            let context = (agent.context > 0).then_some(agent.context);
+            let context_pct = context
+                .zip(self.context_window(agent))
+                .map(|(used, window)| {
+                    ((100.0 * used as f64 / window as f64)
+                        .clamp(0.0, 100.0)
+                        .round()) as u8
+                });
+            let model = model_name(agent);
+            let model = (model.len() <= 64
+                && model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b" ._+-[]".contains(&c)))
+            .then_some(model);
+            let effort = effort_text(&agent.effort);
+            let effort = matches!(
+                effort,
+                "none" | "minimal" | "low" | "med" | "high" | "xhigh" | "max" | "ultra"
+            )
+            .then_some(effort);
+            // Use the same label as the display. A session started in the home directory
+            // without a title has no useful project label.
+            let topic = if agent.title.is_empty() && Path::new(&agent.cwd) == Path::new(&home) {
+                None
+            } else {
+                let label = agent.label();
+                (label != "?").then(|| {
+                    label
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(96)
+                        .collect::<String>()
+                })
+            };
+            sessions.push(json!({
+                "tool": agent.tool,
+                "topic": topic,
+                "status": status,
+                "since": since,
+                "model": model,
+                "effort": effort,
+                "context_tokens": context,
+                "context_percent": context_pct,
+            }));
+        }
+        json!({
+            "observed_at": s.observed_at,
+            "stale": s.observed_at.is_none_or(|at| now - at > 60.0f64.max(3.0 * self.interval)),
+            "session_count": s.active.len(),
+            "working": working,
+            "possibly_waiting": waiting,
+            "idle": idle,
+            "sessions": sessions,
+        })
+    }
+
     pub fn new(opts: Opts) -> Result<Agents, String> {
         let active_minutes = minutes(&opts, "active_minutes", 30.0);
         let rate_minutes = minutes(&opts, "rate_minutes", 5.0);
@@ -1304,6 +1395,7 @@ impl Widget for Agents {
             st.solo_since = Some(util::now());
         }
         st.active = active;
+        st.observed_at = Some(util::now());
     }
 
     fn frame_interval(&self) -> Option<f64> {

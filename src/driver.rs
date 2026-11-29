@@ -573,19 +573,15 @@ mod tests {
     use std::os::fd::FromRawFd;
 
     fn fake_display() -> (TurzxDisplay, File) {
-        let (mut master, mut slave) = (0, 0);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
+        // Set CLOEXEC when opening both ends so parallel subprocess tests cannot
+        // inherit the peer and hold the disconnect test open.
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let master = unsafe { libc::posix_openpt(flags) };
+        assert!(master >= 0);
+        assert_eq!(unsafe { libc::grantpt(master) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(master) }, 0);
+        let slave = unsafe { libc::ioctl(master, libc::TIOCGPTPEER, flags) };
+        assert!(slave >= 0);
         unsafe {
             let mut settings: libc::termios = std::mem::zeroed();
             assert_eq!(libc::tcgetattr(slave, &mut settings), 0);

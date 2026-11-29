@@ -1,0 +1,64 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.type.watch" />
+    <!-- Clears a lingering "waiting" complication on time; granted at install, no prompt. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+
+    <application android:allowBackup="false" android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/backup_rules"
+        android:icon="@drawable/ic_turzx" android:label="@string/app_name"
+        android:theme="@style/WatchTheme">
+        <meta-data android:name="com.google.android.wearable.standalone" android:value="false" />
+        <!-- The full-screen agent list is disabled for now; the tiles carry everything. -->
+        <activity android:name="dev.turzx.usage.WatchActivity" android:exported="true"
+            android:enabled="false"
+            android:launchMode="singleTop" android:taskAffinity="dev.turzx.usage">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="dev.turzx.usage.UsageTile" android:exported="true"
+            android:label="@string/usage_tile" android:description="@string/usage_tile_description"
+            android:icon="@drawable/ic_turzx" android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+            <meta-data android:name="androidx.wear.tiles.PREVIEW" android:resource="@drawable/tile_preview_usage" />
+        </service>
+        <service android:name="dev.turzx.usage.AgentsTile" android:exported="true"
+            android:label="@string/agents_tile" android:description="@string/agents_tile_description"
+            android:icon="@drawable/ic_turzx" android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+            <meta-data android:name="androidx.wear.tiles.PREVIEW" android:resource="@drawable/tile_preview_agents" />
+        </service>
+        <service android:name="dev.turzx.usage.WatchSnapshotListener" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data android:scheme="wear" android:host="*" android:path="/turzx/watch/v1/snapshot" />
+            </intent-filter>
+        </service>
+        <!-- Watch face complications from the same cached reading; pushed on every new reading,
+             and re-read every 5 minutes so a reading that goes stale clears the slot. -->
+        <service android:name="dev.turzx.usage.AgentsComplication" android:exported="true"
+            android:label="@string/complication_agents" android:icon="@drawable/ic_turzx"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES" android:value="SHORT_TEXT" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="300" />
+        </service>
+        <service android:name="dev.turzx.usage.WaitingComplication" android:exported="true"
+            android:label="@string/complication_waiting" android:icon="@drawable/ic_turzx"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES" android:value="SHORT_TEXT" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="300" />
+        </service>
+        <receiver android:name="dev.turzx.usage.RefreshReceiver" android:exported="false" />
+    </application>
+</manifest>

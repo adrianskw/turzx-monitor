@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page">#10141B</color>
+    <color name="card">#171C25</color>
+    <color name="card_edge">#354050</color>
+    <color name="panel_rule">#313B4B</color>
+    <color name="track">#303949</color>
+    <color name="text_primary">#EDF2FA</color>
+    <color name="text_secondary">#A9B4C8</color>
+    <color name="pace">#ECF1FA</color>
+    <color name="credit">#ACDA81</color>
+    <color name="claude">#E48666</color>
+    <color name="codex">#83B8AD</color>
+    <color name="gemini">#6399FA</color>
+    <color name="argon">#9ABDFC</color>
+    <color name="agent_working">#8BD1A7</color>
+    <color name="agent_waiting">#EDC078</color>
+    <color name="agent_idle">#8190A7</color>
+</resources>

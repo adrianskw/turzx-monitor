@@ -1,5 +1,6 @@
 mod agentlog;
 mod app;
+mod companion;
 mod draw;
 mod driver;
 mod img;
@@ -139,6 +140,12 @@ fn run() -> Result<(), String> {
     app::apply_display_theme(&cfg.display)?;
     install_signals();
     let mut app = app::App::new(cfg, Some(path), args.preview.clone())?;
+    if !args.once
+        && let Some(config) = companion::config_path(args.preview.is_some())
+        && let Err(e) = app.enable_companion(&config)
+    {
+        log::warning(&format!("phone feed unavailable: {e}"));
+    }
     let result = app.run(args.once, args.sample, args.duration);
     app.close(args.once || args.duration.is_some());
     result

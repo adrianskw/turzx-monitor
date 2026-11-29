@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Turzx Usage</string>
+    <string name="unknown_agent">Agent</string>
+    <string name="agent_working">Working</string>
+    <string name="agent_idle">Idle</string>
+    <string name="agent_waiting">Possibly waiting</string>
+    <string name="agent_unknown_status">Unknown</string>
+    <string name="minutes_short">%1$dm</string>
+    <string name="claude">Claude</string>
+    <string name="codex">Codex</string>
+    <string name="antigravity">Antigravity</string>
+    <string name="argon">Argon</string>
+    <string name="short_window">5h</string>
+    <string name="weekly_window">7d</string>
+    <string name="quota_reset_due">Reset due</string>
+    <string name="hours_minutes">%1$dh%2$02dm</string>
+    <string name="days_hours">%1$dd%2$02dh</string>
+</resources>
