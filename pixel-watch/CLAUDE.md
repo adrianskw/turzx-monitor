@@ -1,7 +1,8 @@
 # pixel-watch
 
-> Part of the turzx repository (moved in 2026-11-29). This folder is its own Gradle build;
-> the Turzx phone app and its watch companion are a separate build in `../android/`.
+> Part of the turzx repository (moved in 2026-11-29). This folder holds the repository's one
+> Gradle build. It also builds the Turzx phone app and watch companion in `../android/` as
+> `:android:app`, `:android:common` and `:android:wear` (`watch install android/wear`).
 
 > Picking this up mid-stream? Read `HANDOFF.md` first: what the user wants, current state, open threads.
 

@@ -1,6 +1,7 @@
 # pixel-watch
 
-Part of the turzx repository; the Turzx phone app and watch companion are in `../android/`.
+Part of the turzx repository. This Gradle build also builds the Turzx phone app and watch
+companion in `../android/` (`watch install android/wear`).
 
 Custom watch faces, tiles and apps for my Pixel Watch 5, sideloaded over ADB.
 

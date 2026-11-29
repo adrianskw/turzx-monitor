@@ -110,14 +110,14 @@ final class UsagePanel {
 
     /** The vendor's brand colour, for tinting agent rows. */
     private static int vendorColor(Context context, int name) {
-        if (name == R.string.claude) {
-            return context.getColor(R.color.claude);
-        } else if (name == R.string.codex) {
-            return context.getColor(R.color.codex);
-        } else if (name == R.string.antigravity) {
-            return context.getColor(R.color.gemini);
+        if (name == dev.turzx.usage.common.R.string.claude) {
+            return context.getColor(dev.turzx.usage.common.R.color.claude);
+        } else if (name == dev.turzx.usage.common.R.string.codex) {
+            return context.getColor(dev.turzx.usage.common.R.color.codex);
+        } else if (name == dev.turzx.usage.common.R.string.antigravity) {
+            return context.getColor(dev.turzx.usage.common.R.color.gemini);
         }
-        return context.getColor(R.color.text_secondary);
+        return context.getColor(dev.turzx.usage.common.R.color.text_secondary);
     }
 
     /** Mixes {@code amount} of {@code color} into {@code base}, both opaque. */
@@ -129,12 +129,12 @@ final class UsagePanel {
     }
 
     private static int icon(int name) {
-        if (name == R.string.claude) {
-            return R.drawable.logo_claude;
-        } else if (name == R.string.codex) {
-            return R.drawable.logo_codex;
-        } else if (name == R.string.antigravity) {
-            return R.drawable.logo_agy;
+        if (name == dev.turzx.usage.common.R.string.claude) {
+            return dev.turzx.usage.common.R.drawable.logo_claude;
+        } else if (name == dev.turzx.usage.common.R.string.codex) {
+            return dev.turzx.usage.common.R.drawable.logo_codex;
+        } else if (name == dev.turzx.usage.common.R.string.antigravity) {
+            return dev.turzx.usage.common.R.drawable.logo_agy;
         }
         return 0;
     }
@@ -200,8 +200,8 @@ final class UsagePanel {
         String state = context.getString(agentState.label);
         long minutes = agent.elapsedMinutes(now);
         String duration = minutes < 60
-                ? context.getString(R.string.minutes_short, minutes)
-                : context.getString(R.string.hours_minutes, minutes / 60, minutes % 60);
+                ? context.getString(dev.turzx.usage.common.R.string.minutes_short, minutes)
+                : context.getString(dev.turzx.usage.common.R.string.hours_minutes, minutes / 60, minutes % 60);
         int logo = icon(agent.toolLabel());
         if (logo != 0) {
             view.setImageViewResource(R.id.agent_icon, logo);
@@ -214,7 +214,7 @@ final class UsagePanel {
             case IDLE, UNKNOWN -> R.id.agent_dot_idle;
         }, View.VISIBLE);
         int vendor = vendorColor(context, agent.toolLabel());
-        int vendorInk = blend(context.getColor(R.color.text_secondary), vendor, 0.6f);
+        int vendorInk = blend(context.getColor(dev.turzx.usage.common.R.color.text_secondary), vendor, 0.6f);
         boolean hasTopic = !agent.topic().isEmpty();
         String topic = hasTopic ? agent.topic() : name;
         String model = agent.model();
@@ -241,7 +241,7 @@ final class UsagePanel {
             view.setViewVisibility(R.id.agent_context_bar, View.VISIBLE);
             view.setProgressBar(R.id.agent_context_bar, 100, contextPercent, false);
             if (Build.VERSION.SDK_INT >= 31) {
-                int color = contextPercent >= 85 ? context.getColor(R.color.agent_waiting) : vendor;
+                int color = contextPercent >= 85 ? context.getColor(dev.turzx.usage.common.R.color.agent_waiting) : vendor;
                 view.setColorStateList(R.id.agent_context_bar, "setProgressTintList", ColorStateList.valueOf(color));
             }
         }
@@ -273,16 +273,16 @@ final class UsagePanel {
         if (stale) {
             row.setInt(R.id.provider_icon, "setImageAlpha", 90);
         }
-        row.addView(R.id.quota_first, quotaView(context, provider.shortWindow(), R.string.short_window,
+        row.addView(R.id.quota_first, quotaView(context, provider.shortWindow(), dev.turzx.usage.common.R.string.short_window,
                 color, now, roomy));
-        row.addView(R.id.quota_second, quotaView(context, provider.weeklyWindow(), R.string.weekly_window,
+        row.addView(R.id.quota_second, quotaView(context, provider.weeklyWindow(), dev.turzx.usage.common.R.string.weekly_window,
                 color, now, roomy));
         setCredits(context, row, provider, now);
         panel.addView(R.id.provider_list, row);
         if (provider.argon() != null) {
             RemoteViews argon = new RemoteViews(context.getPackageName(), R.layout.usage_provider);
-            argon.addView(R.id.quota_first, quotaView(context, provider.argon(), R.string.argon,
-                    context.getColor(R.color.argon), now, roomy));
+            argon.addView(R.id.quota_first, quotaView(context, provider.argon(), dev.turzx.usage.common.R.string.argon,
+                    context.getColor(dev.turzx.usage.common.R.color.argon), now, roomy));
             panel.addView(R.id.provider_list, argon);
         }
     }
@@ -320,12 +320,12 @@ final class UsagePanel {
             view.setContentDescription(R.id.quota_row, usage);
             return view;
         }
-        if (label == R.string.argon) {
+        if (label == dev.turzx.usage.common.R.string.argon) {
             view.setTextColor(R.id.pool_usage, color);
         }
         int minutes = quota.minutesUntilReset(now);
         boolean due = quota.resetDue(now);
-        String timer = due ? context.getString(R.string.quota_reset_due)
+        String timer = due ? context.getString(dev.turzx.usage.common.R.string.quota_reset_due)
                 : minutes < 0 ? "" : resetTime(context, minutes);
         view.setTextViewText(R.id.quota_timer, timer);
         view.setContentDescription(R.id.quota_row, due
@@ -351,7 +351,7 @@ final class UsagePanel {
         SpannableString highlighted = new SpannableString(text);
         int digits = text.lastIndexOf(' ') + 1;
         highlighted.setSpan(new RelativeSizeSpan(0.78f), 0, digits, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        highlighted.setSpan(new ForegroundColorSpan(context.getColor(R.color.text_primary)),
+        highlighted.setSpan(new ForegroundColorSpan(context.getColor(dev.turzx.usage.common.R.color.text_primary)),
                 digits, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         highlighted.setSpan(new StyleSpan(Typeface.BOLD), digits, text.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -360,9 +360,9 @@ final class UsagePanel {
 
     private static String resetTime(Context context, int minutes) {
         if (minutes >= 24 * 60) {
-            return context.getString(R.string.days_hours, minutes / (24 * 60), (minutes / 60) % 24);
+            return context.getString(dev.turzx.usage.common.R.string.days_hours, minutes / (24 * 60), (minutes / 60) % 24);
         }
-        return context.getString(R.string.hours_minutes, minutes / 60, minutes % 60);
+        return context.getString(dev.turzx.usage.common.R.string.hours_minutes, minutes / 60, minutes % 60);
     }
 
     private UsagePanel() {}

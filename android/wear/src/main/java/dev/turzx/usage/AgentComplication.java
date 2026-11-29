@@ -62,7 +62,7 @@ abstract class AgentComplication extends ComplicationDataSourceService {
     @Override
     public @Nullable ComplicationData getPreviewData(@NonNull ComplicationType type) {
         return type == ComplicationType.SHORT_TEXT
-                ? shortText(getString(R.string.complication_waiting_one, getString(R.string.codex)), null).build()
+                ? shortText(getString(R.string.complication_waiting_one, getString(dev.turzx.usage.common.R.string.codex)), null).build()
                 : null;
     }
 

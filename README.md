@@ -20,8 +20,8 @@ blanked or unplugged.
 
 [`pixel-watch/`](pixel-watch/README.md) holds the Pixel Watch 5 customizations:
 Watch Face Format faces (including **Still**, which shows the Turzx waiting-agent
-complication), standalone tiles and apps, and the `watch` device helper. It is a
-separate Gradle build from `android/`.
+complication), standalone tiles and apps, and the `watch` device helper. Its Gradle
+build also builds the Android companion in `android/`.
 
 ## Setup
 
@@ -177,6 +177,6 @@ Only pixels that changed since the last draw are sent to the screen.
 - `assets/`: Claude, Codex, and agy logos embedded into the binary
 - `layouts/`: layout presets
 - `contrib/turzx.service`: systemd user unit
-- `android/`: phone app, widget, and Wear OS companion (tiles, complications); one Gradle build
-- `pixel-watch/`: watch faces, standalone watch apps and tiles, `watch` helper; its own Gradle build (see `pixel-watch/CLAUDE.md`)
+- `android/`: phone app, widget, and Wear OS companion (tiles, complications); built by the `pixel-watch/` Gradle build
+- `pixel-watch/`: watch faces, standalone watch apps and tiles, `watch` helper, and the repo's one Gradle build (see `pixel-watch/CLAUDE.md`)
 - `70-turzx.rules`: udev rule that gives the logged-in user access to the screen

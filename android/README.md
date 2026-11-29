@@ -22,12 +22,16 @@ summary counts working, possibly waiting, and idle sessions.
 
 ## Build
 
-Open `android/` in Android Studio, or use JDK 17 with Android SDK Platform 36
-and Build Tools 35.0.0 installed. From the repository root, run:
+These modules build in the repository's one Gradle build, which lives in
+`pixel-watch/` (its toolchain comes from mise: JDK 21, Gradle 9.9, the Android SDK
+in `~/Android/Sdk`). The modules are `:android:common`, `:android:app` and
+`:android:wear`. From the repository root, run:
 
 ```sh
-cd android
-./gradlew :app:assembleDebug :wear:assembleDebug :app:lintDebug :wear:lintDebug
+cd pixel-watch
+mise exec -- ./gradlew :android:app:assembleDebug :android:wear:assembleDebug \
+    :android:app:lintDebug :android:wear:lintDebug
+scripts/watch install android/wear   # build and install the watch app
 ```
 
 The phone APK is `android/app/build/outputs/apk/debug/app-debug.apk` and

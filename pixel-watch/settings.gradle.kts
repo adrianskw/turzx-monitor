@@ -23,3 +23,11 @@ for (group in listOf("watchfaces", "apps")) {
         ?.sortedBy { it.name }
         ?.forEach { include(":$group:${it.name}") }
 }
+
+// The Turzx Usage phone app, its shared code, and its watch companion live in ../android
+// (next to the desktop feed they talk to) but build here, as :android:app and so on.
+include(":android")
+project(":android").projectDir = rootDir.resolve("../android")
+for (name in listOf("common", "app", "wear")) {
+    include(":android:$name")
+}

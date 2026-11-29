@@ -17,7 +17,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 
 import org.jspecify.annotations.NonNull;
 
-import dev.turzx.usage.wear.R;
+import dev.turzx.usage.common.R;
 
 abstract class TurzxTile extends TileService {
     /**

@@ -4,15 +4,15 @@ import android.content.Context;
 import android.graphics.Color;
 import android.text.format.DateUtils;
 
-import dev.turzx.usage.wear.R;
+import dev.turzx.usage.common.R;
 
 final class WatchText {
     static String setup(Context context, WatchStore.Reading reading) {
         return context.getString(switch (reading.state()) {
-            case WatchLink.UNPAIRED -> R.string.connect_desktop_on_phone;
-            case WatchLink.CONNECTED -> reading.stale() ? R.string.watch_desktop_unavailable
-                    : R.string.waiting_for_desktop;
-            default -> R.string.enable_watch_sync;
+            case WatchLink.UNPAIRED -> dev.turzx.usage.wear.R.string.connect_desktop_on_phone;
+            case WatchLink.CONNECTED -> reading.stale() ? dev.turzx.usage.wear.R.string.watch_desktop_unavailable
+                    : dev.turzx.usage.wear.R.string.waiting_for_desktop;
+            default -> dev.turzx.usage.wear.R.string.enable_watch_sync;
         });
     }
 
@@ -20,13 +20,13 @@ final class WatchText {
     static String status(Context context, WatchStore.Reading reading) {
         long now = System.currentTimeMillis();
         if (reading.fetchedAt() <= 0) {
-            return context.getString(R.string.watch_desktop_unavailable);
+            return context.getString(dev.turzx.usage.wear.R.string.watch_desktop_unavailable);
         }
         String age = now - reading.fetchedAt() < DateUtils.MINUTE_IN_MILLIS
-                ? context.getString(R.string.watch_just_now)
+                ? context.getString(dev.turzx.usage.wear.R.string.watch_just_now)
                 : DateUtils.getRelativeTimeSpanString(reading.fetchedAt(), now, DateUtils.MINUTE_IN_MILLIS,
                         DateUtils.FORMAT_ABBREV_RELATIVE).toString();
-        return context.getString(reading.stale() ? R.string.watch_cached : R.string.watch_updated, age);
+        return context.getString(reading.stale() ? dev.turzx.usage.wear.R.string.watch_cached : dev.turzx.usage.wear.R.string.watch_updated, age);
     }
 
     /**
@@ -35,7 +35,7 @@ final class WatchText {
      */
     static String reset(Context context, UsageSnapshot.Quota quota, long now) {
         if (quota.resetDue(now)) {
-            return context.getString(R.string.watch_reset_now);
+            return context.getString(dev.turzx.usage.wear.R.string.watch_reset_now);
         }
         int minutes = quota.minutesUntilReset(now);
         if (minutes < 0) {
@@ -45,7 +45,7 @@ final class WatchText {
             return context.getString(R.string.days_hours, minutes / (24 * 60), minutes / 60 % 24);
         }
         if (minutes >= 10 * 60) {
-            return context.getString(R.string.watch_hours, minutes / 60);
+            return context.getString(dev.turzx.usage.wear.R.string.watch_hours, minutes / 60);
         }
         return minutes >= 60 ? context.getString(R.string.hours_minutes, minutes / 60, minutes % 60)
                 : context.getString(R.string.minutes_short, minutes);
@@ -88,7 +88,7 @@ final class WatchText {
             return context.getString(agent.toolLabel());
         }
         return agent.effort().isEmpty() ? agent.model()
-                : context.getString(R.string.watch_agent_meta, agent.model(), agent.effort());
+                : context.getString(dev.turzx.usage.wear.R.string.watch_agent_meta, agent.model(), agent.effort());
     }
 
     private WatchText() {}

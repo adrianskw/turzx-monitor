@@ -40,7 +40,7 @@ import java.util.Comparator;
 import dev.turzx.usage.UsageSnapshot.Agent;
 import dev.turzx.usage.UsageSnapshot.Provider;
 import dev.turzx.usage.UsageSnapshot.Quota;
-import dev.turzx.usage.wear.R;
+import dev.turzx.usage.common.R;
 
 /**
  * Tiles for a round watch, laid out against the circle. The full-width rows sit in a band centred
@@ -73,7 +73,7 @@ final class WatchTileLayout {
     LayoutElement render(WatchStore.Reading reading, boolean agents) {
         var content = new Column.Builder().setWidth(dp(rowWidth)).setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER);
         if (reading.snapshot() == null) {
-            content.addContent(text(context.getString(agents ? R.string.agents_heading : R.string.usage_heading),
+            content.addContent(text(context.getString(agents ? dev.turzx.usage.wear.R.string.agents_heading : dev.turzx.usage.wear.R.string.usage_heading),
                     15, R.color.text_primary, true, false, 1));
             content.addContent(space(0, 8));
             content.addContent(text(WatchText.setup(context, reading), 15, R.color.text_secondary, false, false, 4));
@@ -87,7 +87,7 @@ final class WatchTileLayout {
         var click = new Clickable.Builder().setId(REFRESH).setOnClick(new LoadAction.Builder().build()).build();
         return new Box.Builder().setWidth(expand()).setHeight(expand())
                 .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
-                .setModifiers(new Modifiers.Builder().setBackground(background(R.color.page, 0)).setClickable(click)
+                .setModifiers(new Modifiers.Builder().setBackground(background(dev.turzx.usage.wear.R.color.page, 0)).setClickable(click)
                         .build())
                 .addContent(content.build()).build();
     }
@@ -100,7 +100,7 @@ final class WatchTileLayout {
     private void addUsage(Column.Builder content, WatchStore.Reading reading) {
         var providers = reading.snapshot().providers;
         if (providers.isEmpty()) {
-            content.addContent(text(context.getString(R.string.watch_no_usage), 15, R.color.text_secondary,
+            content.addContent(text(context.getString(dev.turzx.usage.wear.R.string.watch_no_usage), 15, R.color.text_secondary,
                     false, false, 2));
             return;
         }
@@ -120,7 +120,7 @@ final class WatchTileLayout {
             addUsageRows(content, providers.get(i), cell, reading.stale());
         }
         String status = providers.stream().anyMatch(Provider::stale) && !reading.stale()
-                ? context.getString(R.string.watch_quota_stale) : WatchText.status(context, reading);
+                ? context.getString(dev.turzx.usage.wear.R.string.watch_quota_stale) : WatchText.status(context, reading);
         content.addContent(space(0, 2));
         content.addContent(text(status, 13, R.color.text_secondary, false, false, 1));
     }
@@ -151,7 +151,7 @@ final class WatchTileLayout {
                 // As on the desktop: whole days, then hours (amber) in the last day, then minutes.
                 long span = expiry >= 86_400 ? 86_400 : expiry >= 3_600 ? 3_600 : 60;
                 int count = (int) Math.min(99, Math.max(1, (expiry + span - 1) / span));
-                int unit = span == 86_400 ? R.string.watch_crd_days : span == 3_600 ? R.string.watch_hours
+                int unit = span == 86_400 ? dev.turzx.usage.wear.R.string.watch_crd_days : span == 3_600 ? dev.turzx.usage.wear.R.string.watch_hours
                         : R.string.minutes_short;
                 credits.addContent(text(context.getString(unit, count), 10,
                         expiry <= 86_400 ? R.color.agent_waiting : R.color.credit, false, true, 1));
@@ -171,7 +171,7 @@ final class WatchTileLayout {
         var line = new Box.Builder().setWidth(dp(cell)).setVerticalAlignment(VERTICAL_ALIGN_BOTTOM)
                 .addContent(new Box.Builder().setWidth(expand()).setHorizontalAlignment(HORIZONTAL_ALIGN_START)
                         .addContent(text(quota == null ? "—"
-                                : context.getString(R.string.watch_percent, quota.shownPercent()),
+                                : context.getString(dev.turzx.usage.wear.R.string.watch_percent, quota.shownPercent()),
                                 21, R.color.text_primary, true, false, 1)).build());
         if (quota != null) {
             // Lift the smaller text by the difference in descent so the baselines meet.
@@ -193,8 +193,8 @@ final class WatchTileLayout {
     private void addAgents(Column.Builder content, WatchStore.Reading reading) {
         var snapshot = reading.snapshot();
         if (snapshot.agentObservedAt == 0 || snapshot.agentCount == 0) {
-            int message = snapshot.agentObservedAt == 0 ? R.string.watch_agents_unavailable : R.string.watch_no_agents;
-            content.addContent(text(context.getString(R.string.agents_heading), 15, R.color.text_primary,
+            int message = snapshot.agentObservedAt == 0 ? dev.turzx.usage.wear.R.string.watch_agents_unavailable : dev.turzx.usage.wear.R.string.watch_no_agents;
+            content.addContent(text(context.getString(dev.turzx.usage.wear.R.string.agents_heading), 15, R.color.text_primary,
                     true, false, 1));
             content.addContent(space(0, 6));
             content.addContent(text(context.getString(message), 15, R.color.text_secondary, false, false, 2));
@@ -204,7 +204,7 @@ final class WatchTileLayout {
         }
         boolean stale = reading.stale() || snapshot.agentsStale;
         content.addContent(stale
-                ? text(context.getString(R.string.watch_agent_cached_title), 13, R.color.text_secondary, false, false, 1)
+                ? text(context.getString(dev.turzx.usage.wear.R.string.watch_agent_cached_title), 13, R.color.text_secondary, false, false, 1)
                 : counts(snapshot.agentCounts));
         content.addContent(space(0, 10));
         var sessions = new ArrayList<>(snapshot.agents);
@@ -218,7 +218,7 @@ final class WatchTileLayout {
             content.addContent(agentRow(sessions.get(i), stale, observedAt));
         }
         int hidden = snapshot.agentCount - shown;
-        String status = hidden > 0 ? context.getString(R.string.watch_agent_overflow, hidden)
+        String status = hidden > 0 ? context.getString(dev.turzx.usage.wear.R.string.watch_agent_overflow, hidden)
                 : WatchText.status(context, reading);
         content.addContent(space(0, 10));
         content.addContent(text(status, 12, hidden > 0 ? R.color.text_primary : R.color.text_secondary,
@@ -229,13 +229,13 @@ final class WatchTileLayout {
     private LayoutElement counts(UsageSnapshot.AgentCounts counts) {
         var row = new Row.Builder().setVerticalAlignment(VERTICAL_ALIGN_CENTER);
         int[][] states = {
-                {counts.working(), R.color.agent_working, R.string.watch_count_working},
-                {counts.waiting(), R.color.agent_waiting, R.string.watch_count_waiting},
-                {counts.idle(), R.color.agent_idle, R.string.watch_count_idle}};
+                {counts.working(), R.color.agent_working, dev.turzx.usage.wear.R.string.watch_count_working},
+                {counts.waiting(), R.color.agent_waiting, dev.turzx.usage.wear.R.string.watch_count_waiting},
+                {counts.idle(), R.color.agent_idle, dev.turzx.usage.wear.R.string.watch_count_idle}};
         int added = 0;
         for (int[] state : states) {
             // Idle is only spelled out when nothing else is going on; the grey badges already show it.
-            if (state[0] == 0 || (state[2] == R.string.watch_count_idle && added > 0)) {
+            if (state[0] == 0 || (state[2] == dev.turzx.usage.wear.R.string.watch_count_idle && added > 0)) {
                 continue;
             }
             if (added++ > 0) {
@@ -246,7 +246,7 @@ final class WatchTileLayout {
         }
         // Sessions in no known state leave nothing to count; keep the header line anyway.
         return added > 0 ? row.build()
-                : text(context.getString(R.string.agents_heading), 13, R.color.text_secondary, false, false, 1);
+                : text(context.getString(dev.turzx.usage.wear.R.string.agents_heading), 13, R.color.text_secondary, false, false, 1);
     }
 
     /** Logo with a state badge, then the topic over elapsed time and model (in vendor ink). */
@@ -284,7 +284,7 @@ final class WatchTileLayout {
                                 .setModifiers(new Modifiers.Builder()
                                         .setBackground(background(color, dot / 2 + 1))
                                         .setBorder(new Border.Builder().setWidth(dp(2))
-                                                .setColor(argb(context.getColor(R.color.page))).build())
+                                                .setColor(argb(context.getColor(dev.turzx.usage.wear.R.color.page))).build())
                                         .build()).build()).build())
                 .build();
     }

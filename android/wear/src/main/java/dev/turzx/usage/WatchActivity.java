@@ -22,7 +22,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Comparator;
 
-import dev.turzx.usage.wear.R;
+import dev.turzx.usage.common.R;
 
 /** Every agent session, behind the Agents tile; the Usage tile already shows everything. */
 public final class WatchActivity extends Activity {
@@ -92,7 +92,7 @@ public final class WatchActivity extends Activity {
         shown = key;
         int scrolled = scroll.getScrollY();
         content.removeAllViews();
-        var heading = label(getString(R.string.agents_heading), 20, getColor(R.color.text_primary), true);
+        var heading = label(getString(dev.turzx.usage.wear.R.string.agents_heading), 20, getColor(R.color.text_primary), true);
         heading.setGravity(Gravity.CENTER);
         heading.setAccessibilityHeading(true);
         content.addView(heading);
@@ -107,7 +107,7 @@ public final class WatchActivity extends Activity {
         String summary = WatchText.status(this, reading);
         var snapshot = reading.snapshot();
         if (snapshot.agentCount > 0 && !(reading.stale() || snapshot.agentsStale)) {
-            summary = getString(R.string.watch_agent_meta, getString(R.string.watch_agent_summary,
+            summary = getString(dev.turzx.usage.wear.R.string.watch_agent_meta, getString(dev.turzx.usage.wear.R.string.watch_agent_summary,
                     snapshot.agentCounts.working(), snapshot.agentCounts.waiting()), summary);
         }
         var status = label(summary, 13, getColor(R.color.text_secondary), false);
@@ -121,7 +121,7 @@ public final class WatchActivity extends Activity {
     private void showAgents(WatchStore.Reading reading) {
         var snapshot = reading.snapshot();
         if (snapshot.agentObservedAt == 0 || snapshot.agentCount == 0) {
-            centerMessage(snapshot.agentObservedAt == 0 ? R.string.watch_agents_unavailable : R.string.watch_no_agents);
+            centerMessage(snapshot.agentObservedAt == 0 ? dev.turzx.usage.wear.R.string.watch_agents_unavailable : dev.turzx.usage.wear.R.string.watch_no_agents);
             return;
         }
         var sessions = new ArrayList<>(snapshot.agents);
@@ -149,8 +149,8 @@ public final class WatchActivity extends Activity {
             var detail = row();
             detail.setGravity(Gravity.CENTER_VERTICAL);
             detail.setPadding(dp(28), dp(3), 0, 0);
-            int state = stale ? R.string.watch_agent_cached_title : agent.state().label;
-            var stateText = label(getString(R.string.watch_agent_meta, getString(state),
+            int state = stale ? dev.turzx.usage.wear.R.string.watch_agent_cached_title : agent.state().label;
+            var stateText = label(getString(dev.turzx.usage.wear.R.string.watch_agent_meta, getString(state),
                     WatchText.elapsed(this, agent, observedAt)), 14,
                     getColor(stale ? R.color.agent_idle : agent.state().color), false);
             stateText.setSingleLine(true);
@@ -159,7 +159,7 @@ public final class WatchActivity extends Activity {
             if (agent.contextPercent() >= 0) {
                 int fill = agent.contextPercent() >= 85 ? getColor(R.color.agent_waiting) : vendor;
                 var bar = new Bar(this, agent.contextPercent(), fill);
-                bar.setContentDescription(getString(R.string.watch_context_description, agent.contextPercent()));
+                bar.setContentDescription(getString(dev.turzx.usage.wear.R.string.watch_context_description, agent.contextPercent()));
                 var lp = new LinearLayout.LayoutParams(dp(36), dp(6));
                 lp.leftMargin = dp(8);
                 detail.addView(bar, lp);

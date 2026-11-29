@@ -20,10 +20,12 @@ serial() {
 }
 a() { adb -s "$(serial)" "$@"; }
 
-# module path like watchfaces/still -> gradle :watchfaces:still
+# module path like watchfaces/still -> gradle :watchfaces:still. The Turzx companion
+# modules live beside this folder: android/wear is ../android/wear, gradle :android:wear.
 gradle_path() { echo ":${1//\//:}"; }
-apk_of() { ls -t "$1"/build/outputs/apk/debug/*.apk 2>/dev/null | head -1; }
-app_id() { grep -oP 'applicationId\s*=\s*"\K[^"]+' "$1/build.gradle.kts"; }
+mod_dir() { if [[ -d "$1" ]]; then echo "$1"; else echo "../$1"; fi; }
+apk_of() { ls -t "$(mod_dir "$1")"/build/outputs/apk/debug/*.apk 2>/dev/null | head -1; }
+app_id() { grep -oP 'applicationId\s*=\s*"\K[^"]+' "$(mod_dir "$1")/build.gradle.kts"; }
 
 cmd="${1:-help}"; shift || true
 case "$cmd" in
