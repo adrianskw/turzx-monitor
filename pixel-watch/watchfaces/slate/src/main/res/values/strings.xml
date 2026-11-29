@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">Slate</string>
-    <string name="theme_label">Accent</string>
-    <string name="theme_ember">Ember</string>
-    <string name="theme_glacier">Glacier</string>
-    <string name="theme_moss">Moss</string>
-    <string name="theme_mono">Mono</string>
-</resources>

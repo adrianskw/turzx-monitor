@@ -6,14 +6,14 @@ description: Design, build, validate and deploy a Watch Face Format (WFF) watch 
 # Watch faces (WFF)
 
 Watch faces are resource-only APKs in `watchfaces/<name>/`. No Kotlin. The face is
-`src/main/res/raw/watchface.xml`. `watchfaces/meridian/` is the reference example.
+`src/main/res/raw/watchface.xml`. `watchfaces/still/` is the reference example.
 
 ## Loop
 
 1. **Design first.** Sketch in `design/<name>.svg` (450×450, round clip), render with
    `rsvg-convert -w 450 -h 450 design/<name>.svg -o design/<name>-mock.png`, Read it, and
    `show-images` it to the user. Agree on the look before writing XML.
-2. **New face:** `cp -r watchfaces/meridian watchfaces/<name>`, delete its `build/`, then change
+2. **New face:** `cp -r watchfaces/still watchfaces/<name>`, delete its `build/`, then change
    `namespace` + `applicationId` in `build.gradle.kts` and `app_name` in `strings.xml`.
 3. **Write XML**, then `watch validate watchfaces/<name>`. Fix every error before going on.
 4. **Deploy:** `watch face watchfaces/<name>` (builds, installs, sets it active).
@@ -51,11 +51,15 @@ Watch faces are resource-only APKs in `watchfaces/<name>/`. No Kotlin. The face 
 - Respect `hourFormat="SYNC_TO_DEVICE"` for 12/24h.
 - Original designs only; don't recreate a brand's or another product's face.
 
-## Gotchas (from building slate)
+## Gotchas (from building Slate and Still)
 - `<Template>` must contain a `<Parameter>`; for literal text put it directly inside `<Font>`.
 - `<Default>` in a `Condition` can't be empty; leave it out instead.
 - Weather: `[WEATHER.IS_AVAILABLE]`, `CONDITION` (0-15), `IS_DAY`, `TEMPERATURE`,
-  `DAY_TEMPERATURE_HIGH/LOW`, `HOURS.n.*`, `DAYS.n.*`. Icon per condition: see
-  `watchfaces/slate` (one `Compare` per icon, first match wins).
+  `HOURS.n.*`, `DAYS.n.*`. Icon per condition: see `watchfaces/still` (one `Compare` per
+  icon, first match wins).
+- Today's high/low: use `WEATHER.DAYS.0.TEMPERATURE_HIGH/LOW` behind `WEATHER.DAYS.0.IS_AVAILABLE`.
+  The top-level `TEMPERATURE_HIGH/LOW` validate but crash this watch's runtime, and the face
+  then comes back without its weather. After any face change, check `adb logcat` for a
+  `com.google.wear.watchface.runtime` FATAL EXCEPTION.
 - TimeText `format` takes `h:mm`, `hh:mm`, `h`, `mm`, ... (`h` = no leading zero).
 

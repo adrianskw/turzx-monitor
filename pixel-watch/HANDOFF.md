@@ -2,7 +2,7 @@
 
 Read this, then `CLAUDE.md` (toolchain, device facts, conventions). This file covers what
 the user wants and where things stand; `CLAUDE.md` covers how to work here. Status as of
-2026-11-28.
+2026-11-29.
 
 On 2026-11-29 this folder moved into the turzx repository as `pixel-watch/` (it had no git
 history of its own). `../pixel-watch` beside the repo is a link here, kept for old sessions.
@@ -25,8 +25,8 @@ The user's words, in order, with how I read them:
    sitting"*: they care less about every metric and more about **trends through the day**
    and **how long they've been sitting**.
 4. *"Main watch face should be focused on a minimalist yet sleek design. Informative yet.
-   It[s] too cluttered. Date, day, time, current weather."*: the old face (Meridian: ticks,
-   seconds ring, two complication circles) was too busy. Only those four things belong on
+   It[s] too cluttered. Date, day, time, current weather."*: the first face (Meridian, now
+   retired: ticks, seconds ring, two complication circles) was too busy. Only those four things belong on
    the face.
 5. *"Another screen just for weather high lows and some forecast"*: a weather tile.
 6. *"Look at ../turxz-monitor for some idea of the display and split, but not that style
@@ -44,26 +44,24 @@ Preferences seen so far:
 - Wants to see screenshots from the real watch. Use `show-images`, all images in one call
   (see the global `CLAUDE.md`).
 - Works in focus mode, so put everything in the final message.
-- Hasn't asked for commits. Nothing is committed yet.
+- Commits go in the turzx repository; ask before committing.
 
 ## What exists
 
 | Piece | Path | State |
 |---|---|---|
-| **Slate** face (active) | `watchfaces/slate` | Done; ambient mode checked. Big light `h:mm`. Under it, a split on x=225: full day name and "Nov 28" right-aligned on the left; weather icon, temp and ↑hi ↓lo on the right. Weather comes from the system `WEATHER.*` sources. Accent options: Ember, Glacier, Moss, Mono. |
-| Meridian face | `watchfaces/meridian` | Old and busy; kept as an alternative. Nits: leading-zero hour, untinted steps icon. |
+| **Still** face (active) | `watchfaces/still` | See the Still section below. Slate (the split face before it) and Meridian (the first, busy one) were retired on 2026-11-29; both, with their mockups, are on the `pixel-watch-import` git tag. |
 | **Health** tile + app | `apps/health` | Tile 1. Live HR and steps (`PlatformHealthSources`). 24 hourly bars per chart: HR min–max and step totals, with finished waking hours under 250 steps in grey. Footer like "Still 42m · 6 of 9 hrs active", amber after 60 min still. The data comes from Health Services **passive monitoring**: `Recorder.kt` writes 15-minute buckets to `HealthLog.kt` (SharedPreferences, today only). Tapping opens a setup/permissions screen with a Fitbit Today link. |
 | **Weather** tile + app | `apps/weather` | Tile 2. Open-Meteo (no key), coarse location rounded to 0.01°, cached 20 min. Tile: condition, now, hi/lo, 5 hours in 2-hour steps, 3 days. App: 12 hours and 7 days with rain %. |
 | Drawer app + Favorites tile | `apps/launcher` | Works. The `FAVORITES` list is empty, and loading takes about 3 s. |
-| Weather icons | `design/icons/weather_icons.py` | One source for 13 line icons. Writes PNGs for faces (`--face`) and vector drawables for apps (`--app`). |
-| Mockups | `design/slate-a.svg`, `design/slate-b.svg` (B was built), `design/meridian.svg` | |
+| Weather icons | `design/icons/weather_icons.py` | One source for 13 line icons. Writes PNGs for faces (`--face`) and vector drawables for apps (`--app`). `still_icons.py` draws the alarm and timer icons. |
 
 ## Open threads, most useful first
 
 1. **Weather mismatch.** The face uses the system's weather and the tile uses Open-Meteo. On
    2026-11-28 the face showed 68°, ↑74 ↓54 while the tile showed 62°, ↑72 ↓58. I offered to
    unify them but the user hasn't chosen yet. Proposed fix: add a complication data source
-   to `apps/weather` (SHORT_TEXT with a monochrome icon) and point Slate's right side at that
+   to `apps/weather` (SHORT_TEXT with a monochrome icon) and point Still's weather row at that
    complication instead of `WEATHER.*`. A face can't read app data any other way.
 2. **Check the health recording after a day of wear.** Things to check:
    - How often Health Services delivers data (log tag `HealthRecorder`).
@@ -82,13 +80,12 @@ Preferences seen so far:
    S26 Ultra that reads Health Connect and sends data over the Wearable Data Layer. This is
    a bigger project and needs debugging enabled on the phone.
 6. Smaller items:
-   - Meridian nits.
    - Drawer load speed and its empty favorites.
    - A "Claude on the watch" voice app idea. It needs the user's model choice and an API
      key; nothing is built.
 7. **Housekeeping:**
-   - git is initialized on `main` with nothing committed. Ask before committing.
-   - The `mobile` MCP in `.mcp.json` needs a Claude Code restart and approval. It's
+   - This folder is part of the turzx repository now. Ask before committing.
+   - The `mobile` MCP in the root `.mcp.json` needs a Claude Code restart and approval. It's
      optional, because `scripts/watch` and plain `adb shell input` cover everything.
 
 ## Getting set up (new agent)
@@ -114,8 +111,8 @@ scripts/watch connect                                   # if it's missing: finds
 ### Loop for every visual change
 
 ```sh
-scripts/watch validate watchfaces/slate                 # faces only; fix every SEVERE
-scripts/watch face watchfaces/slate                     # build, install, set active
+scripts/watch validate watchfaces/still                 # faces only; fix every SEVERE
+scripts/watch face watchfaces/still                     # build, install, set active
 scripts/watch tile apps/health HealthTileService        # build, install, re-add tile at index 0, swipe to it
 scripts/watch install apps/weather                      # app or tile update without moving it
 scripts/watch shot NAME && Read shots/NAME.png          # always look before reporting
@@ -166,7 +163,7 @@ scripts/watch ambient on; scripts/watch shot NAME-aod; scripts/watch ambient off
 ## Design rules in use
 
 - **Colors:** one fixed color per meaning everywhere.
-  - Accent orange `#FFB27A`: weather icons, Slate's Ember accent.
+  - Accent orange `#FFB27A`: weather icons, Still's Ember palette option.
   - HR coral `#F28B82`.
   - Steps green `#81C995`.
   - Highs white, lows grey.
@@ -179,7 +176,7 @@ scripts/watch ambient on; scripts/watch shot NAME-aod; scripts/watch ambient off
 - **Faces:** mock in `design/*.svg` first, then build. Check always-on mode every time.
 
 ## Still (watch face, added 2026-11-28 by the turzx session)
-- `watchfaces/still`: a minimal face beside Slate (Slate is untouched).
+- `watchfaces/still`: the active face (it replaced Slate).
   - **Time:** bold `h:mm` at 150, centred on the dial (digits span about y 180–298 px of 480). The hour uses the accent colour, the colon and minutes warm white. WFF can't mix colours in one text run, so the hour, colon and minutes are separate runs. The device font (Roboto) has tabular digits (86.1 wide at size 150, colon 42.3), so a single condition on `[HOUR_1_12] < 10` moves the split point to keep 1- and 2-digit hours centred. The face forces 12-hour time (`hourFormat="12"`).
   - **Palette:** the `palette` config defaults to **olive** `#ADB57D`, an approximation of the Pixel Watch 5's Olive band (no official hex). Other options: ember, glacier, mono. It was renamed from `theme` so existing installs pick up the new default.
   - **Layout: a centred stack** (2026-11-29). Every row sits on the vertical axis: weather, date, time, next event, alarm/timer line.

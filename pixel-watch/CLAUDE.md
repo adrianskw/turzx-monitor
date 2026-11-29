@@ -54,8 +54,9 @@ here is published to Play.
   tree; use it for driving app UI. `watch` covers install/screenshot/logs.
 
 ## Current setup
-- Face: `watchfaces/slate` (active). Big time; under it a split on the center line: day/date
-  left, system weather (WEATHER.*) right. `meridian` is the older, busier face.
+- Face: `watchfaces/still` (active, the only face). A centred stack: waiting agent (Turzx
+  complication), date, system weather, bold time, next event, alarm/timer. The retired Slate and
+  Meridian faces and their mockups are on the `pixel-watch-import` git tag.
 - Tiles, swipe left from the face: 1 `apps/health` (live HR/steps + hourly charts + sitting),
   2 `apps/weather` (Open-Meteo: now, 2-hourly, 3 days; tap for 12 h + 7 days).
 - Visual rules borrowed from `../docs/DESIGN.md`: one fixed color per metric,

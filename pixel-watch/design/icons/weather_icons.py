@@ -7,7 +7,7 @@ round caps. Writes:
   watchfaces/<face>/src/main/res/drawable-nodpi/wx_<name>.png   - white, tinted in WFF (--face <face>)
   apps/<app>/src/main/res/drawable/wx_<name>.xml   - vector drawables for tiles (--app <app>)
 
-Usage: weather_icons.py [--face slate] [--app weather] [--px 96]
+Usage: weather_icons.py [--face still] [--app weather] [--px 96]
 """
 import argparse, pathlib, subprocess
 
