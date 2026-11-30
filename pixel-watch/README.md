@@ -14,4 +14,5 @@ watch tile apps/health HealthTileService
 watch shot still
 ```
 
-See `CLAUDE.md` for layout and workflow, `HANDOFF.md` for status and open threads.
+See `CLAUDE.md` for layout and workflow, `watchfaces/still/README.md` for the face, and
+`../docs/STATUS.md` for status and open threads.

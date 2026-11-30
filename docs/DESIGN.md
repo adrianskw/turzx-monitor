@@ -303,38 +303,7 @@ than showing the capped `99%` used by older layouts.
 
 ## Retired layouts (recoverable from git)
 
-Older intermediate layouts were pruned from `layouts/` so only `default`,
-`compact5`, and `dense-vertical` remain active, but every retired layout is
-preserved in git history (`git show 1fcea65:layouts/<name>.toml` or
-`git show python-final:layouts/cubs.toml`) if we want to return to or
-cherry-pick an arrangement:
-
-- **`compact`**: 170 / 90 / 220 px rows; glyph-first CPU/GPU/RAM at 34 px with
-  3-digit watts and icon labels; weather icon and AM/PM behind values; 7 hourly
-  columns; bottom shared card (`[0, 260, 800, 220]`) with `burn` (50 px) over
-  unlabeled `ai_usage` (`claude`, `codex`) on the left (370 px) and single-row
-  `agents` with a blinking working dot on the right (430 px).
-- **`compact2`**: Same glyph-first style as `compact`, compressing the top band
-  into a 140 px horizontal `arrangement = "row"` (date column, time, temperature,
-  hi/lo/humidity, 5-hour list), giving the middle CPU/GPU/RAM row 110 px and
-  bottom card 230 px (`burn` + unlabeled `ai_usage` + `agents`).
-- **`compact3`**: "One box per job" grid (vertical splits at `x=331`/`362` and
-  `x=662`): top-left time box (362×110, date on right), top-middle current
-  weather (300×110), right-edge 1-column 7-hour `forecast` (138×220) with
-  `memory` (138×90) beneath it, tall 200 px CPU & GPU cards (331 px wide each),
-  and a 170 px bottom card sized for `burn` + unlabeled `ai_usage` on the left
-  and 4 `agents` rows + "+N more" on the right.
-- **`compact4`**: Re-proportioned `compact3` with a single vertical seam at
-  `x=331` through every row and forecast seam at `x=662`: time & weather
-  (331×110 each), 9-hour full-column `forecast` (138×270), shorter 120 px CPU &
-  GPU cards with a 662×40 `memory` strip (`style = "strip"`) underneath, and a
-  roomier 210 px bottom card (`burn` + unlabeled `ai_usage` on the left, 36 px
-  `agents` rows for 4 sessions on the right).
-- **`cubs`** (Python-only, on tag `python-final`): `compact5` widgets with
-  `[display] animation = "cubs"` compositing two original animated cub pets
-  walking across the hardware graphs and descending the right side.
-
-## Ideas not yet done
-
-- A full-width strip freed by a denser layout could hold now-playing (MPRIS),
-  the next calendar event, or disk I/O and NVMe temperature.
+Only `default`, `compact5` and `dense-vertical` remain in `layouts/`. The intermediate
+`compact` to `compact4` grids (glyph-first hardware cards, a shared bottom card for `burn`,
+`ai_usage` and `agents`, then one box per job) are at `git show 1fcea65:layouts/<name>.toml`,
+and the Python-only `cubs` animation at `git show python-final:layouts/cubs.toml`.

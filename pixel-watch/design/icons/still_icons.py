@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Alarm and timer glyphs for the Still face (shapes follow Lucide, ISC license).
+"""The alarm glyph for the Still face (shape follows Lucide, ISC license).
 
-WFF doesn't tint InlineImage, so the colours are baked in: the alarm in Still's secondary grey,
-the timer in its warm white. Writes watchfaces/still/src/main/res/drawable-nodpi/ic_{alarm,timer}.png.
+WFF doesn't tint InlineImage, so the colour is baked in: Still's secondary grey.
+Writes watchfaces/still/src/main/res/drawable-nodpi/ic_alarm.png.
 """
 import pathlib, subprocess
 
@@ -10,7 +10,6 @@ CIRCLE = "M{x0} {cy}a8 8 0 1 0 16 0a8 8 0 1 0-16 0"
 ICONS = {
     "alarm": ("#9EA294", [CIRCLE.format(x0=4, cy=13), "M12 9v4l2 2", "M5 3L2 6", "M22 6l-3-3",
                           "M6.38 18.7L4 21", "M17.64 18.67L20 21"]),
-    "timer": ("#F7F1E8", [CIRCLE.format(x0=4, cy=14), "M10 2h4", "M12 14l3-3"]),
 }
 
 root = pathlib.Path(__file__).resolve().parents[2]

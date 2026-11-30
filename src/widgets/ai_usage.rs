@@ -22,6 +22,8 @@ const ARGON_COLOR: Rgb = [135, 185, 255];
 const FORMAT: &str = "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}";
 const WEEK: f64 = 7.0 * 86400.0;
 const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the span.
+/// Saved resets beyond this many draw no extra ticks (the column has room for three).
+const MAX_RESET_TICKS: u32 = 3;
 const DEFAULT_USAGE_INTERVAL: f64 = 60.0;
 const RESET_INVENTORY_INTERVAL: f64 = 300.0;
 
@@ -900,22 +902,16 @@ impl AiUsage {
                 } else {
                     None
                 };
-                // Three tick slots and a three-character expiry share the
-                // five-character timer column, at the same font size.
+                // Up to three ticks and a three-character expiry share the
+                // five-character timer column, at the same font size. More than
+                // three saved resets still show three, as on the phone and watch.
                 let counter_font = small.clone();
-                let slots = 3;
-                let shown = count.min(slots);
+                let shown = count.min(MAX_RESET_TICKS);
                 let tick_height = px(sy1 - sy0).max(1) as f64;
                 for j in 0..shown {
                     let tx = px(right - 3.0 - j as f64 * 5.0) as f64;
                     let top = px(head - tick_height / 2.0) as f64;
-                    if count > slots && j == slots - 1 {
-                        let mid = top + (tick_height / 2.0).floor();
-                        d.rectangle(tx - 1.0, mid - 1.0, tx + 3.0, mid + 1.0, d.t.green);
-                        d.rectangle(tx + 1.0, mid - 3.0, tx + 1.0, mid + 3.0, d.t.green);
-                    } else {
-                        d.rectangle(tx, top, tx + 2.0, top + tick_height - 1.0, d.t.green);
-                    }
+                    d.rectangle(tx, top, tx + 2.0, top + tick_height - 1.0, d.t.green);
                 }
                 if shown > 0
                     && let Some(caption) = caption

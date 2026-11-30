@@ -7,7 +7,8 @@ it dims during the screensaver and turns off when you lock.
 ![compact5 layout](docs/compact5.png)
 
 Design notes, protocol quirks and the reasoning behind the visual rules are in
-[docs/DESIGN.md](docs/DESIGN.md).
+[docs/DESIGN.md](docs/DESIGN.md). What runs today and what's open is in
+[docs/STATUS.md](docs/STATUS.md); what changed, in [docs/LOG.md](docs/LOG.md).
 
 The dashboard is implemented in Rust (`src/`). The original Python implementation and
 the `cubs` animation were retired after the Rust port reached parity; the last

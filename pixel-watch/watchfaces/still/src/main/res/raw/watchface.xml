@@ -5,16 +5,17 @@
     weather (temperature, icon, high/low) tap: Weather
     the time, bold, hour in the accent  tap: Alarms
     next event, then when/where         tap: the event (Calendar's complication)
-    next alarm, or the running timer    tap: Clock (the complication's own action)
-  Above them all, only while a coding agent waits on a prompt: "● Codex waiting" in amber, from
-  the Turzx watch app's complication (tap: refresh).
+  Above them all, the next alarm (tap: Clock), or, while a coding agent waits on a prompt,
+  "● Codex waiting" in amber over it, from the Turzx watch app's complication (tap: refresh).
+  The bottom of the dial stays empty: Wear OS puts its see-through ongoing-activity chip there
+  (a running timer, a workout, navigation), so the face draws nothing under it.
   Wrist down (ambient) the face rests: everything dims and the event and alarm lines are gone.
   When the wrist comes up they fade in over the last ~40% of the wake transition, after the time
   has started to brighten (Variant startOffset; a Transform Animation doesn't replay on wake). A
-  running timer and a waiting agent stay at rest, dimmed.
+  waiting agent stays at rest, dimmed.
   The time is centred on the dial for one- and two-digit hours. The weather row hangs on its
   icon, which sits on the axis. An untimed event recedes into the secondary colour, and "No events
-  today" isn't drawn at all. The alarm and timer lines stay hidden while idle (their sources say
+  today" isn't drawn at all. The alarm line stays hidden while no alarm is set (its source says
   "Set").
   Watch Face Format v4, 450x450 canvas. Weather icons are slate's wx_*.png.
 -->
@@ -23,12 +24,12 @@
   <Metadata key="PREVIEW_TIME" value="10:08:32" />
 
   <UserConfigurations>
-    <!-- [0] accent (hour, weather icon, timer), [1] secondary text -->
+    <!-- [0] accent (hour, weather icon), [1] secondary text, [2] lighter secondary (temperature) -->
     <ColorConfiguration id="palette" displayName="theme_label" defaultValue="olive">
-      <ColorOption id="olive" displayName="theme_olive" colors="#FFADB57D #FF9EA294" />
-      <ColorOption id="ember" displayName="theme_ember" colors="#FFFFB27A #FF9AA0A6" />
-      <ColorOption id="glacier" displayName="theme_glacier" colors="#FF8AD4FF #FF98A4AE" />
-      <ColorOption id="mono" displayName="theme_mono" colors="#FFFFFFFF #FF9A9A9A" />
+      <ColorOption id="olive" displayName="theme_olive" colors="#FFADB57D #FF9EA294 #FFB6BAAC" />
+      <ColorOption id="ember" displayName="theme_ember" colors="#FFFFB27A #FF9AA0A6 #FFB3B8BD" />
+      <ColorOption id="glacier" displayName="theme_glacier" colors="#FF8AD4FF #FF98A4AE #FFB0BBC4" />
+      <ColorOption id="mono" displayName="theme_mono" colors="#FFFFFFFF #FF9A9A9A #FFB4B4B4" />
     </ColorConfiguration>
   </UserConfigurations>
 
@@ -59,7 +60,7 @@
         <Compare expression="available">
           <PartText name="temperature" x="0" y="0" width="188" height="48">
             <Text align="END">
-              <Font family="SYNC_TO_DEVICE" size="34" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+              <Font family="SYNC_TO_DEVICE" size="34" weight="NORMAL" color="[CONFIGURATION.palette.2]">
                 <Template>%d°<Parameter expression="[WEATHER.TEMPERATURE]" /></Template>
               </Font>
             </Text>
@@ -80,6 +81,8 @@
                 <Expression name="sleet">([WEATHER.CONDITION] == 10)</Expression>
                 <Expression name="thunder">([WEATHER.CONDITION] == 9)</Expression>
                 <Expression name="windy">([WEATHER.CONDITION] == 15)</Expression>
+                <Expression name="other_day">[WEATHER.IS_DAY]</Expression>
+                <Expression name="other_night">1 == 1</Expression>
                   </Expressions>
               <Compare expression="clear_day">
                 <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_sun" /></PartImage>
@@ -120,6 +123,13 @@
               <Compare expression="windy">
                 <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_wind" /></PartImage>
               </Compare>
+              <!-- Any other condition (0 is "unknown"): a neutral partly-cloudy icon, never a gap. -->
+              <Compare expression="other_day">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_partly_day" /></PartImage>
+              </Compare>
+              <Compare expression="other_night">
+                <PartImage x="0" y="0" width="40" height="40" tintColor="[CONFIGURATION.palette.0]"><Image resource="wx_partly_night" /></PartImage>
+              </Compare>
                 </Condition>
           </Group>
           <Condition>
@@ -127,9 +137,9 @@
               <Expression name="today">[WEATHER.DAYS.0.IS_AVAILABLE]</Expression>
             </Expressions>
             <Compare expression="today">
-              <PartText name="range" x="240" y="4" width="170" height="48" alpha="150">
+              <PartText name="range" x="240" y="4" width="170" height="48" alpha="225">
                 <Text align="START">
-                  <Font family="SYNC_TO_DEVICE" size="23" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.1]">
                     <Template>%d°/%d°<Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_HIGH]" /><Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_LOW]" /></Template>
                   </Font>
                 </Text>
@@ -198,7 +208,7 @@
         <Condition>
           <Expressions>
             <Expression name="timed"><![CDATA[textLength([COMPLICATION.TITLE]) > 0]]></Expression>
-            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 0 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
+            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 3 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
           </Expressions>
           <Compare expression="timed">
             <PartText x="0" y="0" width="340" height="38">
@@ -231,7 +241,7 @@
         <Condition>
           <Expressions>
             <Expression name="timed"><![CDATA[textLength([COMPLICATION.TITLE]) > 0]]></Expression>
-            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 0 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
+            <Expression name="untimed"><![CDATA[textLength([COMPLICATION.TEXT]) > 3 && textLength([COMPLICATION.TEXT]) != 15]]></Expression>
           </Expressions>
           <Compare expression="timed">
             <PartText x="0" y="0" width="340" height="38">
@@ -262,15 +272,19 @@
       </Complication>
     </ComplicationSlot>
 
-    <!-- Next alarm. Tap: Clock's alarms. (The runtime stores each slot's chosen source by slot
-         order and keeps it across reinstalls; a changed default only applies after an uninstall.) -->
-    <ComplicationSlot slotId="2" displayName="slot_alarm" x="105" y="364" width="240" height="38"
+    <!-- Next alarm, on the top line, under the system's status icon spot (a ~25 px circle at the
+         very top, which ends above this line). It used to sit at the bottom, but Wear OS draws its
+         see-through ongoing-activity chip (timer, workout, navigation) there, and the face can't
+         tell when. A waiting agent covers it (the agent slot draws a black plate). Tap: Clock's
+         alarms. (The runtime stores each slot's chosen source by slot order and keeps it across
+         reinstalls, so the slots keep their order in this file.) -->
+    <ComplicationSlot slotId="2" displayName="slot_alarm" x="80" y="29" width="290" height="35"
         supportedTypes="SHORT_TEXT" isCustomizable="TRUE">
       <DefaultProviderPolicy
           primaryProvider="com.google.android.deskclock/com.google.android.deskclock.complications.NextAlarmProviderService"
           primaryProviderType="SHORT_TEXT"
           defaultSystemProvider="NEXT_EVENT" defaultSystemProviderType="SHORT_TEXT" />
-      <BoundingBox x="0" y="0" width="240" height="38" />
+      <BoundingBox x="0" y="0" width="290" height="35" />
       <Variant mode="AMBIENT" target="alpha" value="0" duration="0.6" startOffset="0.4" />
       <Complication type="SHORT_TEXT">
         <Condition>
@@ -278,10 +292,10 @@
             <Expression name="set"><![CDATA[textLength([COMPLICATION.TEXT]) > 3]]></Expression>
           </Expressions>
           <Compare expression="set">
-        <PartText x="0" y="0" width="240" height="38">
+            <PartText x="0" y="0" width="290" height="35">
               <Text align="CENTER" ellipsis="TRUE">
-                <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.1]">
-                  <InlineImage resource="ic_alarm" width="23" height="23" />
+                <Font family="SYNC_TO_DEVICE" size="23" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <InlineImage resource="ic_alarm" width="21" height="21" />
                   <Template> %s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
                 </Font>
               </Text>
@@ -291,41 +305,20 @@
       </Complication>
     </ComplicationSlot>
 
-    <!-- Running timer, drawn over the alarm line (black plate) only while it runs. Tap: Clock's timer. -->
+    <!-- Former running-timer slot. Wear OS shows a running timer as its own chip at the bottom,
+         and the face now leaves that area empty, so this slot draws nothing. It stays only
+         because the runtime keeps each slot's chosen source by slot order: removing it would
+         hand the timer source to the slots after it. -->
     <ComplicationSlot slotId="1" displayName="slot_timer" x="105" y="364" width="240" height="38"
-        supportedTypes="SHORT_TEXT" isCustomizable="TRUE">
-      <DefaultProviderPolicy
-          primaryProvider="com.google.android.deskclock/com.google.android.deskclock.complications.TimerProviderService"
-          primaryProviderType="SHORT_TEXT"
-          defaultSystemProvider="EMPTY" defaultSystemProviderType="SHORT_TEXT" />
+        supportedTypes="SHORT_TEXT" isCustomizable="FALSE">
+      <DefaultProviderPolicy defaultSystemProvider="EMPTY" defaultSystemProviderType="SHORT_TEXT" />
       <BoundingBox x="0" y="0" width="240" height="38" />
-      <Variant mode="AMBIENT" target="alpha" value="150" />
-      <Complication type="SHORT_TEXT">
-        <Condition>
-          <Expressions>
-            <Expression name="running"><![CDATA[textLength([COMPLICATION.TEXT]) > 3]]></Expression>
-          </Expressions>
-          <Compare expression="running">
-            <PartDraw x="0" y="0" width="240" height="38">
-              <Rectangle x="0" y="0" width="240" height="38">
-                <Fill color="#FF000000" />
-              </Rectangle>
-            </PartDraw>
-            <PartText x="0" y="0" width="240" height="38">
-          <Text align="CENTER" ellipsis="TRUE">
-            <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.0]">
-              <InlineImage resource="ic_timer" width="23" height="23" />
-              <Template> %s<Parameter expression="[COMPLICATION.TEXT]" /></Template>
-            </Font>
-          </Text>
-        </PartText>
-          </Compare>
-        </Condition>
-      </Complication>
+      <Complication type="SHORT_TEXT" />
     </ComplicationSlot>
 
     <!-- A waiting agent (Turzx's "waiting agent" source): drawn above the weather only while an
-         agent is stopped on a prompt; the source sends no data otherwise, so the slot stays empty.
+         agent is stopped on a prompt, on a black plate over the alarm; the source sends no data
+         otherwise, so the slot stays empty and the alarm shows.
          Last in the file so it takes a fresh slot (stored sources follow slot order). Tap: asks the
          phone for a fresh reading. -->
     <ComplicationSlot slotId="3" displayName="slot_agent" x="80" y="29" width="290" height="35"
@@ -337,6 +330,11 @@
       <BoundingBox x="0" y="0" width="290" height="35" />
       <Variant mode="AMBIENT" target="alpha" value="170" />
       <Complication type="SHORT_TEXT">
+        <PartDraw x="0" y="0" width="290" height="35">
+          <Rectangle x="0" y="0" width="290" height="35">
+            <Fill color="#FF000000" />
+          </Rectangle>
+        </PartDraw>
         <PartText x="0" y="0" width="290" height="35">
           <Text align="CENTER" ellipsis="TRUE">
             <Font family="SYNC_TO_DEVICE" size="23" weight="MEDIUM" color="#FFEDC078">
