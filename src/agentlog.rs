@@ -4,11 +4,10 @@
 //! assistant entries carry message.usage.
 //! Codex:       ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl; session_meta has the cwd,
 //! event_msg/token_count entries carry last_token_usage.
-//! Antigravity: ~/.gemini/antigravity-cli/conversations/<id>.db, one SQLite file per
-//! conversation. A running `agy` holds presence/<id>.lock open (so it's live), the file's
-//! writes give its activity, its process the directory and model, and
-//! annotations/<id>.pbtxt its title. Of the contents, only the newest gen_metadata record is
-//! read, and of it only the context size and window (protobuf fields, see agy_context).
+//! Antigravity: the CLI or language server holds a per-conversation presence lock in its
+//! store. The matching conversations/<id>.db and its WAL supply activity, annotations/<id>.pbtxt
+//! supplies the title, and a CLI launch can supply its directory and model. Only the newest
+//! generation record is read for the context size and window (see agy_context).
 //!
 //! "Burn" counts fresh tokens: input + output (+ cache writes), excluding cache reads,
 //! which dominate raw totals but are cheap re-reads of the same context.
@@ -602,48 +601,117 @@ fn open_codex() -> Option<HashSet<String>> {
     Some(paths)
 }
 
-/// Conversation files of running agy sessions (found by the presence lock each holds open),
-/// with that process's working directory and arguments; None without /proc.
-fn open_agy() -> Option<Vec<(String, String, Vec<String>)>> {
+/// Match the store as well as the immediate parent. The knowledge/index locks can stay
+/// open for the lifetime of the app and do not represent conversations.
+fn agy_database(lock: &Path) -> Option<PathBuf> {
+    let presence = lock.parent()?;
+    let store = presence.parent()?;
+    if lock.extension()? != "lock"
+        || presence.file_name()? != "presence"
+        || !matches!(
+            store.file_name()?.to_str()?,
+            "antigravity-cli" | "antigravity" | "antigravity-ide"
+        )
+    {
+        return None;
+    }
+    let mut name = lock.file_stem()?.to_os_string();
+    name.push(".db");
+    Some(store.join("conversations").join(name))
+}
+
+/// App annotations can have more protobuf fields after the quoted title on the same line.
+fn agy_title(note: &str) -> Option<String> {
+    let value = note.lines().find_map(|line| {
+        line.trim_start().strip_prefix("title")?.trim_start().strip_prefix(':')
+    })?.trim_start();
+    if let Some(Ok(title)) = serde_json::Deserializer::from_str(value)
+        .into_iter::<String>()
+        .next()
+    {
+        return Some(title);
+    }
+    // Go's protobuf text writer can encode non-ASCII UTF-8 bytes as octal.
+    let mut input = value.strip_prefix('"')?.bytes().peekable();
+    let mut title = Vec::new();
+    while let Some(byte) = input.next() {
+        match byte {
+            b'"' => return String::from_utf8(title).ok(),
+            b'\\' => match input.next()? {
+                first @ b'0'..=b'7' => {
+                    let mut octal = u16::from(first - b'0');
+                    for _ in 0..2 {
+                        let Some(next @ b'0'..=b'7') = input.peek().copied() else {
+                            break;
+                        };
+                        input.next();
+                        octal = octal * 8 + u16::from(next - b'0');
+                    }
+                    title.push(u8::try_from(octal).ok()?);
+                }
+                b'n' => title.push(b'\n'),
+                b'r' => title.push(b'\r'),
+                b't' => title.push(b'\t'),
+                escaped @ (b'\\' | b'"' | b'\'') => title.push(escaped),
+                _ => return None,
+            },
+            byte => title.push(byte),
+        }
+    }
+    None
+}
+
+struct AgyLaunch {
+    cwd: String,
+    args: Vec<String>,
+}
+
+/// A renderer and a CLI may reference the same database. Only a CLI launch in the CLI
+/// store supplies a useful project directory and model flags.
+fn open_agy() -> Option<HashMap<PathBuf, Option<AgyLaunch>>> {
     if !Path::new("/proc").is_dir() {
         return None;
     }
-    let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut found = HashMap::new();
     for proc in procs() {
-        if !std::fs::read_to_string(proc.join("comm")).is_ok_and(|c| c.trim() == "agy") {
+        let Ok(name) = std::fs::read_to_string(proc.join("comm")) else {
+            continue;
+        };
+        let name = name.trim();
+        if !matches!(
+            name,
+            "agy" | "antigravity" | "antigravity-ide" | "language_server"
+        ) {
             continue;
         }
         for target in fd_targets(&proc) {
-            // held for the whole session (the conversation file itself only while busy)
-            if !(target.ends_with(".lock") && target.contains("/antigravity-cli/presence/")) {
-                continue;
-            }
             let lock = Path::new(&target);
-            let (Some(stem), Some(root)) =
-                (lock.file_stem(), lock.parent().and_then(|p| p.parent()))
-            else {
+            let Some(db) = agy_database(lock) else {
                 continue;
             };
-            let db = root
-                .join("conversations")
-                .join(format!("{}.db", stem.to_string_lossy()))
-                .to_string_lossy()
-                .to_string();
-            let Ok(args) = std::fs::read(proc.join("cmdline")) else {
+            let launch = found.entry(db).or_insert(None);
+            if launch.is_some()
+                || !matches!(name, "agy" | "antigravity")
+                || !lock.parent().is_some_and(|p| p.ends_with("antigravity-cli/presence"))
+            {
                 continue;
-            };
-            let args: Vec<String> = String::from_utf8_lossy(&args)
-                .split('\0')
-                .map(String::from)
-                .collect();
-            let Ok(cwd) = std::fs::read_link(proc.join("cwd")) else {
-                continue;
-            };
-            let item = (db.clone(), cwd.to_string_lossy().to_string(), args);
-            match found.iter_mut().find(|f| f.0 == db) {
-                Some(slot) => *slot = item,
-                None => found.push(item),
             }
+            let (Ok(cwd), Ok(cmd)) = (
+                std::fs::read_link(proc.join("cwd")),
+                std::fs::read(proc.join("cmdline")),
+            ) else {
+                continue;
+            };
+            if cmd.is_empty() {
+                continue;
+            }
+            *launch = Some(AgyLaunch {
+                cwd: cwd.to_string_lossy().into_owned(),
+                args: String::from_utf8_lossy(&cmd)
+                    .split_terminator('\0')
+                    .map(String::from)
+                    .collect(),
+            });
         }
     }
     Some(found)
@@ -1096,8 +1164,11 @@ impl Inner {
             Some(Value::Object(o)) => o.get("model").map(py_str).unwrap_or_default(),
             _ => String::new(),
         };
-        for (target, cwd, args) in agy {
-            let path = PathBuf::from(&target);
+        for (path, launch) in agy {
+            let Some(store) = path.parent().and_then(Path::parent) else {
+                continue;
+            };
+            let target = path.to_string_lossy();
             let written = ["", "-wal"]
                 .iter()
                 .filter_map(|suffix| std::fs::metadata(format!("{target}{suffix}")).ok())
@@ -1113,36 +1184,21 @@ impl Inner {
                 (s.mtime, s.file_mtime, s.activity) = (written, written, written);
                 s.agy_context = agy_context(&path);
             }
-            s.cwd = cwd;
-            let (model, effort) =
-                agy_model(&flag(&args, "--model").unwrap_or_else(|| default.clone()));
             if let Some((context, window)) = s.agy_context {
                 (s.context, s.window) = (context, window);
             }
-            s.model = model;
-            s.effort = flag(&args, "--effort").unwrap_or(effort);
-            // title:"Repository Code Audit"
-            let note = std::fs::read(
-                agy_dir()
-                    .join("annotations")
-                    .join(format!("{}.pbtxt", s.stem())),
-            );
-            s.title = match note {
-                Ok(bytes) => {
-                    let note = String::from_utf8_lossy(&bytes);
-                    match note.split_once("title:") {
-                        Some((_, rest)) => rest
-                            .trim()
-                            .lines()
-                            .next()
-                            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-                            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| py_str(&v)))
-                            .unwrap_or_default(),
-                        None => String::new(),
-                    }
-                }
-                Err(_) => String::new(),
-            };
+            if let Some(launch) = launch {
+                s.cwd = launch.cwd;
+                let model = flag(&launch.args, "--model");
+                let (model, effort) = agy_model(model.as_deref().unwrap_or(&default));
+                s.model = model;
+                s.effort = flag(&launch.args, "--effort").unwrap_or(effort);
+            }
+            let note = store.join("annotations").join(format!("{}.pbtxt", s.stem()));
+            s.title = std::fs::read_to_string(note)
+                .ok()
+                .and_then(|note| agy_title(&note))
+                .unwrap_or_default();
         }
     }
 
@@ -1291,8 +1347,12 @@ impl TokenLog {
                 .collect()
         };
         // Sessions whose process has exited drop out (after a short grace), not after `minutes`.
-        let (claude, codex, agy, now) = (live_claude(), open_codex(), open_agy(), now());
-        let agy: Option<HashSet<String>> = agy.map(|a| a.into_iter().map(|x| x.0).collect());
+        let (claude, codex, now) = (live_claude(), open_codex(), now());
+        let agy = if live.iter().any(|s| s.tool == "agy" && now - s.mtime >= LIVE_GRACE) {
+            open_agy()
+        } else {
+            None
+        };
         let path_s = |s: &Session| s.path.to_string_lossy().to_string();
         let live: Vec<Session> = live
             .into_iter()
@@ -1300,7 +1360,7 @@ impl TokenLog {
                 now - s.mtime < LIVE_GRACE
                     || match s.tool.as_str() {
                         "claude" => claude.as_ref().is_none_or(|c| c.contains(&s.stem())),
-                        "agy" => agy.as_ref().is_none_or(|a| a.contains(&path_s(s))),
+                        "agy" => agy.as_ref().is_none_or(|a| a.contains_key(&s.path)),
                         _ => codex.as_ref().is_none_or(|c| c.contains(&path_s(s))),
                     }
             })
@@ -1330,4 +1390,38 @@ impl TokenLog {
 pub fn shared() -> &'static TokenLog {
     static SHARED: OnceLock<TokenLog> = OnceLock::new();
     SHARED.get_or_init(TokenLog::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_title_accepts_cli_and_compact_app_annotations() {
+        assert_eq!(agy_title(r#"title: "Session""#).as_deref(), Some("Session"));
+        assert_eq!(
+            agy_title(r#"title:"Review \"spacing\"" last_user_view_time:{seconds:1}"#).as_deref(),
+            Some("Review \"spacing\"")
+        );
+        assert_eq!(
+            agy_title(r#"title:"caf\303\251" last_user_view_time:{seconds:1}"#).as_deref(),
+            Some("café")
+        );
+        assert_eq!(agy_title(r#"subtitle: "Ignore""#), None);
+        assert_eq!(agy_title("title:"), None);
+    }
+
+    #[test]
+    fn antigravity_session_uses_its_owners_store() {
+        for name in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+            let root = Path::new(".gemini").join(name);
+            assert_eq!(
+                agy_database(&root.join("presence/session.lock")),
+                Some(root.join("conversations/session.db"))
+            );
+            assert_eq!(agy_database(&root.join("knowledge/index.lock")), None);
+        }
+        assert_eq!(agy_database(Path::new("other/presence/session.lock")), None);
+        assert_eq!(agy_database(Path::new("antigravity/presence/session.db")), None);
+    }
 }
