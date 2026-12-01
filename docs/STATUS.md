@@ -2,7 +2,7 @@
 
 The live picture: what runs today, what's open, what hasn't been checked. Rewrite entries in
 place as things change (this is not a history; that's [LOG.md](LOG.md)). Last updated
-2026-11-29.
+2026-11-30.
 
 ## Running now
 
@@ -10,12 +10,19 @@ place as things change (this is not a history; that's [LOG.md](LOG.md)). Last up
 |---|---|
 | **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout. Serves the phone feed; logs each request to `$XDG_STATE_HOME/turzx/events.log`. |
 | **Phone app** (`android/app`, 0.5.2) | Paired with the desktop. Polls every 60 s with exact alarms while live (checked: 60.1 s gaps while dozing). Home-screen widget, watch sync on. |
-| **Watch companion** (`android/wear`, 0.5.2) | Usage and Agents tiles; "waiting agent" complication on Still. Readings arrive about 1 s after each phone fetch. |
+| **Watch companion** (`android/wear`, 0.5.2) | Usage and Agents tiles; "waiting agent" complication on Still. Readings arrive about 1 s after each phone fetch. Installed 2026-11-30 23:33: the shared-grid Usage and Agents layouts, built on `e79f500` with the stable refresh behaviour (no push-trial changes). Both tiles checked on the watch and match the emulator renders. |
 | **Still face** (`pixel-watch/watchfaces/still`) | The only face. Top to bottom: next alarm (a waiting agent covers it), date, weather, time, next event; the bottom stays empty for the system's activity chip. Notes: [still/README.md](../pixel-watch/watchfaces/still/README.md). |
 | **Watch tiles** (`pixel-watch/apps`) | Health (tile 1), Weather (tile 2). The drawer app and Favorites tile are installed but unused. |
 
+Antigravity project memory is shared through the root `GEMINI.md`. The collector in this
+checkout also recognizes Antigravity language-server session locks.
+
 ## Open, most useful first
 
+0. **Desktop-driven push trial.** The checkout keeps one-minute polling as the default and
+   offers an opt-in 15-minute held connection. Existing polling preferences serve as fallback.
+   Pending device validation includes Doze, Still's waiting expiry and a 24-hour comparison.
+   See [PLAN-push.md](PLAN-push.md).
 1. **Face and tile weather disagree.** Still reads the system's weather; the Weather tile
    reads Open-Meteo (once 68° vs 62°). Fix: give `apps/weather` a complication source and
    point Still's weather row at it. Waiting on the user's choice.
@@ -40,6 +47,8 @@ place as things change (this is not a history; that's [LOG.md](LOG.md)). Last up
 - A real alarm on Still's top line (only the idle "Set" was forced on in a test build), and a
   waiting agent covering it.
 - An event with a second line on Still.
+- The shared Usage and Agents grid on the real watch. `scripts/tile_preview.py` checks
+  the 28 dp top and 50 dp bottom clearances on a 240 dp screen.
 
 ## Loose ends outside the repo
 
