@@ -903,13 +903,16 @@ impl AiUsage {
                     None
                 };
                 // Up to three ticks and a three-character expiry share the
-                // five-character timer column, at the same font size. More than
-                // three saved resets still show three, as on the phone and watch.
+                // five-character timer column, at the same font size, right-aligned
+                // as one group: the expiry sits a fixed gap left of the leftmost
+                // tick, however many show. More than three saved resets still show
+                // three, as on the phone and watch.
                 let counter_font = small.clone();
                 let shown = count.min(MAX_RESET_TICKS);
                 let tick_height = px(sy1 - sy0).max(1) as f64;
+                let tick_x = |j: u32| px(right - 3.0 - j as f64 * 5.0) as f64;
                 for j in 0..shown {
-                    let tx = px(right - 3.0 - j as f64 * 5.0) as f64;
+                    let tx = tick_x(j);
                     let top = px(head - tick_height / 2.0) as f64;
                     d.rectangle(tx, top, tx + 2.0, top + tick_height - 1.0, d.t.green);
                 }
@@ -923,7 +926,7 @@ impl AiUsage {
                         muted
                     };
                     d.text_right(
-                        right - 19.0,
+                        tick_x(shown - 1) - 5.0,
                         head - (cy0 + cy1) / 2.0,
                         &caption,
                         &counter_font,
