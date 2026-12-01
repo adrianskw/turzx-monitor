@@ -10,7 +10,7 @@ is in `src/main/res/raw/watchface.xml`.
 |---|---|---|---|
 | y 29 | Next alarm (slot 2, Clock's NextAlarmProviderService), or a waiting agent over it (slot 3) | 23, icon 21 | Clock / refresh |
 | y 61 | "Sun Nov 29" in the secondary colour | 29 | Calendar |
-| y 106 | Temperature, weather icon, today's high/low | 34, 40, 25 | Google Weather |
+| y 106 | Temperature, weather icon, today's high/low | 34, 40, 29 | Google Weather |
 | centre | Bold `h:mm`, the hour in the accent | 150 | Clock's alarms |
 | y 290 | Next event (slot 0, Calendar's NextEventComplicationService), then when/where | 29 over 24 | the event |
 | bottom | Empty: the system's activity chip goes here | | |

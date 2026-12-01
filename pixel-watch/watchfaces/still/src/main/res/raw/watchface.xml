@@ -139,7 +139,7 @@
             <Compare expression="today">
               <PartText name="range" x="240" y="4" width="170" height="48" alpha="225">
                 <Text align="START">
-                  <Font family="SYNC_TO_DEVICE" size="25" weight="NORMAL" color="[CONFIGURATION.palette.1]">
+                  <Font family="SYNC_TO_DEVICE" size="29" weight="NORMAL" color="[CONFIGURATION.palette.1]">
                     <Template>%d°/%d°<Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_HIGH]" /><Parameter expression="[WEATHER.DAYS.0.TEMPERATURE_LOW]" /></Template>
                   </Font>
                 </Text>
