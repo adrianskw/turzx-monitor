@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::companion::{self, Companion};
-use crate::driver::{Display, HEIGHT, PreviewDisplay, TurzxDisplay, WIDTH};
+use crate::driver::{self, Display, HEIGHT, PreviewDisplay, TurzxDisplay, WIDTH};
 use crate::img::Image;
 use crate::session::{self, Mode};
 use crate::theme::{self, D};
@@ -28,6 +28,7 @@ const WORKER_THREADS: usize = 4;
 /// Upper bound on main-loop sleep so SIGINT/SIGTERM is noticed promptly.
 const MAX_IDLE_WAIT: Duration = Duration::from_millis(250);
 const DISPLAY_RETRY: Duration = Duration::from_secs(3);
+const REPLUG_HINT_AFTER: Duration = Duration::from_secs(120);
 
 pub const LAYOUTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/layouts");
 
@@ -497,6 +498,9 @@ pub struct App {
     display: Option<Box<dyn Display>>,
     opening_display: bool,
     next_display_retry: Option<Instant>,
+    /// When the display stopped answering, and whether the replug hint has been logged.
+    display_down_since: Option<Instant>,
+    replug_hinted: bool,
     bg: Image,
     canvas: Image,
     crop_buf: Image,
@@ -566,6 +570,8 @@ impl App {
             display: None,
             opening_display: false,
             next_display_retry: None,
+            display_down_since: None,
+            replug_hinted: false,
             bg: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
             canvas: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
             crop_buf: Image::rgb(0, 0, [0, 0, 0]),
@@ -690,6 +696,18 @@ impl App {
         }
         if self.next_display_retry.is_none() {
             log::warning(&format!("display unavailable, retrying: {error}"));
+        }
+        let down = *self.display_down_since.get_or_insert_with(Instant::now);
+        // A present screen that stops answering doesn't recover by itself (docs/DESIGN.md).
+        if !self.replug_hinted
+            && down.elapsed() >= REPLUG_HINT_AFTER
+            && driver::display_present()
+        {
+            log::error(&format!(
+                "display present but not answering for {} min ({error}); unplug and replug it",
+                REPLUG_HINT_AFTER.as_secs() / 60
+            ));
+            self.replug_hinted = true;
         }
         self.display = None;
         self.next_display_retry = Some(Instant::now() + DISPLAY_RETRY);
@@ -906,6 +924,8 @@ impl App {
                 if self.next_display_retry.take().is_some() {
                     log::info("display reconnected");
                 }
+                self.display_down_since = None;
+                self.replug_hinted = false;
             }
         }
         Ok(())

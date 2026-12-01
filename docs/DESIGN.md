@@ -62,7 +62,18 @@ and re-enumerates. Consequences:
 - SIGTERM/SIGINT set `running = False`, so the loop exits between messages. On
   exit the backlight goes to 0, so a stopped dashboard doesn't show a frozen
   clock.
-- If the screen still wedges, unplugging and replugging it recovers it.
+- If the screen still wedges, unplugging and replugging it recovers it. After two minutes of
+  a present but silent screen the journal says so (`display present but not answering`).
+
+### Don't say HELLO too early
+
+The screen sits on the monitor's USB hub, so it loses power whenever the monitor sleeps and
+boots again when it wakes (on unlock). The awake identity enumerates a moment before the
+firmware's app opens its end: a HELLO sent then comes straight back as an echo, and the
+firmware later misreads those queued bytes and stops reading, which needs a replug
+(2026-12-01: HELLO 1.5 s after enumeration). `settle` in `driver.rs` waits until a newly
+enumerated device (keyed by its USB bus/device number) is 5 s old, and an echoed HELLO stops
+the handshake and restarts that wait instead of sending more.
 
 ## Render pipeline (`src/app.rs`)
 

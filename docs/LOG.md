@@ -3,6 +3,13 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-01
+
+- The 5" screen wedged after unlock: the monitor's hub had powered it off overnight, and on
+  wake the dashboard sent HELLO 1.5 s after the screen enumerated, while its tty was still
+  echoing. The driver now waits until a new enumeration is 5 s old, stops on an echoed
+  HELLO, and logs a replug hint after two minutes of a present but silent screen.
+
 ## 2026-11-30
 
 - Rolled the shared-grid Usage and Agents layouts out to the Pixel Watch 5 as a layout-only

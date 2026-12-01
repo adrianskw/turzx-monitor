@@ -6,6 +6,7 @@
 use std::ffi::CString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::img::Image;
@@ -34,6 +35,13 @@ const AWAKE_SERIAL: &str = "20080411";
 const AWAKE_IDS: [(u16, u16); 3] = [(0x1D6B, 0x0106), (0x1D6B, 0x0121), (0x0525, 0xA4A7)];
 const SLEEP_SERIAL: &str = "CT21INCH";
 const SLEEP_IDS: [(u16, u16); 1] = [(0x1A86, 0xCA21)];
+/// How long a newly enumerated display gets before the first HELLO. Its serial gadget shows up
+/// before the firmware's app has opened it, and for that moment the far end is a plain tty that
+/// echoes what it is sent. A HELLO sent then wedged the screen until it was replugged
+/// (2026-12-01, 1.5 s after the monitor's hub powered up; 2 s had worked before).
+const SETTLE: Duration = Duration::from_secs(5);
+/// The awake device last seen (port and USB bus/device number) and when it was first seen.
+static AWAKE_SINCE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 pub trait Display {
     fn show_full(&mut self, image: &Image) -> io::Result<()>;
@@ -80,6 +88,8 @@ struct Port {
     device: String,
     serial: Option<String>,
     ids: Option<(u16, u16)>,
+    /// "bus-device": new on every enumeration, unlike the ttyACM number.
+    usb_id: Option<String>,
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -118,7 +128,7 @@ fn comports() -> Vec<Port> {
                 None => break,
             }
         }
-        let (serial, ids) = match &usb {
+        let (serial, ids, usb_id) = match &usb {
             Some(u) => {
                 let hex =
                     |f: &str| read_trim(&u.join(f)).and_then(|s| u16::from_str_radix(&s, 16).ok());
@@ -126,27 +136,72 @@ fn comports() -> Vec<Port> {
                     (Some(v), Some(p)) => Some((v, p)),
                     _ => None,
                 };
-                (read_trim(&u.join("serial")), ids)
+                let usb_id = match (read_trim(&u.join("busnum")), read_trim(&u.join("devnum"))) {
+                    (Some(b), Some(d)) => Some(format!("{b}-{d}")),
+                    _ => None,
+                };
+                (read_trim(&u.join("serial")), ids, usb_id)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         out.push(Port {
             device: format!("/dev/{name}"),
             serial,
             ids,
+            usb_id,
         });
     }
     out
 }
 
+fn find_awake() -> Option<Port> {
+    comports().into_iter().find(|p| {
+        p.serial.as_deref() == Some(AWAKE_SERIAL) || p.ids.is_some_and(|i| AWAKE_IDS.contains(&i))
+    })
+}
+
+/// True if the awake display is enumerated, answering or not.
+pub fn display_present() -> bool {
+    find_awake().is_some()
+}
+
 fn find_port() -> Option<String> {
-    comports()
-        .into_iter()
-        .find(|p| {
-            p.serial.as_deref() == Some(AWAKE_SERIAL)
-                || p.ids.is_some_and(|i| AWAKE_IDS.contains(&i))
-        })
-        .map(|p| p.device)
+    find_awake().map(|p| p.device)
+}
+
+/// Wait until the awake device on `port` has been enumerated for `SETTLE`. A port that isn't
+/// the auto-detected display (an explicit path) is opened straight away.
+fn settle(port: &str) {
+    let Some(awake) = find_awake().filter(|p| p.device == port) else {
+        return;
+    };
+    let key = format!("{port} {}", awake.usb_id.unwrap_or_default());
+    let since = {
+        let mut seen = AWAKE_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        match &*seen {
+            Some((k, t)) if *k == key => *t,
+            _ => {
+                let now = Instant::now();
+                *seen = Some((key, now));
+                now
+            }
+        }
+    };
+    let left = SETTLE.saturating_sub(since.elapsed());
+    if !left.is_zero() {
+        log::info(&format!(
+            "display on {port} just appeared; waiting {:.0} s",
+            left.as_secs_f64()
+        ));
+        std::thread::sleep(left);
+    }
+}
+
+/// The far end echoed our HELLO, so the firmware isn't listening yet: start the wait again.
+fn unsettle() {
+    if let Some((_, since)) = AWAKE_SINCE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        *since = Instant::now();
+    }
 }
 
 fn find_sleep_port() -> Option<String> {
@@ -164,8 +219,7 @@ fn wake(port: &str, retries: u32) -> Option<String> {
     for _ in 0..retries {
         let _ = Serial::open(port);
         if let Some(awake) = find_port() {
-            std::thread::sleep(Duration::from_secs(1));
-            return Some(awake);
+            return Some(awake); // `settle` gives it time before the first HELLO
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -347,6 +401,7 @@ impl TurzxDisplay {
                 )
             })?;
         }
+        settle(&port);
         let serial = Serial::open(&port)?;
         log::info(&format!("opened {port}"));
         let mut d = TurzxDisplay {
@@ -415,6 +470,11 @@ impl TurzxDisplay {
             if text.starts_with("chs_") {
                 ident = Some(text);
                 break;
+            }
+            if raw.starts_with(&HELLO[..7]) {
+                // Sending more now only queues bytes for the firmware to misread later.
+                unsettle();
+                return Err(io::Error::other("display echoed HELLO; it is still starting"));
             }
             log::warning(&format!("unexpected hello response {text:?}, retrying"));
             std::thread::sleep(Duration::from_secs(1));
