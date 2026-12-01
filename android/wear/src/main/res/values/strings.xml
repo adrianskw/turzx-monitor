@@ -27,6 +27,8 @@
     <string name="watch_agent_cached_title">Last seen</string>
     <string name="watch_crd_days">%1$dd</string>
     <string name="watch_hours">%1$dh</string>
+    <!-- A saved reset expiring within the hour. -->
+    <string name="watch_under_hour">&lt;1h</string>
     <!-- A quota reset that is due, beside its percentage. -->
     <string name="watch_reset_now">now</string>
     <string name="watch_just_now">Just now</string>

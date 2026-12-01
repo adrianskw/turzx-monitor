@@ -39,6 +39,7 @@ abstract class TurzxTile extends TileService {
     protected ListenableFuture<Tile> onTileRequest(@NonNull TileRequest request) {
         var device = request.getDeviceConfiguration();
         int width = device == null ? 192 : device.getScreenWidthDp();
+        int height = device == null ? 192 : device.getScreenHeightDp();
         var state = request.getCurrentState();
         boolean tapped = WatchTileLayout.REFRESH.equals(state.getLastClickableId());
         if (tapped) {
@@ -51,7 +52,7 @@ abstract class TurzxTile extends TileService {
             WatchStore.hydrate(this);
         }
         var layout = new Layout.Builder()
-                .setRoot(new WatchTileLayout(this, width).render(reading, showsAgents()))
+                .setRoot(new WatchTileLayout(this, width, height).render(reading, showsAgents()))
                 .build();
         var timeline = new Timeline.Builder().addTimelineEntry(
                 new TimelineEntry.Builder().setLayout(layout).build()).build();

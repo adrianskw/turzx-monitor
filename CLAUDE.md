@@ -37,5 +37,9 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
 - Shared Android resources are in `android/common`; R classes are non-transitive, so code
   names `dev.turzx.usage.common.R` for them.
 - `scripts/device_log.py` merges the desktop, phone and watch event logs into one timeline.
+- Tile layout work: `scripts/tile_preview.py [-v] [scenario…]` renders the companion's tiles on a
+  headless emulator sized like the watch, from fixture data (widest text, maxed, two providers),
+  and reports how far ink reaches from the centre (keep it within 114 dp). Iterate there; use
+  the real watch only for a final check.
 - Keep `.turzx-phone/` (pairing token) and signing keys private; never print the token.
 - Retired watch faces, early mockups and the 2026-11 audit are on the `pixel-watch-import` tag.
