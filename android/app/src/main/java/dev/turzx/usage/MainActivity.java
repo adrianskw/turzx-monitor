@@ -93,6 +93,14 @@ public final class MainActivity extends Activity {
                 }
             }
         });
+        Switch pushTrial = findViewById(R.id.push_trial);
+        pushTrial.setOnClickListener(toggle -> {
+            DesktopData.setPushEnabled(this, pushTrial.isChecked());
+            WidgetRefresh.syncSchedule(this);
+            DesktopData.publishWatch(this, false);
+            redraw();
+            refresh(false);
+        });
         Switch watchSync = findViewById(R.id.watch_sync);
         watchSync.setOnClickListener(toggle -> WatchSync.setEnabled(this, watchSync.isChecked()));
     }
@@ -102,7 +110,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showInterval(long interval) {
-        String text = getString(R.string.refresh_every, WidgetRefresh.intervalLabel(this, interval));
+        String text = getString(DesktopData.isPushEnabled(this) ? R.string.refresh_fallback : R.string.refresh_every,
+                WidgetRefresh.intervalLabel(this, interval));
         ((TextView) findViewById(R.id.refresh_label)).setText(text);
         findViewById(R.id.refresh_interval).setContentDescription(text);
     }
@@ -111,6 +120,7 @@ public final class MainActivity extends Activity {
     private void updateSettings() {
         findViewById(R.id.settings).setVisibility(DesktopData.isPaired(this) ? View.VISIBLE : View.GONE);
         long current = WidgetRefresh.interval(this);
+        ((Switch) findViewById(R.id.push_trial)).setChecked(DesktopData.isPushPreferred(this));
         SeekBar interval = findViewById(R.id.refresh_interval);
         if (!interval.isPressed()) { // A redraw while dragging would snap the thumb back.
             for (int step = 0; step < RefreshCadence.STEPS_MINUTES.length; step++) {
@@ -161,6 +171,7 @@ public final class MainActivity extends Activity {
                         (dismiss, which) -> {
                             DesktopData.forget(this);
                             WidgetRefresh.syncSchedule(this);
+                            LiveWidgetRefresh.reconnect(this);
                             UsageWidget.redraw(this);
                             redraw();
                         })
@@ -175,6 +186,7 @@ public final class MainActivity extends Activity {
             }
             dialog.dismiss();
             WidgetRefresh.syncSchedule(this);
+            LiveWidgetRefresh.reconnect(this);
             UsageWidget.redraw(this);
             redraw();
             refresh(true);
@@ -194,7 +206,7 @@ public final class MainActivity extends Activity {
         findViewById(R.id.refresh).setEnabled(false);
         Context context = getApplicationContext();
         WidgetRefresh.NETWORK.execute(() -> {
-            DesktopData.refresh(context, manual, manual ? "app.manual" : "app");
+            DesktopData.refresh(context, manual, manual, manual ? "app.manual" : "app");
             handler.post(() -> {
                 refreshing = false;
                 UsageWidget.redraw(context);
@@ -205,7 +217,10 @@ public final class MainActivity extends Activity {
                     if (pending) {
                         refresh(true);
                     } else if (DesktopData.isPaired(context)) {
-                        handler.postDelayed(poll, DesktopData.timeUntilRefresh(context));
+                        long nextPoll = DesktopData.isPushEnabled(context)
+                                ? RefreshCadence.ON_LOOK_FRESH_MILLIS
+                                : DesktopData.timeUntilRefresh(context);
+                        handler.postDelayed(poll, nextPoll);
                     }
                 }
             });

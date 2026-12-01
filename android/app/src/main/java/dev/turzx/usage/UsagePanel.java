@@ -188,7 +188,8 @@ final class UsagePanel {
         panel.setTextViewText(R.id.agents_summary, shown < total
                 ? context.getString(R.string.agent_row_overflow, count, total - shown) : count);
         for (int index = 0; index < shown; index++) {
-            panel.addView(R.id.agent_list, agentView(context, sessions.get(index), observedAt, index < fullRows, stale));
+            panel.addView(R.id.agent_list, agentView(context, sessions.get(index),
+                    stale ? observedAt : now, index < fullRows, stale));
         }
     }
 

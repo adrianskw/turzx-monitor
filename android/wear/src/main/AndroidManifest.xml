@@ -1,7 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.type.watch" />
-    <!-- Clears a lingering "waiting" complication on time; granted at install, no prompt. -->
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <application android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/backup_rules"
@@ -40,7 +38,7 @@
             </intent-filter>
         </service>
         <!-- Watch face complications from the same cached reading; pushed on every new reading,
-             and re-read every 5 minutes so a reading that goes stale clears the slot. -->
+             and re-read every 15 minutes so a reading that goes stale clears the slot. -->
         <service android:name="dev.turzx.usage.AgentsComplication" android:exported="true"
             android:label="@string/complication_agents" android:icon="@drawable/ic_turzx"
             android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
@@ -48,7 +46,7 @@
                 <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
             </intent-filter>
             <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES" android:value="SHORT_TEXT" />
-            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="300" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="900" />
         </service>
         <service android:name="dev.turzx.usage.WaitingComplication" android:exported="true"
             android:label="@string/complication_waiting" android:icon="@drawable/ic_turzx"
@@ -57,7 +55,7 @@
                 <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
             </intent-filter>
             <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES" android:value="SHORT_TEXT" />
-            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="300" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS" android:value="900" />
         </service>
         <receiver android:name="dev.turzx.usage.RefreshReceiver" android:exported="false" />
     </application>

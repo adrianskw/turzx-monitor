@@ -13,7 +13,8 @@ import com.google.android.gms.wearable.WearableListenerService;
 public final class WatchSnapshotListener extends WearableListenerService {
     @Override
     public void onDataChanged(@NonNull DataEventBuffer events) {
-        boolean changed = false;
+        boolean usageDirty = false;
+        boolean agentsDirty = false;
         for (DataEvent event : events) {
             if (!WatchLink.SNAPSHOT_PATH.equals(event.getDataItem().getUri().getPath())) {
                 continue;
@@ -23,18 +24,26 @@ public final class WatchSnapshotListener extends WearableListenerService {
                 // fetch_age_ms: how long after the phone's fetch the reading reached the watch.
                 EventLog.log(this, "watch", "snapshot", "state", data.getString(WatchLink.STATE, ""),
                         "failed", data.getBoolean(WatchLink.FAILED),
+                        "epoch", data.getString(WatchLink.EPOCH, ""),
+                        "rev", data.getLong(WatchLink.REVISION, -1L),
                         "fetch_age_ms", EventLog.age(data.getLong(WatchLink.FETCHED_AT)),
                         "bytes", data.getString(WatchLink.BODY, "").length());
-                WatchStore.put(this, data);
-                changed = true;
+                WatchStore.Change change = WatchStore.put(this, data);
+                usageDirty |= change.usage() || change.status();
+                agentsDirty |= change.agents() || change.status();
             } else if (event.getType() == DataEvent.TYPE_DELETED) {
                 EventLog.log(this, "watch", "snapshot.deleted");
                 WatchStore.clear(this);
-                changed = true;
+                usageDirty = true;
+                agentsDirty = true;
             }
         }
-        if (changed) {
-            redraw(this);
+        if (usageDirty) {
+            TileService.getUpdater(this).requestUpdate(UsageTile.class);
+        }
+        if (agentsDirty) {
+            TileService.getUpdater(this).requestUpdate(AgentsTile.class);
+            AgentComplication.updateAll(this);
         }
     }
 

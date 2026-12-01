@@ -240,11 +240,12 @@ final class WatchTileLayout {
         sessions.sort(Comparator.comparing(Agent::state));
         int shown = Math.min(maxAgentRows, sessions.size());
         long observedAt = Math.min(now, snapshot.agentObservedAt);
+        long elapsedAt = stale ? observedAt : now;
         for (int i = 0; i < shown; i++) {
             if (i > 0) {
                 content.addContent(space(0, ROW_GAP));
             }
-            content.addContent(agentRow(sessions.get(i), stale, observedAt));
+            content.addContent(agentRow(sessions.get(i), stale, elapsedAt));
         }
         int hidden = snapshot.agentCount - shown;
         String status = hidden > 0 ? context.getString(dev.turzx.usage.wear.R.string.watch_agent_overflow, hidden)

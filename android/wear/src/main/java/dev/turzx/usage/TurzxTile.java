@@ -8,6 +8,7 @@ import androidx.wear.protolayout.ResourceBuilders.Resources;
 import androidx.wear.protolayout.TimelineBuilders.Timeline;
 import androidx.wear.protolayout.TimelineBuilders.TimelineEntry;
 import androidx.wear.tiles.EventBuilders.TileAddEvent;
+import androidx.wear.tiles.EventBuilders.TileEnterEvent;
 import androidx.wear.tiles.RequestBuilders.ResourcesRequest;
 import androidx.wear.tiles.RequestBuilders.TileRequest;
 import androidx.wear.tiles.TileBuilders.Tile;
@@ -57,7 +58,7 @@ abstract class TurzxTile extends TileService {
         var timeline = new Timeline.Builder().addTimelineEntry(
                 new TimelineEntry.Builder().setLayout(layout).build()).build();
         var tile = new Tile.Builder().setResourcesVersion(resourcesVersion()).setTileTimeline(timeline)
-                .setFreshnessIntervalMillis(RefreshCadence.DEFAULT_MILLIS).build();
+                .setFreshnessIntervalMillis(5 * RefreshCadence.MINUTE_MILLIS).build();
         return CallbackToFutureAdapter.getFuture(completer -> {
             completer.set(tile);
             return "Turzx tile";
@@ -81,6 +82,19 @@ abstract class TurzxTile extends TileService {
     protected void onTileAddEvent(@NonNull TileAddEvent request) {
         WatchStore.hydrate(this);
         WatchStore.requestRefresh(this, false);
+    }
+
+    @Override
+    protected void onTileEnterEvent(@NonNull TileEnterEvent request) {
+        var reading = WatchStore.read(this);
+        long age = EventLog.age(reading.fetchedAt());
+        boolean old = reading.snapshot() == null || reading.stale()
+                || age < 0 || age >= RefreshCadence.ON_LOOK_FRESH_MILLIS;
+        EventLog.log(this, "watch", "tile.enter", "tile", showsAgents() ? "agents" : "usage",
+                "age_ms", age, "old", old);
+        if (old) {
+            WatchStore.requestViewRefresh(this);
+        }
     }
 
     private static ImageResource image(int resource) {

@@ -3,6 +3,7 @@ package dev.turzx.usage;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.google.android.gms.wearable.DataMap;
@@ -12,11 +13,18 @@ import com.google.android.gms.wearable.Wearable;
 
 import org.json.JSONException;
 
+import java.util.Objects;
+
 final class WatchStore {
     static final String PREFS = "watch_snapshot";
     private static final String TAG = "TurzxWatch";
+    private static final long VIEW_COOLDOWN_MILLIS = 10_000;
+    private static long lastViewRequest = -1;
 
-    record Reading(UsageSnapshot snapshot, String state, boolean stale, long fetchedAt) {}
+    record Reading(UsageSnapshot snapshot, String state, boolean stale, boolean waitingStale,
+                   long fetchedAt, long waitingMaxAge) {}
+
+    record Change(boolean usage, boolean agents, boolean status) {}
 
     static Reading read(Context context) {
         SharedPreferences store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -29,51 +37,103 @@ final class WatchStore {
             fetchedAt = now;
             age = 0;
         }
-        boolean stale = store.getBoolean(WatchLink.FAILED, false) || age < 0
-                || age >= store.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS);
+        long maxAge = store.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS);
+        long waitingMaxAge = store.getLong(WatchLink.WAITING_MAX_AGE, RefreshCadence.WAITING_EXPIRE_MILLIS);
+        boolean failed = store.getBoolean(WatchLink.FAILED, false);
+        boolean stale = failed || age < 0 || age >= maxAge;
+        boolean waitingStale = failed || age < 0 || age >= waitingMaxAge;
         String body = store.getString(WatchLink.BODY, null);
         if (body != null && WatchLink.CONNECTED.equals(state)) {
             try {
-                return new Reading(UsageSnapshot.parse(body), state, stale, fetchedAt);
+                return new Reading(UsageSnapshot.parse(body), state, stale, waitingStale,
+                        fetchedAt, waitingMaxAge);
             } catch (JSONException ignored) {
                 // A phone with an unsupported snapshot can send a later, compatible reading.
             }
         }
-        return new Reading(null, state, store.getBoolean(WatchLink.FAILED, false), 0);
+        return new Reading(null, state, failed, failed, 0, waitingMaxAge);
     }
 
-    static void put(Context context, DataMap data) {
+    static Change put(Context context, DataMap data) {
+        Reading prev = read(context);
         String state = data.getString(WatchLink.STATE, "");
-        String body = data.getString(WatchLink.BODY);
+        String rawBody = data.getString(WatchLink.BODY);
+        String body = rawBody != null && rawBody.length() <= 32 * 1024 ? rawBody : null;
+        long fetchedAt = data.getLong(WatchLink.FETCHED_AT);
+        long maxAge = data.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS);
+        long waitingMaxAge = data.getLong(WatchLink.WAITING_MAX_AGE, RefreshCadence.WAITING_EXPIRE_MILLIS);
+        long rev = data.getLong(WatchLink.REVISION, -1L);
+        boolean userAck = data.getLong(WatchLink.ACK, 0L) != 0L;
+        boolean failed = data.getBoolean(WatchLink.FAILED);
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(WatchLink.STATE, state)
-                .putString(WatchLink.BODY, body != null && body.length() <= 32 * 1024 ? body : null)
-                .putLong(WatchLink.FETCHED_AT, data.getLong(WatchLink.FETCHED_AT))
-                .putLong(WatchLink.MAX_AGE, data.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS))
-                .putBoolean(WatchLink.FAILED, data.getBoolean(WatchLink.FAILED))
+                .putString(WatchLink.BODY, body)
+                .putLong(WatchLink.FETCHED_AT, fetchedAt)
+                .putLong(WatchLink.MAX_AGE, maxAge)
+                .putLong(WatchLink.WAITING_MAX_AGE, waitingMaxAge)
+                .putLong(WatchLink.REVISION, rev)
+                .putBoolean(WatchLink.FAILED, failed)
                 .apply();
+        Reading next = read(context);
+        boolean statusChanged = userAck
+                || !state.equals(prev.state())
+                || prev.stale() != next.stale()
+                || (prev.snapshot() == null) != (next.snapshot() == null);
+        long nowSec = System.currentTimeMillis() / 1000;
+        boolean usageChanged = statusChanged
+                || (next.snapshot() != null && next.snapshot().usageChangedFrom(prev.snapshot(), nowSec));
+        boolean waitingRenewed = next.snapshot() != null
+                && next.snapshot().hasWaiting()
+                && next.fetchedAt() != prev.fetchedAt();
+        boolean agentsChanged = statusChanged
+                || prev.waitingStale() != next.waitingStale()
+                || waitingRenewed
+                || (prev.snapshot() != null && next.snapshot() != null
+                && !prev.snapshot().waitingSignature().equals(next.snapshot().waitingSignature()))
+                || (next.snapshot() != null && prev.snapshot() != null
+                && !Objects.equals(prev.snapshot().watchAgentsSignature(), next.snapshot().watchAgentsSignature()));
+        return new Change(usageChanged, agentsChanged, statusChanged);
     }
 
     static void clear(Context context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
     }
 
+    /** Coalesced tile-enter refresh across UsageTile and AgentsTile. */
+    static void requestViewRefresh(Context context) {
+        long elapsed = SystemClock.elapsedRealtime();
+        synchronized (WatchStore.class) {
+            if (lastViewRequest >= 0 && elapsed - lastViewRequest < VIEW_COOLDOWN_MILLIS) {
+                return;
+            }
+            lastViewRequest = elapsed;
+        }
+        requestRefresh(context, WatchLink.REFRESH_VIEW);
+    }
+
     /**
-     * Asks the phone for a reading. A tap ({@code tap}) makes the phone fetch from the desktop even
-     * inside its polling interval; a background request only gets the phone's latest reading.
+     * Asks the phone for a reading. {@code tap} makes the phone fetch from the desktop even inside
+     * its freshness window; a background request only gets the phone's latest reading.
      */
     static void requestRefresh(Context context, boolean tap) {
+        requestRefresh(context, tap ? WatchLink.REFRESH_TAP : (byte) 0);
+    }
+
+    private static void requestRefresh(Context context, byte mode) {
         Context app = context.getApplicationContext();
-        byte[] payload = tap ? new byte[] {WatchLink.REFRESH_TAP} : new byte[0];
+        byte[] payload = mode != 0 ? new byte[] {mode} : new byte[0];
+        boolean tap = mode == WatchLink.REFRESH_TAP;
+        boolean view = mode == WatchLink.REFRESH_VIEW;
         Wearable.getNodeClient(app).getConnectedNodes().addOnSuccessListener(nodes -> {
-            EventLog.log(app, "watch", "refresh.request", "tap", tap, "phones", nodes.size());
+            EventLog.log(app, "watch", "refresh.request", "tap", tap, "view", view, "phones", nodes.size());
             for (var node : nodes) {
                 Wearable.getMessageClient(app).sendMessage(node.getId(), WatchLink.REFRESH_PATH, payload)
                         .addOnFailureListener(error -> Log.w(TAG, "refresh request failed", error));
             }
         }).addOnFailureListener(error -> {
             Log.w(TAG, "no connected phone", error);
-            EventLog.log(app, "watch", "refresh.request.fail", "tap", tap, "error", error.getClass().getSimpleName());
+            EventLog.log(app, "watch", "refresh.request.fail", "tap", tap, "view", view,
+                    "error", error.getClass().getSimpleName());
         });
     }
 

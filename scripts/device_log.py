@@ -132,15 +132,29 @@ def summary(events):
         codes = {}
         for e in serves:
             codes[e[3].get("status", "?")] = codes.get(e[3].get("status", "?"), 0) + 1
-        out.append(f"desktop  {len(serves)} requests {codes}; serve time {spread([num(e[3], 'ms') for e in serves], 'ms', 1)}")
+        out.append(f"desktop  {len(serves)} snapshot requests {codes}; serve time {spread([num(e[3], 'ms') for e in serves], 'ms', 1)}")
+    waits = by("desktop", "wait")
+    if waits:
+        reasons = {}
+        for e in waits:
+            r = e[3].get("released_by", "?")
+            reasons[r] = reasons.get(r, 0) + 1
+        out.append(f"         {len(waits)} held waits {reasons}; hold {spread([num(e[3], 'held_ms') for e in waits])}")
+    bumps = by("desktop", "bump", "hold", "release")
+    if bumps:
+        kinds = {}
+        for e in bumps:
+            kinds[e[2]] = kinds.get(e[2], 0) + 1
+        out.append(f"         revision events: {kinds}")
 
+    phone_waits = by("phone", "wait.ok", "wait.fail")
     fetches = by("phone", "fetch.ok", "fetch.fail")
     if fetches:
         fails = [e for e in fetches if e[2] == "fetch.fail"]
         interval = next((num(e[3], "interval_ms") for e in reversed(events)
                          if e[1] == "phone" and e[2] in ("live.start", "schedule") and num(e[3], "interval_ms")), 60_000)
         gaps = [b[0] - a[0] for a, b in zip(fetches, fetches[1:])]
-        late = [(a, b) for a, b in zip(fetches, fetches[1:]) if b[0] - a[0] > 1.5 * interval]
+        late = [] if phone_waits else [(a, b) for a, b in zip(fetches, fetches[1:]) if b[0] - a[0] > 1.5 * interval]
         sources = {}
         for e in fetches:
             key = e[3].get("source", "?").split(".")[0] + "." + e[3].get("source", "?").split(".")[-1]
@@ -157,19 +171,49 @@ def summary(events):
                 out.append(f"           {stamp(a[0])} -> {stamp(b[0])}  {(b[0] - a[0]) / 1000:.0f}s  (next via {b[3].get('source', '?')})")
         for e in fails[-3:]:
             out.append(f"         last failures: {stamp(e[0])} {e[3].get('error', '')}")
+    if phone_waits:
+        w_ok = [e for e in phone_waits if e[2] == "wait.ok"]
+        w_fail = [e for e in phone_waits if e[2] == "wait.fail"]
+        out.append(f"phone    {len(w_ok)} wait answers, {len(w_fail)} failed; hold {spread([num(e[3], 'held_ms') for e in w_ok])}")
+        for e in w_fail[-3:]:
+            out.append(f"         last wait failures: {stamp(e[0])} {e[3].get('error', '')}")
+    publishes = by("phone", "watch.publish")
+    skips = by("phone", "watch.skip")
+    if publishes or skips:
+        urgent = sum(e[3].get("urgent") == "true" for e in publishes)
+        out.append(f"         watch publishes: {len(publishes)} ({urgent} urgent), {len(skips)} skipped")
 
     received = by("watch", "snapshot")
     if received:
         out.append(f"watch    {len(received)} readings received; phone fetch -> watch: {spread([num(e[3], 'fetch_age_ms') for e in received], signed=True)}")
         out.append("         (a negative fetch -> watch time is the watch clock running behind the phone's)")
+        revision_times = {}
+        for timestamp, _, _, fields in by("desktop", "bump", "release"):
+            epoch, rev = fields.get("epoch"), num(fields, "rev")
+            if epoch and rev is not None:
+                revision_times.setdefault((epoch, rev), timestamp)
+        bump_lags = []
+        for timestamp, _, _, fields in received:
+            if fields.get("state") != "connected" or fields.get("failed") == "true":
+                continue
+            key = (fields.get("epoch"), num(fields, "rev"))
+            started = revision_times.pop(key, None)
+            if started is not None:
+                bump_lags.append(timestamp - started)
+        if bump_lags:
+            out.append(f"         desktop rev -> watch receipt (cross-clock): {spread(bump_lags, signed=True)}")
     for name, label in (("tile", "tile renders"), ("complication", "complication requests")):
         shown = by("watch", name)
         if shown:
             stale = sum(e[3].get("stale") == "true" for e in shown)
             out.append(f"         {len(shown)} {label}, {stale} stale; reading age: {spread([num(e[3], 'age_ms') for e in shown])}")
+    enters = by("watch", "tile.enter")
+    if enters:
+        old = sum(e[3].get("old") == "true" for e in enters)
+        out.append(f"         {len(enters)} tile enters ({old} requested refresh)")
     taps = by("watch", "refresh.request")
     if taps:
-        out.append(f"         {len(taps)} refresh requests ({sum(e[3].get('tap') == 'true' for e in taps)} taps)")
+        out.append(f"         {len(taps)} refresh requests ({sum(e[3].get('tap') == 'true' for e in taps)} taps, {sum(e[3].get('view') == 'true' for e in taps)} views)")
     return out
 
 

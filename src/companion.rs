@@ -3,9 +3,11 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -13,7 +15,16 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::widget::{Opts, Widget};
-use crate::widgets::{agents::Agents, ai_usage::AiUsage};
+use crate::widgets::{
+    agents::{AgentFeedState, Agents},
+    ai_usage::AiUsage,
+};
+
+const DEFAULT_HOLD_SECS: u64 = 15 * 60;
+const MAX_HOLD_SECS: u64 = 30 * 60;
+const MAX_ACTIVE_WAITERS: usize = 8;
+const WAITING_DEBOUNCE: Duration = Duration::from_secs(1);
+const ROUTINE_DEBOUNCE: Duration = Duration::from_secs(6);
 
 pub(crate) const fn shares(kind: &str) -> bool {
     matches!(kind.as_bytes(), b"ai_usage" | b"agents")
@@ -89,7 +100,236 @@ struct Sources {
     agents: Option<Arc<dyn Widget>>,
 }
 
-pub(crate) struct Companion(Arc<Mutex<Sources>>);
+struct WaitState {
+    epoch: String,
+    latest_rev: u64,
+    released_rev: u64,
+    away: bool,
+    closed: bool,
+    waiter_gen: u64,
+    active_waiters: usize,
+    last_state: AgentFeedState,
+    pending_waiting_since: Option<Instant>,
+    pending_routine_since: Option<Instant>,
+}
+
+impl WaitState {
+    fn new(epoch: String) -> Self {
+        Self {
+            epoch,
+            latest_rev: 0,
+            released_rev: 0,
+            away: false,
+            closed: false,
+            waiter_gen: 0,
+            active_waiters: 0,
+            last_state: AgentFeedState::default(),
+            pending_waiting_since: None,
+            pending_routine_since: None,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_waiting_since.is_some() || self.pending_routine_since.is_some()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AgentUpdate {
+    WaitingBump { rev: u64, away: bool },
+    RoutineBump { rev: u64 },
+    RoutineHeld { rev: u64 },
+}
+
+fn evaluate_agents(
+    state: &mut WaitState,
+    current: AgentFeedState,
+    now: Instant,
+) -> Option<AgentUpdate> {
+    if current.waiting != state.last_state.waiting {
+        state.pending_routine_since = None;
+        let since = *state.pending_waiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= WAITING_DEBOUNCE {
+            state.pending_waiting_since = None;
+            state.last_state = current;
+            state.latest_rev += 1;
+            state.released_rev = state.latest_rev;
+            return Some(AgentUpdate::WaitingBump {
+                rev: state.latest_rev,
+                away: state.away,
+            });
+        }
+        return None;
+    }
+    state.pending_waiting_since = None;
+
+    if current.states != state.last_state.states {
+        let since = *state.pending_routine_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= ROUTINE_DEBOUNCE {
+            state.pending_routine_since = None;
+            state.last_state = current;
+            state.latest_rev += 1;
+            if state.away {
+                state.released_rev = state.latest_rev;
+                return Some(AgentUpdate::RoutineBump {
+                    rev: state.latest_rev,
+                });
+            }
+            return Some(AgentUpdate::RoutineHeld {
+                rev: state.latest_rev,
+            });
+        }
+        return None;
+    }
+    state.pending_routine_since = None;
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitDecision {
+    Shutdown,
+    Superseded,
+    Send(&'static str),
+    Wait(Duration),
+}
+
+fn wait_decision(
+    state: &WaitState,
+    my_gen: u64,
+    client_epoch: Option<&str>,
+    client_rev: Option<u64>,
+    deadline: Instant,
+    now: Instant,
+) -> WaitDecision {
+    if state.closed {
+        return WaitDecision::Shutdown;
+    }
+    if my_gen != state.waiter_gen {
+        return WaitDecision::Superseded;
+    }
+    if client_epoch != Some(state.epoch.as_str()) {
+        return WaitDecision::Send("epoch");
+    }
+    if client_rev.is_none_or(|r| r > state.latest_rev) {
+        return WaitDecision::Send("cursor");
+    }
+    if client_rev.is_some_and(|r| state.released_rev > r) {
+        return WaitDecision::Send("rev");
+    }
+    if now >= deadline {
+        return WaitDecision::Send("timeout");
+    }
+    WaitDecision::Wait(deadline.saturating_duration_since(now))
+}
+
+fn make_epoch() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos()) as u64;
+    let mut x = nanos ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    format!("{x:016x}")
+}
+
+struct Shared {
+    sources: Mutex<Sources>,
+    wait: Mutex<WaitState>,
+    cv: Condvar,
+    pending_debounce: AtomicBool,
+    sample: Mutex<u64>,
+}
+
+impl Shared {
+    fn new(epoch: String) -> Self {
+        Self {
+            sources: Mutex::new(Sources::default()),
+            wait: Mutex::new(WaitState::new(epoch)),
+            cv: Condvar::new(),
+            pending_debounce: AtomicBool::new(false),
+            sample: Mutex::new(0),
+        }
+    }
+
+    // Stamp snapshots in capture order. An agent revision alone cannot order two quota
+    // readings with the same agents, and network completion order can differ.
+    fn capture(&self) -> (Value, String, u64) {
+        let mut sample = self.sample.lock().unwrap();
+        *sample += 1;
+        let (epoch, rev) = {
+            let state = self.wait.lock().unwrap_or_else(|e| e.into_inner());
+            (state.epoch.clone(), state.latest_rev)
+        };
+        let mut value = snapshot(&self.sources, &epoch, rev);
+        value["sample"] = json!(*sample);
+        (value, epoch, rev)
+    }
+
+    fn set_away(&self, away: bool) {
+        let released = {
+            let mut g = self.wait.lock().unwrap_or_else(|e| e.into_inner());
+            g.away = away;
+            if away && g.released_rev < g.latest_rev {
+                g.released_rev = g.latest_rev;
+                self.cv.notify_all();
+                Some((g.epoch.clone(), g.released_rev))
+            } else {
+                None
+            }
+        };
+        if let Some((epoch, rev)) = released {
+            record_event(&format!("release\tepoch={epoch}\trev={rev}\treason=away"));
+        }
+    }
+
+    fn observe_agents(&self) {
+        let agents = {
+            let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+            sources.agents.clone()
+        };
+        let Some(agents) = agents.as_ref().and_then(|w| w.as_any().downcast_ref::<Agents>()) else {
+            return;
+        };
+        let current = agents.phone_state();
+        let (update, pending, epoch) = {
+            let mut g = self.wait.lock().unwrap_or_else(|e| e.into_inner());
+            let update = evaluate_agents(&mut g, current, Instant::now());
+            if matches!(
+                update,
+                Some(AgentUpdate::WaitingBump { .. } | AgentUpdate::RoutineBump { .. })
+            ) {
+                self.cv.notify_all();
+            }
+            let epoch = update.as_ref().map(|_| g.epoch.clone());
+            (update, g.has_pending(), epoch)
+        };
+        self.pending_debounce.store(pending, Ordering::Relaxed);
+        let Some(epoch) = epoch else { return };
+        match update {
+            Some(AgentUpdate::WaitingBump { rev, away }) => {
+                record_event(&format!("bump\tepoch={epoch}\trev={rev}\tkind=waiting\taway={away}"));
+            }
+            Some(AgentUpdate::RoutineBump { rev }) => {
+                record_event(&format!("bump\tepoch={epoch}\trev={rev}\tkind=routine\taway=true"));
+            }
+            Some(AgentUpdate::RoutineHeld { rev }) => {
+                record_event(&format!("hold\tepoch={epoch}\trev={rev}\tkind=routine\taway=false"));
+            }
+            None => {}
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut g = self.wait.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+pub(crate) struct Companion(Arc<Shared>);
 
 impl Companion {
     pub(crate) fn start(dir: &Path) -> Result<Self, String> {
@@ -114,8 +354,8 @@ impl Companion {
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key.into())
                 .map_err(|e| format!("phone TLS: {e}"))?;
-        let sources = Arc::new(Mutex::new(Sources::default()));
-        let shared = sources.clone();
+        let shared = Arc::new(Shared::new(make_epoch()));
+        let accept_shared = shared.clone();
         let config = Arc::new(tls);
         std::thread::Builder::new()
             .name("turzx-phone".into())
@@ -124,19 +364,19 @@ impl Companion {
                 for socket in listener.incoming() {
                     match socket {
                         Ok(socket) => {
-                            let _ = handle(socket, config.clone(), &shared, &authorization);
+                            let _ = handle(socket, config.clone(), &accept_shared, &authorization);
                         }
                         // A failed accept (aborted connection, out of descriptors) is transient:
                         // log it and keep serving instead of ending the phone feed for good.
                         Err(e) => {
                             crate::log::warning(&format!("phone accept: {e}"));
-                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            std::thread::sleep(Duration::from_millis(200));
                         }
                     }
                 }
             })
             .map_err(|e| format!("phone listener: {e}"))?;
-        Ok(Self(sources))
+        Ok(Self(shared))
     }
 
     pub(crate) fn set_widgets<'a>(&self, widgets: impl Iterator<Item = &'a Arc<dyn Widget>>) {
@@ -148,11 +388,35 @@ impl Companion {
                 _ => {}
             }
         }
-        *self.0.lock().unwrap() = sources;
+        *self.0.sources.lock().unwrap() = sources;
+    }
+
+    pub(crate) fn set_away(&self, away: bool) {
+        self.0.set_away(away);
+    }
+
+    pub(crate) fn observe_agents(&self) {
+        self.0.observe_agents();
+    }
+
+    pub(crate) fn tick(&self) {
+        if self.0.pending_debounce.load(Ordering::Relaxed) {
+            self.0.observe_agents();
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.0.shutdown();
     }
 }
 
-fn snapshot(sources: &Mutex<Sources>) -> Value {
+impl Drop for Companion {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+fn snapshot(sources: &Mutex<Sources>, epoch: &str, rev: u64) -> Value {
     let sources = sources.lock().unwrap().clone();
     let mut usage: Vec<Value> = Vec::new();
     for collector in sources
@@ -181,6 +445,8 @@ fn snapshot(sources: &Mutex<Sources>) -> Value {
         .and_then(|w| w.as_any().downcast_ref::<Agents>());
     json!({
         "version": 1,
+        "epoch": epoch,
+        "rev": rev,
         "usage": usage,
         "agents": agents.map(Agents::phone_agents),
     })
@@ -204,18 +470,133 @@ fn record_event(event: &str) {
         let _ = fs::rename(&path, dir.join("events.1.log"));
     }
     let _ = fs::create_dir_all(&dir);
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = file.write_all(format!("{millis}\tdesktop\t{event}\n").as_bytes());
     }
 }
 
+fn enable_tcp_keepalive(socket: &TcpStream) {
+    let fd = socket.as_raw_fd();
+    let on: libc::c_int = 1;
+    let idle: libc::c_int = 120;
+    let interval: libc::c_int = 30;
+    let count: libc::c_int = 3;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&idle as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&interval as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            (&count as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+struct WaitQuery {
+    epoch: Option<String>,
+    rev: Option<u64>,
+    hold_secs: u64,
+}
+
+fn parse_wait_query(query: Option<&str>) -> WaitQuery {
+    let mut parsed = WaitQuery {
+        epoch: None,
+        rev: None,
+        hold_secs: DEFAULT_HOLD_SECS,
+    };
+    let Some(query) = query else {
+        return parsed;
+    };
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "epoch" if !val.is_empty() && val.len() <= 64 => {
+                parsed.epoch = Some(val.to_string());
+            }
+            "rev" => {
+                if let Ok(rev) = val.parse::<u64>() {
+                    parsed.rev = Some(rev);
+                }
+            }
+            "hold" => {
+                if let Ok(hold) = val.parse::<u64>() {
+                    parsed.hold_secs = hold.clamp(1, MAX_HOLD_SECS);
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed
+}
+
+fn write_json_response(
+    stream: &mut StreamOwned<ServerConnection, TcpStream>,
+    status: &str,
+    body: &str,
+) -> io::Result<()> {
+    let length = body.len();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}"
+    )?;
+    stream.conn.send_close_notify();
+    stream.flush()
+}
+
+fn write_no_content(stream: &mut StreamOwned<ServerConnection, TcpStream>) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.conn.send_close_notify();
+    stream.flush()
+}
+
+enum Route {
+    Error(&'static str),
+    Snapshot,
+    Wait(WaitQuery),
+}
+
+struct WaiterGuard<'a>(&'a Shared);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.wait.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_waiters = g.active_waiters.saturating_sub(1);
+    }
+}
+
 fn handle(
     socket: TcpStream,
     config: Arc<ServerConfig>,
-    sources: &Mutex<Sources>,
+    shared: &Arc<Shared>,
     authorization: &[u8],
 ) -> io::Result<()> {
     let started = Instant::now();
@@ -226,7 +607,7 @@ fn handle(
     let deadline = Instant::now() + timeout;
     let mut buffer = [0; 4096];
     let mut filled = 0;
-    let status = loop {
+    let route = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || filled == buffer.len() {
             return Ok(());
@@ -241,48 +622,173 @@ fn handle(
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&buffer[..filled]) {
             Ok(httparse::Status::Partial) => continue,
-            Err(_) => break "400 Bad Request",
+            Err(_) => break Route::Error("400 Bad Request"),
             Ok(httparse::Status::Complete(_)) => {
-                if request.method != Some("GET") || request.path != Some("/v1/snapshot") {
-                    break "404 Not Found";
-                }
                 if !request.headers.iter().any(|header| {
                     header.name.eq_ignore_ascii_case("Authorization")
                         && bool::from(header.value.ct_eq(authorization))
                 }) {
-                    break "401 Unauthorized";
+                    break Route::Error("401 Unauthorized");
                 }
-                break "200 OK";
+                if request.method != Some("GET") {
+                    break Route::Error("404 Not Found");
+                }
+                let raw_path = request.path.unwrap_or("");
+                let (path, query) = match raw_path.split_once('?') {
+                    Some((p, q)) => (p, Some(q)),
+                    None => (raw_path, None),
+                };
+                match path {
+                    "/v1/snapshot" => break Route::Snapshot,
+                    "/v1/wait" => break Route::Wait(parse_wait_query(query)),
+                    _ => break Route::Error("404 Not Found"),
+                }
             }
         }
     };
 
-    let (body, waiting) = if status == "200 OK" {
-        let value = snapshot(sources);
-        let waiting = value["agents"]["possibly_waiting"].as_i64().unwrap_or(-1);
-        (value.to_string(), waiting)
-    } else {
-        ("{}".into(), -1)
+    match route {
+        Route::Error(status) => {
+            let sent = write_json_response(&mut stream, status, "{}");
+            record_event(&format!(
+                "serve\tstatus={}\tbytes=2\tms={}\twaiting=-1\tok={}",
+                &status[..3],
+                started.elapsed().as_millis(),
+                sent.is_ok()
+            ));
+            sent
+        }
+        Route::Snapshot => {
+            let (value, epoch, rev) = shared.capture();
+            let waiting = value["agents"]["possibly_waiting"].as_i64().unwrap_or(-1);
+            let body = value.to_string();
+            let length = body.len();
+            let sent = write_json_response(&mut stream, "200 OK", &body);
+            record_event(&format!(
+                "serve\tstatus=200\tbytes={length}\tms={}\tepoch={epoch}\trev={rev}\twaiting={waiting}\tok={}",
+                started.elapsed().as_millis(),
+                sent.is_ok()
+            ));
+            sent
+        }
+        Route::Wait(query) => {
+            let (my_gen, busy) = {
+                let mut g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+                if g.closed {
+                    return Ok(());
+                }
+                if g.active_waiters >= MAX_ACTIVE_WAITERS {
+                    (0, true)
+                } else {
+                    g.waiter_gen = g.waiter_gen.wrapping_add(1);
+                    g.active_waiters += 1;
+                    shared.cv.notify_all();
+                    (g.waiter_gen, false)
+                }
+            };
+            if busy {
+                let sent = write_json_response(&mut stream, "503 Service Unavailable", "{}");
+                record_event(&format!(
+                    "wait\tstatus=503\theld_ms={}\treleased_by=busy\tok={}",
+                    started.elapsed().as_millis(),
+                    sent.is_ok()
+                ));
+                return sent;
+            }
+            enable_tcp_keepalive(&stream.sock);
+            let waiter_shared = shared.clone();
+            if std::thread::Builder::new()
+                .name("turzx-wait".into())
+                .spawn(move || {
+                    let _guard = WaiterGuard(&waiter_shared);
+                    serve_wait(stream, &waiter_shared, my_gen, query, started);
+                })
+                .is_err()
+            {
+                WaiterGuard(shared);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn serve_wait(
+    mut stream: StreamOwned<ServerConnection, TcpStream>,
+    shared: &Shared,
+    my_gen: u64,
+    query: WaitQuery,
+    started: Instant,
+) {
+    let deadline = started + Duration::from_secs(query.hold_secs);
+    let outcome = {
+        let mut g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match wait_decision(
+                &g,
+                my_gen,
+                query.epoch.as_deref(),
+                query.rev,
+                deadline,
+                Instant::now(),
+            ) {
+                WaitDecision::Shutdown => break Err("shutdown"),
+                WaitDecision::Superseded => break Err("superseded"),
+                WaitDecision::Send(reason) => break Ok(reason),
+                WaitDecision::Wait(delay) => {
+                    let (guard, _) = shared
+                        .cv
+                        .wait_timeout(g, delay)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = guard;
+                }
+            }
+        }
     };
-    let length = body.len();
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}"
-    )?;
-    stream.conn.send_close_notify();
-    let sent = stream.flush();
-    record_event(&format!(
-        "serve\tstatus={}\tbytes={length}\tms={}\twaiting={waiting}\tok={}",
-        &status[..3],
-        started.elapsed().as_millis(),
-        sent.is_ok()
-    ));
-    sent
+
+    let _ = stream.sock.set_write_timeout(Some(Duration::from_secs(3)));
+    match outcome {
+        Err("shutdown") => {
+            record_event(&format!(
+                "wait\tstatus=0\theld_ms={}\treleased_by=shutdown\tok=false",
+                started.elapsed().as_millis()
+            ));
+        }
+        Err(reason) => {
+            let sent = write_no_content(&mut stream);
+            record_event(&format!(
+                "wait\tstatus=204\theld_ms={}\treleased_by={reason}\tok={}",
+                started.elapsed().as_millis(),
+                sent.is_ok()
+            ));
+        }
+        Ok(released_by) => {
+            let (value, epoch, rev) = shared.capture();
+            let waiting = value["agents"]["possibly_waiting"].as_i64().unwrap_or(-1);
+            let body = value.to_string();
+            let length = body.len();
+            let sent = write_json_response(&mut stream, "200 OK", &body);
+            record_event(&format!(
+                "wait\tstatus=200\tbytes={length}\theld_ms={}\treleased_by={released_by}\tepoch={epoch}\trev={rev}\twaiting={waiting}\tok={}",
+                started.elapsed().as_millis(),
+                sent.is_ok()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_are_ordered_even_without_an_agent_revision() {
+        let shared = Shared::new("test-epoch".into());
+        let (first, _, first_rev) = shared.capture();
+        let (second, _, second_rev) = shared.capture();
+        assert_eq!(first_rev, second_rev);
+        assert_eq!(first["sample"], 1);
+        assert_eq!(second["sample"], 2);
+    }
 
     #[test]
     fn every_layout_exports_all_providers_once() {
@@ -291,9 +797,9 @@ mod tests {
             let cfg = crate::app::load_config(&path, true).unwrap();
             let visible: Vec<_> = cfg.slots.into_iter().map(|slot| slot.widget).collect();
             let hidden = missing_widgets(visible.iter());
-            let companion = Companion(Arc::new(Mutex::new(Sources::default())));
+            let companion = Companion(Arc::new(Shared::new("test-epoch".into())));
             companion.set_widgets(visible.iter().chain(&hidden));
-            let reading = snapshot(&companion.0);
+            let reading = snapshot(&companion.0.sources, "test-epoch", 7);
             let mut ids: Vec<_> = reading["usage"]
                 .as_array()
                 .unwrap()
@@ -302,7 +808,126 @@ mod tests {
                 .collect();
             ids.sort_unstable();
             assert_eq!(ids, ["agy", "claude", "codex"], "{layout}");
+            assert_eq!(reading["epoch"], "test-epoch");
+            assert_eq!(reading["rev"], 7);
             assert!(reading["agents"].is_object(), "{layout}");
         }
+    }
+
+    #[test]
+    fn phone_feed_detects_waiting_without_layout_waiting_option() {
+        let opts = Opts::default();
+        assert!(!opts.truthy("waiting", false));
+        let agents = Agents::new(opts).unwrap();
+        agents.sample();
+        let state = agents.phone_state();
+        assert_eq!(state.waiting.len(), 1);
+        let payload = agents.phone_agents();
+        assert_eq!(payload["possibly_waiting"], 1);
+    }
+
+    #[test]
+    fn waiting_bypasses_desk_gate_and_swapped_waiters_bump_rev() {
+        let mut st = WaitState::new("e1".into());
+        let t0 = Instant::now();
+        let a = PathBuf::from("/tmp/a.jsonl");
+        let b = PathBuf::from("/tmp/b.jsonl");
+
+        // Waiting session enters while at desk (away=false) with 1s debounce.
+        let s1 = AgentFeedState {
+            waiting: vec![a.clone()],
+            states: vec![(a.clone(), "possibly_waiting")],
+        };
+        assert_eq!(evaluate_agents(&mut st, s1.clone(), t0), None);
+        assert_eq!(
+            evaluate_agents(&mut st, s1, t0 + WAITING_DEBOUNCE),
+            Some(AgentUpdate::WaitingBump {
+                rev: 1,
+                away: false
+            })
+        );
+        assert_eq!(st.released_rev, 1);
+
+        // Replacing waiting session A with B keeps count=1 but still bumps.
+        let s2 = AgentFeedState {
+            waiting: vec![b.clone()],
+            states: vec![
+                (a.clone(), "working"),
+                (b.clone(), "possibly_waiting"),
+            ],
+        };
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(evaluate_agents(&mut st, s2.clone(), t1), None);
+        assert_eq!(
+            evaluate_agents(&mut st, s2, t1 + WAITING_DEBOUNCE),
+            Some(AgentUpdate::WaitingBump {
+                rev: 2,
+                away: false
+            })
+        );
+        assert_eq!(st.released_rev, 2);
+    }
+
+    #[test]
+    fn routine_churn_holds_at_desk_and_releases_when_away() {
+        let shared = Shared::new("e1".into());
+        let t0 = Instant::now();
+        let a = PathBuf::from("/tmp/a.jsonl");
+
+        let s1 = AgentFeedState {
+            waiting: vec![],
+            states: vec![(a.clone(), "working")],
+        };
+        {
+            let mut g = shared.wait.lock().unwrap();
+            assert_eq!(evaluate_agents(&mut g, s1.clone(), t0), None);
+            assert_eq!(
+                evaluate_agents(&mut g, s1, t0 + ROUTINE_DEBOUNCE),
+                Some(AgentUpdate::RoutineHeld { rev: 1 })
+            );
+            assert_eq!(g.latest_rev, 1);
+            assert_eq!(g.released_rev, 0);
+        }
+
+        // Stepping away releases the held routine revision.
+        shared.set_away(true);
+        let g = shared.wait.lock().unwrap();
+        assert_eq!(g.released_rev, 1);
+    }
+
+    #[test]
+    fn wait_decision_handles_epoch_restart_supersede_and_shutdown() {
+        let mut st = WaitState::new("new-epoch".into());
+        st.latest_rev = 0;
+        st.released_rev = 0;
+        st.waiter_gen = 1;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(900);
+
+        // Client holding rev=90 from old epoch must wake immediately after desktop restart.
+        assert_eq!(
+            wait_decision(&st, 1, Some("old-epoch"), Some(90), deadline, now),
+            WaitDecision::Send("epoch")
+        );
+
+        // Same epoch & matching rev parks until timeout or bump.
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            WaitDecision::Wait(Duration::from_secs(900))
+        );
+
+        // Newer waiter generation supersedes older parked waiter.
+        st.waiter_gen = 2;
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            WaitDecision::Superseded
+        );
+
+        // Shutdown wakes remaining waiter.
+        st.closed = true;
+        assert_eq!(
+            wait_decision(&st, 2, Some("new-epoch"), Some(0), deadline, now),
+            WaitDecision::Shutdown
+        );
     }
 }

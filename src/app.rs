@@ -595,6 +595,9 @@ impl App {
     pub(crate) fn enable_companion(&mut self, dir: &Path) -> Result<(), String> {
         self.companion = Some(Companion::start(dir)?);
         self.sync_companion_widgets();
+        if let Some(c) = &self.companion {
+            c.set_away(!self.follow_session || self.mode != Mode::On);
+        }
         Ok(())
     }
 
@@ -791,6 +794,9 @@ impl App {
         self.night_brightness = night_brightness;
         self.location = loc;
         self.follow_session = truthy(&self.cfg, "follow_session", true) && self.preview.is_none();
+        if let Some(c) = &self.companion {
+            c.set_away(!self.follow_session || self.mode != Mode::On);
+        }
         self.theme_name = self
             .cfg
             .get("theme")
@@ -873,6 +879,11 @@ impl App {
                     }
                     s.next_due = ((now / iv).floor() + 1.0) * iv;
                     s.next_frame = 0.0; // new data may need a faster animation cadence
+                    if s.widget.kind() == "agents"
+                        && let Some(c) = &self.companion
+                    {
+                        c.observe_agents();
+                    }
                 }
             }
             Event::Session(new) => {
@@ -928,6 +939,9 @@ impl App {
         log::info(&format!("session {} -> {}", self.mode.name(), new.name()));
         let was_off = self.mode == Mode::Off;
         self.mode = new;
+        if let Some(c) = &self.companion {
+            c.set_away(!self.follow_session || new != Mode::On);
+        }
         let level = self.brightness_for(new);
         if let Some(display) = self.display.as_mut() {
             display.set_brightness(level)?;
@@ -1106,6 +1120,9 @@ impl App {
             }
             let step = (|| -> io::Result<()> {
                 self.drain_events(t)?;
+                if let Some(c) = &self.companion {
+                    c.tick();
+                }
                 self.watch_session(t)?;
                 self.schedule(t);
                 self.open_display_when_due();
@@ -1161,6 +1178,9 @@ impl App {
 
     /// On exit: don't leave a frozen dashboard lit (unless it was a one-shot render).
     pub fn close(&mut self, once: bool) {
+        if let Some(c) = &self.companion {
+            c.shutdown();
+        }
         if let Some(d) = self.display.as_mut()
             && !once
         {

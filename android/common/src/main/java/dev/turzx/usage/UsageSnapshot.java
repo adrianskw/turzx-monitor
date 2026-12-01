@@ -67,6 +67,10 @@ final class UsageSnapshot {
 
     record AgentCounts(int working, int waiting, int idle) {}
 
+    final String epoch;
+    final long rev;
+    final long sample;
+    private final String waitingKey;
     final List<Provider> providers;
     final List<Agent> agents;
     final int agentCount;
@@ -74,8 +78,12 @@ final class UsageSnapshot {
     final boolean agentsStale;
     final AgentCounts agentCounts;
 
-    private UsageSnapshot(List<Provider> providers, List<Agent> agents,
+    private UsageSnapshot(String epoch, long rev, long sample, String waitingKey, List<Provider> providers, List<Agent> agents,
                           int agentCount, long agentObservedAt, boolean agentsStale, AgentCounts agentCounts) {
+        this.epoch = epoch;
+        this.rev = rev;
+        this.sample = sample;
+        this.waitingKey = waitingKey;
         this.providers = providers;
         this.agents = agents;
         this.agentCount = agentCount;
@@ -86,7 +94,7 @@ final class UsageSnapshot {
 
     static UsageSnapshot sample() {
         long t = System.currentTimeMillis() / 1000;
-        return new UsageSnapshot(Arrays.asList(
+        return new UsageSnapshot("", -1L, -1L, "", Arrays.asList(
                 new Provider(R.string.claude, R.color.claude,
                         new Quota(R.string.short_window, 43, 162, 0, 46),
                         new Quota(R.string.weekly_window, 31, 6_120, 0, 41),
@@ -111,6 +119,10 @@ final class UsageSnapshot {
             throw new JSONException("Unsupported snapshot format");
         }
 
+        String epoch = root.optString("epoch", "");
+        long rev = root.has("rev") && !root.isNull("rev") ? root.optLong("rev", -1L) : -1L;
+
+        long sample = root.optLong("sample", -1L);
         JSONArray rows = root.getJSONArray("usage");
         List<Provider> providers = new ArrayList<>();
         addProvider(providers, rows, "claude", R.string.claude, R.color.claude);
@@ -120,7 +132,7 @@ final class UsageSnapshot {
         List<Agent> agents = new ArrayList<>();
         JSONObject activity = root.optJSONObject("agents");
         if (activity == null) {
-            return new UsageSnapshot(providers, agents, 0, 0, false, new AgentCounts(0, 0, 0));
+            return new UsageSnapshot(epoch, rev, sample, "", providers, agents, 0, 0, false, new AgentCounts(0, 0, 0));
         }
         int[] counts = new int[AgentState.values().length];
         JSONArray sessions = activity.getJSONArray("sessions");
@@ -144,8 +156,79 @@ final class UsageSnapshot {
                 activity.optInt("working", counts[AgentState.WORKING.ordinal()]),
                 activity.optInt("possibly_waiting", counts[AgentState.WAITING.ordinal()]),
                 activity.optInt("idle", counts[AgentState.IDLE.ordinal()]));
-        return new UsageSnapshot(providers, agents, activity.getInt("session_count"),
+        return new UsageSnapshot(epoch, rev, sample, activity.optString("waiting_key", ""),
+                providers, agents, activity.getInt("session_count"),
                 activity.optLong("observed_at"), activity.optBoolean("stale"), summary);
+    }
+
+    boolean hasWaiting() {
+        return !agentsStale && agentCounts.waiting() > 0;
+    }
+
+    boolean usageChangedFrom(UsageSnapshot prev, long nowSec) {
+        if (prev == null || providers.size() != prev.providers.size()) {
+            return true;
+        }
+        for (int i = 0; i < providers.size(); i++) {
+            Provider a = providers.get(i);
+            Provider b = prev.providers.get(i);
+            if (a.name() != b.name() || a.stale() != b.stale() || a.savedResets() != b.savedResets()) {
+                return true;
+            }
+            if ((a.nextExpiryAt() == 0) != (b.nextExpiryAt() == 0)
+                    || Math.abs(a.nextExpiryAt() - b.nextExpiryAt()) > 1800) {
+                return true;
+            }
+            if (quotaChanged(a.shortWindow(), b.shortWindow(), nowSec)
+                    || quotaChanged(a.weeklyWindow(), b.weeklyWindow(), nowSec)
+                    || quotaChanged(a.argon(), b.argon(), nowSec)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean quotaChanged(Quota a, Quota b, long nowSec) {
+        if ((a == null) != (b == null)) {
+            return true;
+        }
+        if (a == null) {
+            return false;
+        }
+        boolean aUnstarted = a.fixedMinutes() >= 0;
+        boolean bUnstarted = b.fixedMinutes() >= 0;
+        if (a.usedPercent() != b.usedPercent()
+                || aUnstarted != bUnstarted
+                || a.resetDue(nowSec) != b.resetDue(nowSec)) {
+            return true;
+        }
+        return (a.resetAt() == 0) != (b.resetAt() == 0)
+                || Math.abs(a.resetAt() - b.resetAt()) > 180;
+    }
+
+    String watchAgentsSignature() {
+        List<String> rows = new ArrayList<>(agents.size());
+        for (Agent a : agents) {
+            rows.add(a.state().ordinal() + "|" + a.toolLabel() + "|" + a.topic() + "|" + a.model() + "|" + a.effort());
+        }
+        rows.sort(String::compareTo);
+        return (agentsStale ? "stale" : "live") + ":" + agentCount + ":"
+                + agentCounts.working() + "/" + agentCounts.waiting() + "/" + agentCounts.idle()
+                + ":" + String.join(";", rows);
+    }
+
+    String waitingSignature() {
+        if (agentsStale || agentCounts.waiting() == 0) {
+            return agentsStale ? "stale" : "0";
+        }
+        List<String> rows = new ArrayList<>();
+        for (Agent a : agents) {
+            if (a.state() == AgentState.WAITING) {
+                rows.add(a.toolLabel() + "|" + a.topic() + "|" + a.model());
+            }
+        }
+        rows.sort(String::compareTo);
+        return "live:" + agentCounts.waiting() + ":" + waitingKey + ":" + String.join(";", rows);
     }
 
     private static String modelLabel(String model) {

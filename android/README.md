@@ -99,14 +99,17 @@ immediate update. Cached readings stay
 visible when the desktop is unavailable. The desktop keeps collecting usage
 and agent data while the USB monitor is blanked or unplugged.
 
-With a pinned widget or watch sync turned on, Android uses a foreground service
-for intervals under 15 minutes. Each next poll is an exact alarm (the app holds
-`USE_EXACT_ALARM`, granted at install), so the cadence holds with the screen
-off; a plain timer stops while the phone sleeps. The service resumes after a
-reboot and keeps retrying at the selected interval while the desktop is
-unreachable. If Android declines a background start, the 15-minute background
-job provides a fallback. Opening the app or tapping the widget refresh icon can
-resume faster updates.
+With a pinned widget or watch sync enabled, Android uses a foreground service
+for polling intervals under 15 minutes. An exact alarm schedules each poll when
+available. A background job provides a fallback if Android declines a service
+start. Opening the app can resume the faster cadence.
+
+The phone settings also offer **Desktop push trial**. With it enabled, the
+phone holds a desktop request for up to 15 minutes and the desktop releases it
+when agent state changes warrant an update. The saved interval remains the
+polling fallback. Older desktop builds automatically use that interval. Watch
+refresh requests still work on demand. Background delivery in Doze and battery
+savings are pending device measurement. [Trial and test plan](../docs/PLAN-push.md)
 
 The service uses one silent status notification when notifications are allowed.
 On Android 13 and later, it can also run with notifications off and appears

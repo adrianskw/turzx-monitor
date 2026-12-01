@@ -59,6 +59,12 @@ fn model_name(s: &Session) -> &str {
     if m.is_empty() { "?" } else { m }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentFeedState {
+    pub(crate) waiting: Vec<PathBuf>,
+    pub(crate) states: Vec<(PathBuf, &'static str)>,
+}
+
 #[derive(Default)]
 struct State {
     rate: f64,
@@ -90,6 +96,27 @@ pub struct Agents {
 }
 
 impl Agents {
+    pub(crate) fn phone_state(&self) -> AgentFeedState {
+        let s = self.state.lock().unwrap();
+        let now = self.now(&s);
+        let mut waiting = Vec::new();
+        let mut states = Vec::with_capacity(s.active.len());
+        for agent in &s.active {
+            let status = if self.session_waiting(&s, agent) {
+                waiting.push(agent.path.clone());
+                "possibly_waiting"
+            } else if now - agent.mtime >= self.working_seconds {
+                "idle"
+            } else {
+                "working"
+            };
+            states.push((agent.path.clone(), status));
+        }
+        waiting.sort();
+        states.sort();
+        AgentFeedState { waiting, states }
+    }
+
     pub(crate) fn phone_agents(&self) -> serde_json::Value {
         use serde_json::json;
 
@@ -98,11 +125,11 @@ impl Agents {
         let home = std::env::var("HOME").unwrap_or_default();
         let mut sessions = Vec::new();
         let mut working = 0;
-        let mut waiting = 0;
+        let mut waiting = Vec::new();
         let mut idle = 0;
         for agent in &s.active {
-            let (status, since) = if self.waiting(&s, agent) {
-                waiting += 1;
+            let (status, since) = if self.session_waiting(&s, agent) {
+                waiting.push(&agent.path);
                 ("possibly_waiting", agent.mtime)
             } else if now - agent.mtime >= self.working_seconds {
                 idle += 1;
@@ -169,12 +196,21 @@ impl Agents {
                 "context_percent": context_pct,
             }));
         }
+        // Give the phone a stable per-process identity for the waiting set, even when two
+        // sessions share a label or fall beyond the row limit. Keep session paths on the desktop.
+        use std::hash::{BuildHasher, RandomState};
+        static WAITING_HASH: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+        waiting.sort_unstable();
+        let waiting_key = (!waiting.is_empty()).then(|| {
+            format!("{:016x}", WAITING_HASH.get_or_init(RandomState::new).hash_one(&waiting))
+        });
         json!({
             "observed_at": s.observed_at,
             "stale": s.observed_at.is_none_or(|at| now - at > 60.0f64.max(3.0 * self.interval)),
             "session_count": s.active.len(),
             "working": working,
-            "possibly_waiting": waiting,
+            "possibly_waiting": waiting.len(),
+            "waiting_key": waiting_key,
             "idle": idle,
             "sessions": sessions,
         })
@@ -333,12 +369,12 @@ impl Agents {
         }
     }
 
-    /// True when the session needs you (`waiting` option): its turn is open and stalled on a
-    /// tool call with no result. A question or plan approval counts at once; any other call
-    /// after `working_seconds` of silence (a permission prompt, or a long-running command,
-    /// which the logs can't tell apart). Pending subagents are work, not waiting.
-    fn waiting(&self, st: &State, s: &Session) -> bool {
-        if !self.opts.truthy("waiting", false) || !s.turn_open || s.pending.is_empty() {
+    /// True when the session needs you: its turn is open and stalled on a tool call with no
+    /// result. A question or plan approval counts at once; any other call after `working_seconds`
+    /// of silence (a permission prompt, or a long-running command, which the logs can't tell
+    /// apart). Pending subagents are work, not waiting.
+    fn session_waiting(&self, st: &State, s: &Session) -> bool {
+        if !s.turn_open || s.pending.is_empty() {
             return false;
         }
         let names = || s.pending.iter().map(|(_, name)| name.as_str());
@@ -349,6 +385,11 @@ impl Agents {
             return false;
         }
         self.now(st) - s.mtime >= self.working_seconds
+    }
+
+    /// Desktop card waiting indicator: honors the layout's `waiting` option.
+    fn waiting(&self, st: &State, s: &Session) -> bool {
+        self.opts.truthy("waiting", false) && self.session_waiting(st, s)
     }
 
     /// Width to reserve for the timer, plus the bell when this session waits.

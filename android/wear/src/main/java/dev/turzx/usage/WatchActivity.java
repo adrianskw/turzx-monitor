@@ -126,8 +126,10 @@ public final class WatchActivity extends Activity {
         }
         var sessions = new ArrayList<>(snapshot.agents);
         sessions.sort(Comparator.comparing(UsageSnapshot.Agent::state));
-        long observedAt = Math.min(System.currentTimeMillis() / 1000, snapshot.agentObservedAt);
+        long nowSec = System.currentTimeMillis() / 1000;
+        long observedAt = Math.min(nowSec, snapshot.agentObservedAt);
         boolean stale = reading.stale() || snapshot.agentsStale;
+        long elapsedAt = stale ? observedAt : nowSec;
         for (var agent : sessions) {
             var card = card();
             int vendor = getColor(WatchText.vendorColor(agent.toolLabel()));
@@ -151,7 +153,7 @@ public final class WatchActivity extends Activity {
             detail.setPadding(dp(28), dp(3), 0, 0);
             int state = stale ? dev.turzx.usage.wear.R.string.watch_agent_cached_title : agent.state().label;
             var stateText = label(getString(dev.turzx.usage.wear.R.string.watch_agent_meta, getString(state),
-                    WatchText.elapsed(this, agent, observedAt)), 14,
+                    WatchText.elapsed(this, agent, elapsedAt)), 14,
                     getColor(stale ? R.color.agent_idle : agent.state().color), false);
             stateText.setSingleLine(true);
             stateText.setEllipsize(TextUtils.TruncateAt.END);

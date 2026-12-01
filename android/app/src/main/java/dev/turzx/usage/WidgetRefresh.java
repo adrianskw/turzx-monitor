@@ -20,6 +20,7 @@ public final class WidgetRefresh extends JobService {
     private static final int REFRESH_JOB = 1;
     private static final int MANUAL_REFRESH_JOB = 2;
     private static final int INITIAL_REFRESH_JOB = 3;
+    private static final int WATCH_VIEW_REFRESH_JOB = 4;
     private final SparseArray<JobParameters> running = new SparseArray<>();
 
     static long interval(Context context) {
@@ -56,12 +57,16 @@ public final class WidgetRefresh extends JobService {
             scheduler.cancel(REFRESH_JOB);
             scheduler.cancel(MANUAL_REFRESH_JOB);
             scheduler.cancel(INITIAL_REFRESH_JOB);
+            scheduler.cancel(WATCH_VIEW_REFRESH_JOB);
         } else {
-            // Below 15 minutes this job is only the fallback for the foreground service.
-            long period = Math.max(RefreshCadence.SLOW_MILLIS, interval(context));
+            // Recovery/fallback job when push or the foreground service is unavailable.
+            long period = DesktopData.isPushEnabled(context)
+                    ? RefreshCadence.SLOW_MILLIS
+                    : Math.max(RefreshCadence.SLOW_MILLIS, interval(context));
             JobInfo pending = scheduler.getPendingJob(REFRESH_JOB);
             if (pending == null || pending.getIntervalMillis() != period) {
-                EventLog.log(context, "phone", "schedule", "interval_ms", interval(context), "period_ms", period);
+                EventLog.log(context, "phone", "schedule", "push", DesktopData.isPushEnabled(context),
+                        "interval_ms", interval(context), "period_ms", period);
                 scheduler.schedule(job(context, REFRESH_JOB)
                         .setPeriodic(period)
                         .setPersisted(true)
@@ -71,21 +76,32 @@ public final class WidgetRefresh extends JobService {
         LiveWidgetRefresh.sync(context);
     }
 
-    static void refreshNow(Context context, boolean manual) {
+    static boolean refreshNow(Context context, boolean manual) {
+        return refreshNow(context, manual, manual);
+    }
+
+    static boolean refreshNow(Context context, boolean manual, boolean userRequested) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        int id = manual ? MANUAL_REFRESH_JOB : INITIAL_REFRESH_JOB;
+        int id = manual ? MANUAL_REFRESH_JOB
+                : userRequested ? WATCH_VIEW_REFRESH_JOB
+                : INITIAL_REFRESH_JOB;
         if (!DesktopData.isPaired(context)
-                || (!manual && DesktopData.timeUntilRefresh(context) > 0)
-                || scheduler.getPendingJob(id) != null) {
-            return;
+                || (!manual && !userRequested && DesktopData.timeUntilRefresh(context) > 0)) {
+            return false;
+        }
+        if (scheduler.getPendingJob(id) != null) {
+            return true;
         }
         if (Build.VERSION.SDK_INT >= 31 && scheduler.schedule(
                 job(context, id).setExpedited(true).build()) == JobScheduler.RESULT_SUCCESS) {
-            EventLog.log(context, "phone", "refresh.now", "manual", manual, "expedited", true);
-            return;
+            EventLog.log(context, "phone", "refresh.now", "manual", manual,
+                    "user", userRequested, "expedited", true);
+            return true;
         }
-        EventLog.log(context, "phone", "refresh.now", "manual", manual, "expedited", false);
-        scheduler.schedule(job(context, id).setOverrideDeadline(0).build());
+        EventLog.log(context, "phone", "refresh.now", "manual", manual,
+                "user", userRequested, "expedited", false);
+        return scheduler.schedule(job(context, id).setOverrideDeadline(0).build())
+                == JobScheduler.RESULT_SUCCESS;
     }
 
     @Override
@@ -93,11 +109,21 @@ public final class WidgetRefresh extends JobService {
         int id = parameters.getJobId();
         running.put(id, parameters);
         Context context = getApplicationContext();
-        String source = id == MANUAL_REFRESH_JOB ? "job.manual" : id == INITIAL_REFRESH_JOB ? "job.now" : "job.periodic";
+        String source = switch (id) {
+            case MANUAL_REFRESH_JOB -> "job.manual";
+            case WATCH_VIEW_REFRESH_JOB -> "job.view";
+            case INITIAL_REFRESH_JOB -> "job.now";
+            default -> "job.periodic";
+        };
+        boolean manual = id == MANUAL_REFRESH_JOB;
+        boolean userRequested = id == MANUAL_REFRESH_JOB || id == WATCH_VIEW_REFRESH_JOB;
         EventLog.log(context, "phone", "job.start", "job", source,
                 "expedited", Build.VERSION.SDK_INT >= 31 && parameters.isExpeditedJob());
+        if (id == REFRESH_JOB) {
+            LiveWidgetRefresh.sync(context);
+        }
         NETWORK.execute(() -> {
-            DesktopData.refresh(context, id == MANUAL_REFRESH_JOB, source);
+            DesktopData.refresh(context, manual, userRequested, source);
             new Handler(Looper.getMainLooper()).post(() -> {
                 if (running.get(id) == parameters) {
                     UsageWidget.redraw(context);

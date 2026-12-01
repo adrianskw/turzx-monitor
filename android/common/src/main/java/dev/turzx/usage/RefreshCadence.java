@@ -6,6 +6,15 @@ final class RefreshCadence {
     static final long DEFAULT_MILLIS = MINUTE_MILLIS;
     /** JobScheduler's shortest period; anything faster needs the foreground service. */
     static final long SLOW_MILLIS = 15 * MINUTE_MILLIS;
+    static final long ON_LOOK_FRESH_MILLIS = 2 * MINUTE_MILLIS;
+    static final long WAIT_HOLD_SECONDS = 15 * 60L;
+    static final long WAIT_READ_TIMEOUT_MILLIS = 17 * MINUTE_MILLIS;
+    // Renew a persistent wait on each 15-minute hold before its 25-minute expiry.
+    static final long WATCH_WAITING_RENEWAL_MILLIS = 14 * MINUTE_MILLIS;
+    static final long WATCH_LIVENESS_MILLIS = 25 * MINUTE_MILLIS;
+    static final long PUSH_PHONE_MAX_AGE_MILLIS = 25 * MINUTE_MILLIS;
+    static final long PUSH_WATCH_MAX_AGE_MILLIS = 60 * MINUTE_MILLIS;
+    static final long WAITING_EXPIRE_MILLIS = 25 * MINUTE_MILLIS;
     /** Slider stops, in minutes. The desktop itself polls the providers once a minute. */
     static final int[] STEPS_MINUTES = {1, 2, 5, 10, 15, 30, 60};
     static final long DEFAULT_STALE_MILLIS = staleAfter(DEFAULT_MILLIS);

@@ -10,6 +10,7 @@
     <string name="live_refresh_title">Turzx updates</string>
     <string name="watch_sync">Watch sync</string>
     <string name="live_refresh_notification">Checking the desktop every %1$s</string>
+    <string name="live_refresh_push">Listening for desktop updates</string>
     <string name="live_refresh_slow_down">Use 15 minutes</string>
     <string name="widget_agents_heading">Agents</string>
     <string name="sample_data">Sample data</string>
@@ -68,4 +69,6 @@
         <item quantity="other">%1$d saved resets</item>
     </plurals>
     <string name="reset_expiry_description">%1$s, next expires in %2$s</string>
+    <string name="push_trial">Desktop push trial</string>
+    <string name="refresh_fallback">Fallback interval: %1$s</string>
 </resources>
