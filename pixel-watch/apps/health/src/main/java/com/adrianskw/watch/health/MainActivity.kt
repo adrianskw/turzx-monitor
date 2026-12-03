@@ -46,7 +46,7 @@ fun SetupScreen() {
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         missing = context.missingPermissions()
         context.startRecording()
-        TileService.getUpdater(context).requestUpdate(HealthTileService::class.java)
+        TileService.getUpdater(context.applicationContext).requestUpdate(HealthTileService::class.java)
         if (missing.isEmpty() && !background) askBackground.launch(BACKGROUND_PERMISSION)
     }
     val day = remember { HealthLog.today(context) }

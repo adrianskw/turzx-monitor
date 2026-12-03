@@ -5,10 +5,11 @@ over ADB (nothing is published). This folder is also the repository's one Gradle
 builds the Turzx phone app and watch companion in `../android/` as `:android:app`,
 `:android:common` and `:android:wear` (`watch install android/wear`).
 
-Where things stand and what's open: `../docs/STATUS.md`. What changed: `../docs/LOG.md`.
-Update both when you finish something. The Still face has its own notes in
-`watchfaces/still/README.md`. Skills: `.claude/skills/` has `watch` (device), `watchface`
-(WFF) and `wear-app` (Kotlin tiles and apps); load the matching one first.
+Where things stand and what's open: `../docs/STATUS.md`. Repo map and task router:
+`../docs/MAP.md`. What changed: `../docs/LOG.md`. Update `STATUS.md` and `LOG.md` when you
+finish something. The Still face has its own notes in `watchfaces/still/README.md`. Skills:
+`.claude/skills/` has `watch` (device), `watchface` (WFF) and `wear-app` (Kotlin tiles and apps);
+load the matching one first.
 
 ## What the user wants
 

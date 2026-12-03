@@ -26,4 +26,10 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+
+    // watchface.xml and watch_face_info.xml name the strings and drawables, which lint
+    // can't follow, so every resource here would read as unused.
+    lint {
+        disable += "UnusedResources"
+    }
 }

@@ -1,6 +1,7 @@
 package com.adrianskw.watch.health
 
 import android.content.Context
+import androidx.core.content.edit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -64,7 +65,7 @@ object HealthLog {
             ((t.toEpochMilli() - start) / BUCKET_MS).toInt().takeIf { it in 0 until BUCKETS }
         }
         day.block(bucketOf)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("day", encode(day).toString()).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("day", encode(day).toString()) }
     }
 
     private fun encode(d: Day) = JSONObject()

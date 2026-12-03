@@ -125,8 +125,7 @@ class WeatherTileService : TileService() {
     override fun onTileResourcesRequest(requestParams: RequestBuilders.ResourcesRequest): ListenableFuture<ResourceBuilders.Resources> =
         CallbackToFutureAdapter.getFuture { done ->
             val res = ResourceBuilders.Resources.Builder().setVersion(RESOURCES_VERSION)
-            for (name in ICONS) {
-                val id = resources.getIdentifier(name, "drawable", packageName)
+            for ((name, id) in ICONS) {
                 res.addIdToImageMapping(
                     name,
                     ResourceBuilders.ImageResource.Builder()

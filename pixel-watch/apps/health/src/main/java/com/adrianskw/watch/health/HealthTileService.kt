@@ -1,5 +1,6 @@
 package com.adrianskw.watch.health
 
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import androidx.concurrent.futures.CallbackToFutureAdapter
 import androidx.wear.protolayout.ActionBuilders
@@ -58,6 +59,9 @@ private const val CHART_H = 22f
  */
 class HealthTileService : TileService() {
 
+    // The live heart rate and steps are read only when missingPermissions() is empty;
+    // lint can't see through that check.
+    @SuppressLint("MissingPermission")
     override fun onTileRequest(requestParams: RequestBuilders.TileRequest): ListenableFuture<TileBuilders.Tile> =
         CallbackToFutureAdapter.getFuture { done ->
             val open = launch(ComponentName(this, MainActivity::class.java), "open")

@@ -63,7 +63,7 @@ fun ForecastScreen() {
             val f = Weather.get(context, force = true)
             forecast = f
             status = if (f == null) "Couldn't load the forecast" else ""
-            TileService.getUpdater(context).requestUpdate(WeatherTileService::class.java)
+            TileService.getUpdater(context.applicationContext).requestUpdate(WeatherTileService::class.java)
         }
     }
 
@@ -154,12 +154,9 @@ private fun ForecastRow(label: String, iconName: String, high: String, low: Stri
     }
 }
 
-@SuppressLint("DiscouragedApi", "LocalContextResourcesRead")
 @Composable
 private fun WxIcon(name: String, size: Int) {
-    val context = LocalContext.current
-    val id = context.resources.getIdentifier(name, "drawable", context.packageName)
-    Icon(painterResource(id), contentDescription = null, tint = Color(ACCENT), modifier = Modifier.size(size.dp))
+    Icon(painterResource(ICONS.getValue(name)), contentDescription = null, tint = Color(ACCENT), modifier = Modifier.size(size.dp))
 }
 
 /** Gets a fresh coarse fix (the activity is in the foreground, so this is allowed), then runs [then]. */

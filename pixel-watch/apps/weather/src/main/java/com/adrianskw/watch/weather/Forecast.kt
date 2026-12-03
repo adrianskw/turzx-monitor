@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import androidx.core.content.edit
 import androidx.core.text.util.LocalePreferences
 import android.util.Log
 import org.json.JSONObject
@@ -51,7 +52,7 @@ object Weather {
         }
         return runCatching {
             val json = fetch(lat, lon, context.fahrenheit())
-            prefs.edit().putString("json", json).putFloat("lat", lat.toFloat()).putFloat("lon", lon.toFloat()).apply()
+            prefs.edit { putString("json", json).putFloat("lat", lat.toFloat()).putFloat("lon", lon.toFloat()) }
             parse(json)
         }.getOrElse {
             Log.w(TAG, "forecast fetch failed", it)
@@ -63,8 +64,9 @@ object Weather {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).contains("lat") || context.lastLocation() != null
 
     fun remember(context: Context, location: Location) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putFloat("lat", location.latitude.toFloat()).putFloat("lon", location.longitude.toFloat()).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
+            putFloat("lat", location.latitude.toFloat()).putFloat("lon", location.longitude.toFloat())
+        }
     }
 
     private fun fetch(lat: Double, lon: Double, fahrenheit: Boolean): String {
@@ -180,7 +182,11 @@ fun label(code: Int): String = when (code) {
     else -> "Weather"
 }
 
-val ICONS = listOf(
-    "wx_sun", "wx_moon", "wx_partly_day", "wx_partly_night", "wx_cloud", "wx_fog", "wx_drizzle",
-    "wx_rain", "wx_heavy_rain", "wx_snow", "wx_sleet", "wx_thunder", "wx_wind",
+/** The icon names [icon] returns (also the tile's resource ids) and their drawables. */
+val ICONS = mapOf(
+    "wx_sun" to R.drawable.wx_sun, "wx_moon" to R.drawable.wx_moon,
+    "wx_partly_day" to R.drawable.wx_partly_day, "wx_partly_night" to R.drawable.wx_partly_night,
+    "wx_cloud" to R.drawable.wx_cloud, "wx_fog" to R.drawable.wx_fog, "wx_drizzle" to R.drawable.wx_drizzle,
+    "wx_rain" to R.drawable.wx_rain, "wx_heavy_rain" to R.drawable.wx_heavy_rain, "wx_snow" to R.drawable.wx_snow,
+    "wx_sleet" to R.drawable.wx_sleet, "wx_thunder" to R.drawable.wx_thunder, "wx_wind" to R.drawable.wx_wind,
 )

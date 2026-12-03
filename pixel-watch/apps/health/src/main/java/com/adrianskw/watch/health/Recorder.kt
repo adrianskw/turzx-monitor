@@ -12,6 +12,7 @@ import androidx.health.services.client.data.DataType
 import androidx.health.services.client.data.PassiveListenerConfig
 import androidx.health.services.client.data.UserActivityInfo
 import androidx.health.services.client.data.UserActivityState
+import androidx.core.content.edit
 import androidx.wear.tiles.TileService
 import java.time.Instant
 
@@ -49,7 +50,7 @@ fun Context.flush() {
     val prefs = getSharedPreferences("log", Context.MODE_PRIVATE)
     val now = System.currentTimeMillis()
     if (now - prefs.getLong("flushedAt", 0) < 5 * 60_000) return
-    prefs.edit().putLong("flushedAt", now).apply()
+    prefs.edit { putLong("flushedAt", now) }
     HealthServices.getClient(this).passiveMonitoringClient.flushAsync()
 }
 
@@ -79,7 +80,9 @@ class PassiveDataService : PassiveListenerService() {
                 if (n >= MOVE_STEPS && n / maxOf(minutes, 1.0) >= MOVE_RATE) lastMove = maxOf(lastMove, end.toEpochMilli())
             }
         }
-        TileService.getUpdater(this).requestUpdate(HealthTileService::class.java)
+        // The updater binds to SysUI with the context it is given; this service is destroyed soon
+        // after, which drops the binding, and the library's later unbind then crashes the app.
+        TileService.getUpdater(applicationContext).requestUpdate(HealthTileService::class.java)
     }
 
     override fun onUserActivityInfoReceived(info: UserActivityInfo) {
@@ -94,6 +97,8 @@ class PassiveDataService : PassiveListenerService() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // Exported for the system's broadcasts; ignore anything else sent to it.
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         context.startRecording()
     }
 }
