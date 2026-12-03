@@ -4,10 +4,50 @@
     <dimen name="panel_padding_horizontal">18dp</dimen>
     <dimen name="panel_padding_vertical">11dp</dimen>
     <dimen name="panel_header_height">48dp</dimen>
+    <dimen name="usage_columns_height">20dp</dimen>
+    <!-- provider_icon_column + quota_pair_gap: the window labels start over the quota columns. -->
+    <dimen name="usage_columns_inset">54dp</dimen>
+    <!-- Provider rows: the percentages and timers on a figure line, the bar under it. The
+         block (figure line + bar gap + bar) is centred in the row; provider_block_top is half
+         the difference, so the icon and expiry line up with it. The _tall set is for widgets
+         with height to spare. -->
     <dimen name="provider_row_height">44dp</dimen>
     <dimen name="provider_row_gap">10dp</dimen>
+    <dimen name="provider_block_top">0.5dp</dimen>
     <dimen name="provider_icon_column">40dp</dimen>
     <dimen name="provider_icon_size">26dp</dimen>
+    <dimen name="quota_figure_line">30dp</dimen>
+    <dimen name="quota_bar_height">10dp</dimen>
+    <dimen name="quota_bar_gap">3dp</dimen>
+    <dimen name="quota_percent_text">25sp</dimen>
+    <dimen name="quota_timer_text">15sp</dimen>
+    <dimen name="credit_badge_size">16dp</dimen>
+    <!-- Badge centre right of the icon centre, so it overlaps the icon's upper-right corner. -->
+    <dimen name="credit_badge_offset">10dp</dimen>
+    <!-- The badge's top level with the icon's top. -->
+    <dimen name="credit_badge_top">2dp</dimen>
+    <dimen name="credit_badge_text">11sp</dimen>
+    <!-- The expiry centred on the bar: block top + line + gap + bar / 2 - height / 2. -->
+    <dimen name="credit_expiry_height">14dp</dimen>
+    <dimen name="credit_expiry_top">1dp</dimen>
+    <dimen name="credit_expiry_text">13sp</dimen>
+
+    <dimen name="provider_row_height_tall">60dp</dimen>
+    <dimen name="provider_row_gap_tall">12dp</dimen>
+    <dimen name="provider_block_top_tall">3dp</dimen>
+    <dimen name="provider_icon_size_tall">32dp</dimen>
+    <dimen name="quota_figure_line_tall">38dp</dimen>
+    <dimen name="quota_bar_height_tall">12dp</dimen>
+    <dimen name="quota_bar_gap_tall">4dp</dimen>
+    <dimen name="quota_percent_text_tall">31sp</dimen>
+    <dimen name="quota_timer_text_tall">17sp</dimen>
+    <dimen name="credit_badge_size_tall">19dp</dimen>
+    <dimen name="credit_badge_offset_tall">12dp</dimen>
+    <dimen name="credit_badge_top_tall">3dp</dimen>
+    <dimen name="credit_badge_text_tall">13sp</dimen>
+    <dimen name="credit_expiry_height_tall">17dp</dimen>
+    <dimen name="credit_expiry_top_tall">1.5dp</dimen>
+    <dimen name="credit_expiry_text_tall">15sp</dimen>
     <dimen name="quota_pair_gap">14dp</dimen>
     <dimen name="agent_header_height">32dp</dimen>
     <dimen name="agent_divider_margin">6dp</dimen>
@@ -21,4 +61,8 @@
     <dimen name="agent_elapsed_width">50dp</dimen>
     <dimen name="agent_status_size">22dp</dimen>
     <dimen name="agent_status_gap">6dp</dimen>
+    <!-- The orchestrator fork: the 15 sp model text's cap height, lifted by its descent. -->
+    <dimen name="agent_fork_height">10.7dp</dimen>
+    <dimen name="agent_fork_width">9.2dp</dimen>
+    <dimen name="agent_fork_lift">4dp</dimen>
 </resources>

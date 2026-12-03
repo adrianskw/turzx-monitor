@@ -26,7 +26,6 @@ import dev.turzx.usage.UsageSnapshot.Provider;
 import dev.turzx.usage.UsageSnapshot.Quota;
 
 final class UsagePanel {
-    private static final int[] CREDIT_TICKS = {R.id.credit_one, R.id.credit_two, R.id.credit_three};
     private static final int MAX_AGENT_ROWS = 8;
     /** Panels at least this wide (the 5-column widget) get larger quota text. */
     private static final int WIDE_PANEL_DP = 380;
@@ -49,8 +48,13 @@ final class UsagePanel {
         UsageSnapshot snapshot = reading.snapshot();
         List<Provider> providers = snapshot == null ? Collections.emptyList() : snapshot.providers;
         boolean roomy = width >= WIDE_PANEL_DP;
+        // The app, and a widget with height to spare after every agent row, get taller provider rows.
+        boolean tall = !widget || agentSpace(context, widgetHeight, providers, false)
+                - agentRowsWanted(context, snapshot) >= providerRows(providers) * tallExtra(context);
+        // The window labels sit once above the columns, as on the watch, not on every quota.
+        panel.setViewVisibility(R.id.usage_columns, providers.isEmpty() ? View.GONE : View.VISIBLE);
         for (Provider provider : providers) {
-            addProviderRows(context, panel, provider, now / 1000, roomy, reading.stale());
+            addProviderRows(context, panel, provider, now / 1000, roomy, tall, reading.stale());
         }
         CharSequence status;
         if (!reading.paired()) {
@@ -78,29 +82,50 @@ final class UsagePanel {
             panel.setViewVisibility(R.id.widget_refresh, reading.paired() ? View.VISIBLE : View.GONE);
         }
         if (widget || reading.paired()) {
-            addAgents(context, panel, snapshot, agentSpace(context, widgetHeight, providers),
+            addAgents(context, panel, snapshot, agentSpace(context, widgetHeight, providers, tall),
                     now / 1000, widget, reading.stale());
         }
         return panel;
     }
 
     /** Height left for agent rows in a widget of the given height, in dp. */
-    private static int agentSpace(Context context, int widgetHeight, List<Provider> providers) {
+    private static int agentSpace(Context context, int widgetHeight, List<Provider> providers, boolean tall) {
         if (widgetHeight == 0) {
             return Integer.MAX_VALUE;
         }
         float scale = Math.max(1f, context.getResources().getConfiguration().fontScale);
-        int rows = 0;
-        for (Provider provider : providers) {
-            rows += provider.argon() != null ? 2 : 1;
-        }
+        int rowPitch = tall ? dp(context, R.dimen.provider_row_height_tall) + dp(context, R.dimen.provider_row_gap_tall)
+                : dp(context, R.dimen.provider_row_height) + dp(context, R.dimen.provider_row_gap);
         int used = dp(context, R.dimen.panel_header_height)
-                + rows * (dp(context, R.dimen.provider_row_height) + dp(context, R.dimen.provider_row_gap))
+                + (providers.isEmpty() ? 0 : dp(context, R.dimen.usage_columns_height))
+                + providerRows(providers) * rowPitch
                 + dp(context, R.dimen.agent_header_height)
                 + dp(context, R.dimen.agent_divider_height)
                 + 2 * dp(context, R.dimen.agent_divider_margin)
                 + 2 * dp(context, R.dimen.panel_padding_vertical);
         return Math.round(widgetHeight / scale) - used;
+    }
+
+    /** Provider rows in the panel: Antigravity's Argon pool takes a second one. */
+    private static int providerRows(List<Provider> providers) {
+        int rows = 0;
+        for (Provider provider : providers) {
+            rows += provider.argon() != null ? 2 : 1;
+        }
+        return rows;
+    }
+
+    /** Extra height a tall provider row takes, gap included, in dp. */
+    private static int tallExtra(Context context) {
+        return dp(context, R.dimen.provider_row_height_tall) + dp(context, R.dimen.provider_row_gap_tall)
+                - dp(context, R.dimen.provider_row_height) - dp(context, R.dimen.provider_row_gap);
+    }
+
+    /** Height every listed agent would take on two-line rows, in dp. */
+    private static int agentRowsWanted(Context context, UsageSnapshot snapshot) {
+        int sessions = snapshot == null || snapshot.agentObservedAt == 0 ? 0
+                : Math.min(MAX_AGENT_ROWS, snapshot.agentCount);
+        return sessions * dp(context, R.dimen.agent_row_height);
     }
 
     private static int dp(Context context, int dimension) {
@@ -219,13 +244,21 @@ final class UsagePanel {
         boolean hasTopic = !agent.topic().isEmpty();
         String topic = hasTopic ? agent.topic() : name;
         String model = agent.model();
-        if (!model.isEmpty() && !agent.effort().isEmpty()) {
-            model = context.getString(R.string.agent_model_effort, model, agent.effort());
-        }
         if (full) {
+            // "4 Neon", the orchestrator fork, then " · high"
             view.setTextViewText(R.id.agent_topic, topic);
             view.setTextViewText(R.id.agent_model, model.isEmpty() ? state : model);
             view.setTextColor(R.id.agent_model, vendorInk);
+            if (agent.orchestrator() && !model.isEmpty()) {
+                view.setViewVisibility(R.id.agent_fork, View.VISIBLE);
+                view.setInt(R.id.agent_fork, "setColorFilter", vendorInk);
+            }
+            CharSequence tail = agent.effortTail(context, 1f, true);
+            if (tail.length() > 0) {
+                view.setViewVisibility(R.id.agent_effort, View.VISIBLE);
+                view.setTextViewText(R.id.agent_effort, tail);
+                view.setTextColor(R.id.agent_effort, vendorInk);
+            }
         } else if (!agent.model().isEmpty()) {
             SpannableString line = new SpannableString(topic + "  " + agent.model());
             int start = topic.length() + 2;
@@ -251,7 +284,7 @@ final class UsagePanel {
             description = context.getString(R.string.agent_row_detail, agent.topic(), description);
         }
         if (!model.isEmpty()) {
-            description = context.getString(R.string.agent_row_detail, description, model);
+            description = context.getString(R.string.agent_row_detail, description, agent.modelDescription(context));
         }
         if (contextPercent >= 0) {
             String detail = context.getString(R.string.agent_context_description,
@@ -263,8 +296,9 @@ final class UsagePanel {
     }
 
     private static void addProviderRows(Context context, RemoteViews panel, Provider provider, long now,
-                                        boolean roomy, boolean cached) {
-        RemoteViews row = new RemoteViews(context.getPackageName(), R.layout.usage_provider);
+                                        boolean roomy, boolean tall, boolean cached) {
+        int layout = tall ? R.layout.usage_provider_tall : R.layout.usage_provider;
+        RemoteViews row = new RemoteViews(context.getPackageName(), layout);
         int color = context.getColor(provider.color());
         String name = context.getString(provider.name());
         boolean stale = (provider.stale() || cached) && (provider.shortWindow() != null
@@ -275,45 +309,44 @@ final class UsagePanel {
             row.setInt(R.id.provider_icon, "setImageAlpha", 90);
         }
         row.addView(R.id.quota_first, quotaView(context, provider.shortWindow(), dev.turzx.usage.common.R.string.short_window,
-                color, now, roomy));
+                color, now, roomy, tall));
         row.addView(R.id.quota_second, quotaView(context, provider.weeklyWindow(), dev.turzx.usage.common.R.string.weekly_window,
-                color, now, roomy));
+                color, now, roomy, tall));
         setCredits(context, row, provider, now);
         panel.addView(R.id.provider_list, row);
         if (provider.argon() != null) {
-            RemoteViews argon = new RemoteViews(context.getPackageName(), R.layout.usage_provider);
+            RemoteViews argon = new RemoteViews(context.getPackageName(), layout);
             argon.addView(R.id.quota_first, quotaView(context, provider.argon(), dev.turzx.usage.common.R.string.argon,
-                    context.getColor(dev.turzx.usage.common.R.color.argon), now, roomy));
+                    context.getColor(dev.turzx.usage.common.R.color.argon), now, roomy, tall));
             panel.addView(R.id.provider_list, argon);
         }
     }
 
+    /** The saved-reset count on the icon and the next expiry under it, as on the watch (ResetCredits). */
     private static void setCredits(Context context, RemoteViews view, Provider provider, long now) {
-        if (provider.savedResets() <= 0 || (provider.nextExpiryAt() > 0 && provider.nextExpiryAt() <= now)) {
+        if (!ResetCredits.shown(provider, now)) {
             return;
         }
-        view.setViewVisibility(R.id.reset_credits, View.VISIBLE);
-        int count = provider.savedResets();
-        long remaining = provider.nextExpiryAt() - now;
-        String description = context.getResources().getQuantityString(R.plurals.saved_resets, count, count);
-        if (remaining > 0) {
-            int days = (int) Math.min(99, (remaining + 86_399) / 86_400);
-            view.setTextViewText(R.id.credit_expiry, context.getString(R.string.credit_days_short, days));
-            String expiry = context.getResources().getQuantityString(R.plurals.credit_days, days, days);
-            description = context.getString(R.string.reset_expiry_description, description, expiry);
+        view.setViewVisibility(R.id.credit_count, View.VISIBLE);
+        view.setTextViewText(R.id.credit_count, ResetCredits.count(provider));
+        String expiry = ResetCredits.expiry(context, provider, now);
+        if (expiry != null) {
+            view.setViewVisibility(R.id.credit_expiry, View.VISIBLE);
+            view.setTextViewText(R.id.credit_expiry, expiry);
+            view.setTextColor(R.id.credit_expiry, context.getColor(ResetCredits.soon(provider, now)
+                    ? dev.turzx.usage.common.R.color.agent_waiting : dev.turzx.usage.common.R.color.credit));
         }
-        view.setContentDescription(R.id.reset_credits, description);
-        for (int index = 0; index < CREDIT_TICKS.length; index++) {
-            view.setViewVisibility(CREDIT_TICKS[index], index < count ? View.VISIBLE : View.GONE);
-        }
+        view.setContentDescription(R.id.credit_count, ResetCredits.describe(context, provider, now));
     }
 
     private static RemoteViews quotaView(Context context, Quota quota, int label, int color, long now,
-                                         boolean roomy) {
-        RemoteViews view = new RemoteViews(context.getPackageName(), R.layout.usage_quota);
+                                         boolean roomy, boolean tall) {
+        RemoteViews view = new RemoteViews(context.getPackageName(),
+                tall ? R.layout.usage_quota_tall : R.layout.usage_quota);
         if (roomy) {
-            view.setTextViewTextSize(R.id.pool_usage, TypedValue.COMPLEX_UNIT_SP, 21);
-            view.setTextViewTextSize(R.id.quota_timer, TypedValue.COMPLEX_UNIT_SP, 16);
+            // A size up on the widest panels (the 5-column widget).
+            view.setTextViewTextSize(R.id.pool_usage, TypedValue.COMPLEX_UNIT_SP, tall ? 32 : 27);
+            view.setTextViewTextSize(R.id.quota_timer, TypedValue.COMPLEX_UNIT_SP, tall ? 18 : 16);
         }
         CharSequence usage = usageLabel(context, quota, label);
         view.setTextViewText(R.id.pool_usage, usage);
@@ -342,16 +375,23 @@ final class UsagePanel {
         return view;
     }
 
-    /** "5h 43%" with a smaller window label and the percentage in bold primary ink. */
+    /**
+     * "43%" in bold primary ink; the column header names the 5h and 7d windows. Argon has no
+     * column of its own, so its row keeps a smaller "Argon" label.
+     */
     private static CharSequence usageLabel(Context context, Quota quota, int label) {
+        boolean labelled = label == dev.turzx.usage.common.R.string.argon;
         String window = context.getString(label);
         if (quota == null) {
-            return context.getString(R.string.window_unavailable, window);
+            return labelled ? context.getString(R.string.window_unavailable, window) : "—";
         }
-        String text = context.getString(R.string.window_usage, window, quota.usedPercent());
+        String text = labelled ? context.getString(R.string.window_usage, window, quota.usedPercent())
+                : context.getString(R.string.percent, quota.usedPercent());
         SpannableString highlighted = new SpannableString(text);
-        int digits = text.lastIndexOf(' ') + 1;
-        highlighted.setSpan(new RelativeSizeSpan(0.78f), 0, digits, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int digits = labelled ? text.lastIndexOf(' ') + 1 : 0;
+        if (labelled) {
+            highlighted.setSpan(new RelativeSizeSpan(0.72f), 0, digits, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         highlighted.setSpan(new ForegroundColorSpan(context.getColor(dev.turzx.usage.common.R.color.text_primary)),
                 digits, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         highlighted.setSpan(new StyleSpan(Typeface.BOLD), digits, text.length(),

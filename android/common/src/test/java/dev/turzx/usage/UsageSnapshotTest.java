@@ -1,0 +1,223 @@
+package dev.turzx.usage;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import dev.turzx.usage.UsageSnapshot.Agent;
+import dev.turzx.usage.UsageSnapshot.AgentState;
+import dev.turzx.usage.UsageSnapshot.Provider;
+import dev.turzx.usage.common.R;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.junit.Test;
+
+/**
+ * The desktop feed as {@code src/companion.rs} and the widgets' {@code phone_usage} /
+ * {@code phone_agents} write it: times are floats, and missing values are JSON nulls.
+ */
+public class UsageSnapshotTest {
+    private static final String FEED = """
+            {"version": 1, "epoch": "3f2a9c0d11e4b7a8", "rev": 7, "sample": 42,
+             "usage": [
+               {"id": "codex", "observed_at": 1764600000.5, "stale": false,
+                "short": {"used_percent": 26, "reset_at": 1764604620.0, "unstarted": false, "pace_percent": 75.0},
+                "weekly": {"used_percent": 54, "reset_at": 1764816000.0, "unstarted": false, "pace_percent": null},
+                "argon": null,
+                "saved_resets": {"available": 3, "next_expiry_at": 1765636800.0}},
+               {"id": "agy", "observed_at": null, "stale": true,
+                "short": {"used_percent": 0, "reset_at": null, "unstarted": true, "pace_percent": null},
+                "weekly": null, "argon": null, "saved_resets": null},
+               {"id": "claude", "observed_at": 1764600010.0, "stale": false,
+                "short": {"used_percent": 143, "reset_at": 1764609720.0, "unstarted": false, "pace_percent": 46.0},
+                "weekly": {"used_percent": 31, "reset_at": 1764967200.0, "unstarted": false, "pace_percent": 41.0},
+                "argon": null,
+                "saved_resets": {"available": 1, "next_expiry_at": 1764664800.0}}
+             ],
+             "agents": {"observed_at": 1764600011.25, "stale": false, "session_count": 4,
+               "working": 2, "possibly_waiting": 1, "waiting_key": "00c0ffee00c0ffee", "idle": 1,
+               "sessions": [
+                 {"tool": "claude", "topic": "turzx", "status": "possibly_waiting", "since": 1764599000.9,
+                  "model": "opus-5-5", "effort": "high", "orchestrator": false,
+                  "context_tokens": 84000, "context_percent": 42},
+                 {"tool": "codex", "topic": null, "status": "working", "since": 1764599900.0,
+                  "model": "gpt-6.2-astra", "effort": "xhigh", "orchestrator": false,
+                  "context_tokens": null, "context_percent": null},
+                 {"tool": "agy", "topic": "Release notes", "status": "working", "since": 1764598000.0,
+                  "model": "gemini-4-neon", "effort": null, "orchestrator": true,
+                  "context_tokens": 52000, "context_percent": 26},
+                 {"tool": "kiro", "topic": "x", "status": "sleeping", "since": 1764590000.0,
+                  "model": null, "effort": null, "orchestrator": false,
+                  "context_tokens": null, "context_percent": null}
+               ]}}
+            """;
+
+    @Test
+    public void readsProvidersInFixedOrderWhateverTheFeedOrder() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        assertEquals("3f2a9c0d11e4b7a8", s.epoch);
+        assertEquals(7, s.rev);
+        assertEquals(42, s.sample);
+        assertEquals(3, s.providers.size());
+        assertEquals(R.string.claude, s.providers.get(0).name());
+        assertEquals(R.string.codex, s.providers.get(1).name());
+        assertEquals(R.string.antigravity, s.providers.get(2).name());
+    }
+
+    @Test
+    public void readsQuotasAndSavedResets() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        Provider claude = s.providers.get(0);
+        assertFalse(claude.stale());
+        assertEquals("a spent quota clamps to 100", 100, claude.shortWindow().usedPercent());
+        assertEquals("and shows 99", 99, claude.shortWindow().shownPercent());
+        assertEquals(1764609720L, claude.shortWindow().resetAt());
+        assertEquals(-1, claude.shortWindow().fixedMinutes());
+        assertEquals(46, claude.shortWindow().pacePercent());
+        assertNull(claude.argon());
+        assertEquals(1, claude.savedResets());
+        assertEquals(1764664800L, claude.nextExpiryAt());
+
+        Provider codex = s.providers.get(1);
+        assertEquals("no pace", -1, codex.weeklyWindow().pacePercent());
+        assertEquals(3, codex.savedResets());
+
+        Provider agy = s.providers.get(2);
+        assertTrue(agy.stale());
+        assertEquals("an unstarted window shows its full length", 5 * 60, agy.shortWindow().fixedMinutes());
+        assertEquals(5 * 60, agy.shortWindow().minutesUntilReset(1764600000L));
+        assertNull(agy.weeklyWindow());
+        assertEquals(0, agy.savedResets());
+        assertEquals(0, agy.nextExpiryAt());
+    }
+
+    @Test
+    public void aStartedWindowReadsJustUnderItsLength() throws JSONException {
+        long now = 1764600000L;
+        JSONObject root = new JSONObject(FEED);
+        JSONObject codex = root.getJSONArray("usage").getJSONObject(0);
+        codex.getJSONObject("short").put("reset_at", now + 5 * 3600);
+        codex.getJSONObject("weekly").put("reset_at", now + 7 * 86400);
+        Provider p = UsageSnapshot.parse(root.toString()).providers.get(1);
+        assertEquals("4h59m", 4 * 60 + 59, p.shortWindow().minutesUntilReset(now + 1));
+        assertEquals("6d23h", (7 * 24 - 1) * 60, p.weeklyWindow().minutesUntilReset(now + 1) / 60 * 60);
+        assertEquals("the last minute", 0, p.shortWindow().minutesUntilReset(now + 5 * 3600 - 59));
+    }
+
+    @Test
+    public void readsAgentsWithModelLabelsAndNulls() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        assertEquals(4, s.agents.size());
+        assertEquals(4, s.agentCount);
+        assertEquals(1764600011L, s.agentObservedAt);
+
+        Agent claude = s.agents.get(0);
+        assertEquals(AgentState.WAITING, claude.state());
+        assertEquals(1764599000L, claude.since());
+        assertEquals("Opus 5.5", claude.model());
+        assertEquals("high", claude.effort());
+        assertEquals(42, claude.contextPercent());
+
+        Agent codex = s.agents.get(1);
+        assertEquals("", codex.topic());
+        assertEquals("6.2 Astra", codex.model());
+        assertEquals(0, codex.contextTokens());
+        assertEquals(-1, codex.contextPercent());
+
+        Agent agy = s.agents.get(2);
+        assertEquals("4 Neon", agy.model());
+        assertEquals("orchestrator runs record no effort", "", agy.effort());
+        assertTrue(agy.orchestrator());
+
+        Agent unknown = s.agents.get(3);
+        assertEquals(R.string.unknown_agent, unknown.toolLabel());
+        assertEquals(AgentState.UNKNOWN, unknown.state());
+        assertEquals("", unknown.model());
+    }
+
+    @Test
+    public void countsComeFromTheFeedAndWaitingNeedsLiveAgents() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        assertEquals(2, s.agentCounts.working());
+        assertEquals(1, s.agentCounts.waiting());
+        assertEquals(1, s.agentCounts.idle());
+        assertTrue(s.hasWaiting());
+        assertTrue(s.waitingSignature().startsWith("live:1:00c0ffee00c0ffee:"));
+
+        JSONObject root = new JSONObject(FEED);
+        root.getJSONObject("agents").put("stale", true);
+        UsageSnapshot stale = UsageSnapshot.parse(root.toString());
+        assertFalse(stale.hasWaiting());
+        assertEquals("stale", stale.waitingSignature());
+    }
+
+    @Test
+    public void nobodyWaitingHasNoKey() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        JSONObject agents = root.getJSONObject("agents");
+        agents.put("possibly_waiting", 0);
+        agents.put("waiting_key", JSONObject.NULL);
+        UsageSnapshot s = UsageSnapshot.parse(root.toString());
+        assertFalse(s.hasWaiting());
+        assertEquals("0", s.waitingSignature());
+    }
+
+    @Test
+    public void aFeedWithoutAgentsStillReadsUsage() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        root.put("agents", JSONObject.NULL);
+        root.remove("rev");
+        UsageSnapshot s = UsageSnapshot.parse(root.toString());
+        assertEquals(3, s.providers.size());
+        assertTrue(s.agents.isEmpty());
+        assertEquals(-1, s.rev);
+        assertFalse(s.hasWaiting());
+    }
+
+    @Test
+    public void rejectsAnotherFormatVersion() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        root.put("version", 2);
+        assertThrows(JSONException.class, () -> UsageSnapshot.parse(root.toString()));
+    }
+
+    @Test
+    public void smallClockDriftIsNotAChange() throws JSONException {
+        long now = 1764600000L;
+        UsageSnapshot before = UsageSnapshot.parse(FEED);
+        assertTrue(before.usageChangedFrom(null, now));
+        assertFalse(UsageSnapshot.parse(FEED).usageChangedFrom(before, now));
+
+        JSONObject root = new JSONObject(FEED);
+        JSONObject codexShort = root.getJSONArray("usage").getJSONObject(0).getJSONObject("short");
+        codexShort.put("reset_at", 1764604620.0 + 120);
+        assertFalse("a reset two minutes later", UsageSnapshot.parse(root.toString()).usageChangedFrom(before, now));
+        codexShort.put("used_percent", 27);
+        assertTrue("a percent", UsageSnapshot.parse(root.toString()).usageChangedFrom(before, now));
+    }
+
+    @Test
+    public void watchSignatureIgnoresOrderButNotTheFork() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        JSONObject root = new JSONObject(FEED);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        var first = sessions.getJSONObject(0);
+        sessions.put(0, sessions.getJSONObject(1));
+        sessions.put(1, first);
+        assertEquals(s.watchAgentsSignature(), UsageSnapshot.parse(root.toString()).watchAgentsSignature());
+
+        sessions.getJSONObject(2).put("orchestrator", false);
+        assertNotEquals(s.watchAgentsSignature(), UsageSnapshot.parse(root.toString()).watchAgentsSignature());
+    }
+
+    @Test
+    public void sampleDataShowsEveryProviderAndAnOrchestrator() {
+        UsageSnapshot s = UsageSnapshot.sample();
+        assertEquals(3, s.providers.size());
+        assertTrue(s.agents.stream().anyMatch(Agent::orchestrator));
+    }
+}

@@ -22,4 +22,6 @@ android {
 
 dependencies {
     api(libs.play.services.wearable)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

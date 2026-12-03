@@ -9,14 +9,18 @@ The widget defaults to a five-column by four-row footprint, with a four-row
 minimum on the S26 Ultra's home-screen grid. Resize it taller for more agent
 rows, or open the app for the full list.
 
-Each provider takes one row: its logo, with any saved resets beneath it, then
-the 5-hour and weekly quotas side by side, each with its reset time and bar.
+`"5h"` and `"7d"` label the quota columns once at the top. Each provider takes one row:
+its logo, with any saved-reset count in a small green disc at the logo's top right and
+the next expiry centred beneath, then the 5-hour and weekly quotas side by side, each with
+its reset time and bar. The app—and a widget with vertical room left after its agent
+rows—uses taller provider rows, and Android 12+ widgets lay out per launcher-reported size.
 
 Agent rows show the tool's logo, the session title or project name, the time
 in the current state, and a status dot at the right edge that pulses while the
 session is working or possibly waiting. When the context window is known, a
 context-fill bar appears; it and the model text take the vendor's colour.
-Sessions get a second line with the model and effort while they fit. With more
+Sessions get a second line with the model and effort while they fit ("Opus 5.5 • high";
+Antigravity's orchestrator mode adds a fork after the model: "4 Neon ⑂ • high"). With more
 sessions, the widget switches to one-line rows so it can show more of them. The
 summary counts working, possibly waiting, and idle sessions.
 
@@ -30,7 +34,7 @@ in `~/Android/Sdk`). The modules are `:android:common`, `:android:app` and
 ```sh
 cd pixel-watch
 mise exec -- ./gradlew :android:app:assembleDebug :android:wear:assembleDebug \
-    :android:app:lintDebug :android:wear:lintDebug
+    :android:app:lintDebug :android:wear:lintDebug :android:common:testDebugUnitTest
 scripts/watch install android/wear   # build and install the watch app
 ```
 
@@ -104,16 +108,22 @@ for polling intervals under 15 minutes. An exact alarm schedules each poll when
 available. A background job provides a fallback if Android declines a service
 start. Opening the app can resume the faster cadence.
 
-The phone settings also offer **Desktop push trial**. With it enabled, the
-phone holds a desktop request for up to 15 minutes and the desktop releases it
-when agent state changes warrant an update. The saved interval remains the
-polling fallback. Older desktop builds automatically use that interval. Watch
-refresh requests still work on demand. Background delivery in Doze and battery
-savings are pending device measurement. [Trial and test plan](../docs/PLAN-push.md)
+**Desktop push** is on by default. The phone holds one desktop request for up to
+15 minutes and the desktop releases it when agent state changes warrant an update,
+instead of the phone polling every minute. The saved interval remains the polling
+fallback: turn the switch off to poll, and older desktop builds poll automatically.
+Watch refresh requests still work on demand. Doze delivery and the battery saving
+still need a day's measurement on the devices. [Push plan](../docs/PLAN-push.md)
+
+While polling, a desktop that can't be reached slows the polls down: after two
+failures in a row the phone waits 2, then 5, then 15 minutes. A network change,
+the screen turning on, or a look at the watch still tries at once, and the first
+success restores the chosen interval. The phone builds its TLS setup for the
+paired desktop once and reuses it, so later requests resume the TLS session.
 
 The service uses one silent status notification when notifications are allowed.
 On Android 13 and later, it can also run with notifications off and appears
-under **Active apps**. The notification has a shortcut to switch to 15 minutes.
+under **Active apps**. The notification's shortcut switches to polling every 15 minutes.
 
 ### Event log
 
@@ -148,9 +158,10 @@ The watch app also provides two short-text complications for any watch face:
 **Turzx waiting agent** shows "Codex waiting" (or "2 waiting") only while an agent
 appears to be stopped on a prompt, and **Turzx agents** also shows "N working".
 Both are empty when there's nothing to say or the reading is stale, and tapping
-either asks for a fresh reading. A wait stays on the face for a minute after the
-last reading that showed it, so a short one isn't missed. "Waiting" is the desktop's heuristic
-(`possibly_waiting`), not a certainty.
+either asks for a fresh reading. Waiting complication data carries a bounded validity
+window (25 minutes in push mode, renewed on each 15-minute hold) and clears immediately
+when a fresh reading shows no waiting agent or goes stale. "Waiting" is the desktop's
+heuristic (`possibly_waiting`), not a certainty.
 
 The watch doesn't talk to the desktop. Turzx Usage on the paired phone relays
 its cached snapshot through the Wear OS Data Layer, so the watch needs neither

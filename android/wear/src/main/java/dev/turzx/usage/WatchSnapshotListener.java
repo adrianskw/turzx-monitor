@@ -39,10 +39,10 @@ public final class WatchSnapshotListener extends WearableListenerService {
             }
         }
         if (usageDirty) {
-            TileService.getUpdater(this).requestUpdate(UsageTile.class);
+            TileService.getUpdater(getApplicationContext()).requestUpdate(UsageTile.class);
         }
         if (agentsDirty) {
-            TileService.getUpdater(this).requestUpdate(AgentsTile.class);
+            TileService.getUpdater(getApplicationContext()).requestUpdate(AgentsTile.class);
             AgentComplication.updateAll(this);
         }
     }

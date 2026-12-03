@@ -168,7 +168,17 @@ public final class WatchActivity extends Activity {
             }
             card.addView(detail);
 
-            var model = label(WatchText.model(this, agent), 14, WatchText.vendorInk(this, agent.toolLabel()), false);
+            int ink = WatchText.vendorInk(this, agent.toolLabel());
+            var model = label(WatchText.model(this, agent), 14, ink, false);
+            if (!agent.model().isEmpty()) {
+                // "4 Neon", the orchestrator fork, then " · high"
+                var line = new android.text.SpannableStringBuilder(model.getText());
+                if (agent.orchestrator()) {
+                    line.append(fork(model, ink));
+                }
+                model.setText(line.append(agent.effortTail(this, UsageSnapshot.Agent.WATCH_DOT_SCALE, false)));
+                model.setContentDescription(agent.modelDescription(this));
+            }
             model.setSingleLine(true);
             model.setEllipsize(TextUtils.TruncateAt.END);
             model.setPadding(dp(28), dp(2), 0, 0);
@@ -220,6 +230,20 @@ public final class WatchActivity extends Activity {
         background.setColor(getColor(color));
         background.setCornerRadius(dp(radius));
         return background;
+    }
+
+    /** The orchestrator fork for after the label's text, as tall as its capitals. */
+    private CharSequence fork(TextView label, int color) {
+        var fork = getDrawable(R.drawable.ic_fork).mutate();
+        fork.setTint(color);
+        var caps = new android.graphics.Rect();
+        label.getPaint().getTextBounds("H", 0, 1, caps);
+        int height = caps.height();
+        fork.setBounds(0, 0, Math.round(height * 750f / 876f), height);
+        var text = new android.text.SpannableString("\u2005\uFFFC");
+        text.setSpan(new android.text.style.ImageSpan(fork, android.text.style.DynamicDrawableSpan.ALIGN_BASELINE),
+                1, 2, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
     }
 
     private TextView label(String value, int size, int color, boolean bold) {

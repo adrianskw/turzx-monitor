@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- usage_quota_tall.xml is this layout with the _tall dimensions; keep them in step. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/quota_row"
     android:layout_width="match_parent"
@@ -8,7 +9,7 @@
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="26dp"
+        android:layout_height="@dimen/quota_figure_line"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -18,7 +19,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:importantForAccessibility="no"
-            android:textSize="19sp" />
+            android:textSize="@dimen/quota_percent_text" />
 
         <TextView
             android:id="@+id/quota_timer"
@@ -29,18 +30,18 @@
             android:layout_weight="1"
             android:gravity="end"
             android:importantForAccessibility="no"
-            android:textSize="15sp" />
+            android:textSize="@dimen/quota_timer_text" />
     </LinearLayout>
 
     <ProgressBar
         android:id="@+id/quota_bar"
         style="?android:attr/progressBarStyleHorizontal"
         android:layout_width="match_parent"
-        android:layout_height="10dp"
-        android:layout_marginTop="3dp"
+        android:layout_height="@dimen/quota_bar_height"
+        android:layout_marginTop="@dimen/quota_bar_gap"
         android:importantForAccessibility="no"
         android:indeterminate="false"
-        android:maxHeight="10dp"
+        android:maxHeight="@dimen/quota_bar_height"
         android:minHeight="0dp"
         android:minWidth="0dp"
         android:mirrorForRtl="false"

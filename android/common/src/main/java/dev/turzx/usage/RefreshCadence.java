@@ -24,6 +24,16 @@ final class RefreshCadence {
         return interval + Math.max(2 * MINUTE_MILLIS, interval * 2 / 3);
     }
 
+    /**
+     * The least wait before the next poll after {@code failures} failed fetches in a row: polling
+     * keeps its cadence through one failure, then slows to 2, 5 and 15 minutes while the desktop
+     * stays unreachable. A network change, the screen turning on or a look at the watch still
+     * tries at once, and the first success restores the cadence.
+     */
+    static long retryAfter(int failures) {
+        return failures < 2 ? 0 : failures == 2 ? 2 * MINUTE_MILLIS : failures == 3 ? 5 * MINUTE_MILLIS : SLOW_MILLIS;
+    }
+
     static boolean isStep(long interval) {
         for (int minutes : STEPS_MINUTES) {
             if (interval == minutes * MINUTE_MILLIS) {

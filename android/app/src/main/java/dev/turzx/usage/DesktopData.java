@@ -58,6 +58,16 @@ final class DesktopData {
     private static long publishSequence;
     private static long confirmedPublishSequence;
     private static PendingWatch pendingWatch;
+    /** Failed polls in a row; slows polling while the desktop can't be reached. */
+    private static int pollFailures;
+    /**
+     * The TLS setup for the paired desktop's certificate, built once and reused. Reusing it also
+     * keeps its session cache, so later connections resume the TLS session instead of repeating
+     * the full handshake.
+     */
+    private static volatile TrustedDesktop trusted;
+
+    private record TrustedDesktop(String certificate, SSLSocketFactory factory) {}
 
     private record PendingWatch(String state, boolean failed, UsageSnapshot snapshot) {}
     private static volatile boolean pushUnsupported;
@@ -118,7 +128,9 @@ final class DesktopData {
     }
 
     static boolean isPushPreferred(Context context) {
-        return context.getSharedPreferences("refresh", Context.MODE_PRIVATE).getBoolean(PUSH_PREF, false);
+        // On unless turned off: one held connection replaces a poll every minute. Polling remains
+        // the fallback for a desktop without push and for "Slow down" in the notification.
+        return context.getSharedPreferences("refresh", Context.MODE_PRIVATE).getBoolean(PUSH_PREF, true);
     }
 
     static long currentGeneration() {
@@ -138,6 +150,7 @@ final class DesktopData {
                 lastSuccessMono = -1;
                 lastAcceptedRequest = -1;
                 pendingWatch = null;
+                pollFailures = 0;
                 pushUnsupported = false;
                 store.edit().clear().putString(PAIRING, pairing).apply();
             }
@@ -152,7 +165,9 @@ final class DesktopData {
             lastSuccessMono = -1;
             lastAcceptedRequest = -1;
             pendingWatch = null;
+            pollFailures = 0;
             pushUnsupported = false;
+            trusted = null;
             store(context).edit().clear().apply();
         }
         publishWatch(context, false, false);
@@ -183,6 +198,13 @@ final class DesktopData {
         long age = System.currentTimeMillis() - reading.updatedAt();
         return !reading.stale() && reading.updatedAt() > 0 && age >= 0
                 ? Math.max(0, RefreshCadence.ON_LOOK_FRESH_MILLIS - age) : 0;
+    }
+
+    /** The least wait before the next background poll, longer while fetches keep failing. */
+    static long retryDelay() {
+        synchronized (STORE_LOCK) {
+            return RefreshCadence.retryAfter(pollFailures);
+        }
     }
 
     /** Whether this process tried the desktop within the last {@code millis}. */
@@ -241,6 +263,12 @@ final class DesktopData {
         try {
             body = fetch(parse(pairing, "/v1/snapshot"), 3500);
             snapshot = UsageSnapshot.parse(body);
+            synchronized (STORE_LOCK) {
+                // Any answer ends the backoff, even one older than the cached reading.
+                if (generation == pairingGeneration) {
+                    pollFailures = 0;
+                }
+            }
             EventLog.log(context, "phone", "fetch.ok", "source", source, "manual", manual,
                     "ms", SystemClock.elapsedRealtime() - started, "bytes", body.length(),
                     "epoch", snapshot.epoch, "rev", snapshot.rev,
@@ -248,8 +276,15 @@ final class DesktopData {
                     "agents_lag_ms", snapshot.agentObservedAt > 0
                             ? System.currentTimeMillis() - snapshot.agentObservedAt * 1000 : -1);
         } catch (GeneralSecurityException | IOException | IllegalArgumentException | JSONException error) {
+            int failures;
+            synchronized (STORE_LOCK) {
+                if (generation == pairingGeneration) {
+                    pollFailures++;
+                }
+                failures = pollFailures;
+            }
             EventLog.log(context, "phone", "fetch.fail", "source", source, "manual", manual,
-                    "ms", SystemClock.elapsedRealtime() - started,
+                    "ms", SystemClock.elapsedRealtime() - started, "failures", failures,
                     "error", error.getClass().getSimpleName() + ": " + error.getMessage());
             recordFailure(context, generation, started, userRequested);
             return;
@@ -551,8 +586,19 @@ final class DesktopData {
             throw new IllegalArgumentException("Invalid desktop token");
         }
         URL endpoint = new URL("https", uri.getHost(), uri.getPort(), file);
-        SSLSocketFactory factory = parts.length == 2 ? trustPairingCertificate(parts[1]) : null;
+        SSLSocketFactory factory = parts.length == 2 ? socketFactory(parts[1]) : null;
         return new Connection(endpoint, parts[0], factory);
+    }
+
+    private static SSLSocketFactory socketFactory(String certificate)
+            throws GeneralSecurityException, IOException {
+        TrustedDesktop cached = trusted;
+        if (cached != null && cached.certificate().equals(certificate)) {
+            return cached.factory();
+        }
+        SSLSocketFactory factory = trustPairingCertificate(certificate);
+        trusted = new TrustedDesktop(certificate, factory);
+        return factory;
     }
 
     private static SSLSocketFactory trustPairingCertificate(String certificate)

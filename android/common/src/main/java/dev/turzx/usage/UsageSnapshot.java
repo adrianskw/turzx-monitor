@@ -1,5 +1,12 @@
 package dev.turzx.usage;
 
+import android.content.Context;
+import android.graphics.Typeface;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
+
 import dev.turzx.usage.common.R;
 
 import org.json.JSONArray;
@@ -26,8 +33,12 @@ final class UsageSnapshot {
             return Math.max(0, Math.min(99, usedPercent));
         }
 
+        /**
+         * Whole minutes left, rounded down as on the desktop: a window reads "4h59m" and "6d23h" the
+         * moment it starts; only an unstarted one shows its full length.
+         */
         int minutesUntilReset(long now) {
-            return resetAt > 0 ? (int) Math.max(0, (resetAt - now + 59) / 60) : fixedMinutes;
+            return resetAt > 0 ? (int) Math.max(0, (resetAt - now) / 60) : fixedMinutes;
         }
     }
 
@@ -58,8 +69,43 @@ final class UsageSnapshot {
         }
     }
 
+    /**
+     * An agent session. {@code orchestrator} is Antigravity's orchestrator mode: the surfaces
+     * draw a fork (ic_fork) after the model, then the effort tail: "4 Neon ⑂ • high".
+     */
     record Agent(int toolLabel, AgentState state, long since, long contextTokens,
-                 int contextPercent, String topic, String model, String effort) {
+                 int contextPercent, String topic, String model, String effort, boolean orchestrator) {
+        /**
+         * The dot between model and effort is a bullet. The watch's font draws it large, so it is
+         * set at this size there (a scaled-up middle dot would ride high instead); the phone's
+         * font draws it small, so the app sets it bold (with its own effort_tail spacing).
+         */
+        static final float WATCH_DOT_SCALE = 0.8f;
+
+        /** " • high" after the model (and its fork), the bullet at dotScale; "" without an effort. */
+        CharSequence effortTail(Context context, float dotScale, boolean boldDot) {
+            if (model.isEmpty() || effort.isEmpty()) {
+                return "";
+            }
+            var tail = new SpannableString(context.getString(R.string.effort_tail, effort));
+            int dot = tail.toString().indexOf('•');
+            if (dot >= 0 && dotScale != 1f) {
+                tail.setSpan(new RelativeSizeSpan(dotScale), dot, dot + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (dot >= 0 && boldDot) {
+                tail.setSpan(new StyleSpan(Typeface.BOLD), dot, dot + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            return tail;
+        }
+
+        /** The model line as TalkBack should say it: "4 Neon orchestrator, high", "Opus 5.5, high". */
+        String modelDescription(Context context) {
+            String line = orchestrator && !model.isEmpty()
+                    ? context.getString(R.string.model_orchestrator_description, model) : model;
+            return model.isEmpty() || effort.isEmpty() ? line
+                    : context.getString(R.string.model_effort_description, line, effort);
+        }
+
         long elapsedMinutes(long now) {
             return Math.max(0, now - since) / 60;
         }
@@ -98,7 +144,7 @@ final class UsageSnapshot {
                 new Provider(R.string.claude, R.color.claude,
                         new Quota(R.string.short_window, 43, 162, 0, 46),
                         new Quota(R.string.weekly_window, 31, 6_120, 0, 41),
-                        null, 0, 0, false),
+                        null, 1, t + 18 * 3_600, false),
                 new Provider(R.string.codex, R.color.codex,
                         new Quota(R.string.short_window, 26, 77, 0, 75),
                         new Quota(R.string.weekly_window, 54, 3_600, 0, 49),
@@ -109,8 +155,10 @@ final class UsageSnapshot {
                         null, 0, 0, false)
         ), Arrays.asList(
                 new Agent(R.string.codex, AgentState.WORKING, t - 240, 84_000,
-                        38, "Dashboard layout", "", "")
-        ), 1, t, false, new AgentCounts(1, 0, 0));
+                        38, "Dashboard layout", "6.2 Astra", "xhigh", false),
+                new Agent(R.string.antigravity, AgentState.IDLE, t - 1_500, 52_000,
+                        26, "Release notes", "4 Neon", "high", true)
+        ), 2, t, false, new AgentCounts(1, 0, 1));
     }
 
     static UsageSnapshot parse(String json) throws JSONException {
@@ -150,13 +198,16 @@ final class UsageSnapshot {
                     Math.max(-1, Math.min(100, session.optInt("context_percent", -1))),
                     session.isNull("topic") ? "" : session.optString("topic"),
                     modelLabel(session.isNull("model") ? "" : session.optString("model")),
-                    session.isNull("effort") ? "" : session.optString("effort")));
+                    session.isNull("effort") ? "" : session.optString("effort"),
+                    session.optBoolean("orchestrator")));
         }
         AgentCounts summary = new AgentCounts(
                 activity.optInt("working", counts[AgentState.WORKING.ordinal()]),
                 activity.optInt("possibly_waiting", counts[AgentState.WAITING.ordinal()]),
                 activity.optInt("idle", counts[AgentState.IDLE.ordinal()]));
-        return new UsageSnapshot(epoch, rev, sample, activity.optString("waiting_key", ""),
+        // The key is null when nothing waits; Android's optString would read that as "null".
+        String waitingKey = activity.isNull("waiting_key") ? "" : activity.optString("waiting_key", "");
+        return new UsageSnapshot(epoch, rev, sample, waitingKey,
                 providers, agents, activity.getInt("session_count"),
                 activity.optLong("observed_at"), activity.optBoolean("stale"), summary);
     }
@@ -209,7 +260,7 @@ final class UsageSnapshot {
     String watchAgentsSignature() {
         List<String> rows = new ArrayList<>(agents.size());
         for (Agent a : agents) {
-            rows.add(a.state().ordinal() + "|" + a.toolLabel() + "|" + a.topic() + "|" + a.model() + "|" + a.effort());
+            rows.add(a.state().ordinal() + "|" + a.toolLabel() + "|" + a.topic() + "|" + a.model() + "|" + a.effort() + "|" + a.orchestrator());
         }
         rows.sort(String::compareTo);
         return (agentsStale ? "stale" : "live") + ":" + agentCount + ":"
@@ -232,12 +283,13 @@ final class UsageSnapshot {
     }
 
     private static String modelLabel(String model) {
-        if (model.startsWith("gpt-")) {
-            return "GPT-" + model.substring(4);
-        }
-        if (model.startsWith("gemini-")) { // "gemini-3.8-flash" -> "Gemini 3.8 Flash"
+        // Models go by version and name, without the vendor, as Claude's do: "gpt-6.2-astra" ->
+        // "6.2 Astra", "gemini-4-hydrogen" -> "4 Hydrogen". Antigravity's orchestrator mode arrives
+        // as its planner ("gemini-4-neon") with "orchestrator": true beside the effort.
+        boolean vendor = model.startsWith("gpt-") || model.startsWith("gemini-");
+        if (vendor) {
             var label = new StringBuilder();
-            for (String word : model.split("-")) {
+            for (String word : model.substring(model.indexOf('-') + 1).split("-")) {
                 if (!word.isEmpty()) {
                     label.append(label.length() == 0 ? "" : " ")
                             .append(word.substring(0, 1).toUpperCase(Locale.ROOT)).append(word.substring(1));

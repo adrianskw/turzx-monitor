@@ -82,13 +82,9 @@ final class WatchText {
         return Color.rgb(r, g, b);
     }
 
-    /** "Opus 5.5 · high", or the tool name when the model is unknown. */
+    /** "Opus 5.5", or the tool name if unknown; the fork and effort tail are drawn after it. */
     static String model(Context context, UsageSnapshot.Agent agent) {
-        if (agent.model().isEmpty()) {
-            return context.getString(agent.toolLabel());
-        }
-        return agent.effort().isEmpty() ? agent.model()
-                : context.getString(dev.turzx.usage.wear.R.string.watch_agent_meta, agent.model(), agent.effort());
+        return agent.model().isEmpty() ? context.getString(agent.toolLabel()) : agent.model();
     }
 
     private WatchText() {}

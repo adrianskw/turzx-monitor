@@ -43,6 +43,35 @@
             android:visibility="gone" />
     </LinearLayout>
 
+    <!-- Window labels once, over the quota columns of every provider row. -->
+    <LinearLayout
+        android:id="@+id/usage_columns"
+        android:layout_width="match_parent"
+        android:layout_height="@dimen/usage_columns_height"
+        android:gravity="center_vertical"
+        android:importantForAccessibility="no"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <TextView
+            style="@style/PanelMeta"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/usage_columns_inset"
+            android:layout_marginEnd="@dimen/quota_pair_gap"
+            android:layout_weight="1"
+            android:text="@string/short_window"
+            android:textSize="15sp" />
+
+        <TextView
+            style="@style/PanelMeta"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/weekly_window"
+            android:textSize="15sp" />
+    </LinearLayout>
+
     <LinearLayout
         android:id="@+id/provider_list"
         android:layout_width="match_parent"

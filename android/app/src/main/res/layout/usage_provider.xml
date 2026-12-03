@@ -8,44 +8,59 @@
     android:gravity="center_vertical"
     android:orientation="horizontal">
 
+    <!-- The icon sits level with the percentages and the next saved-reset expiry level with the
+         bars (provider_block_top matches where the centred quota block starts); the saved-reset
+         count sits on the icon's upper right, as on the watch. usage_provider_tall.xml is this
+         layout with the _tall dimensions; keep them in step. -->
     <LinearLayout
         android:layout_width="@dimen/provider_icon_column"
         android:layout_height="match_parent"
         android:layout_marginEnd="@dimen/quota_pair_gap"
-        android:gravity="center"
-        android:orientation="vertical">
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingTop="@dimen/provider_block_top">
 
-        <ImageView
-            android:id="@+id/provider_icon"
-            android:contentDescription="@null"
-            android:layout_width="@dimen/provider_icon_size"
-            android:layout_height="@dimen/provider_icon_size"
-            android:scaleType="fitCenter" />
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/quota_figure_line">
 
-        <LinearLayout
-            android:id="@+id/reset_credits"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="3dp"
-            android:gravity="center_vertical"
-            android:importantForAccessibility="yes"
-            android:orientation="horizontal"
-            android:visibility="gone">
+            <ImageView
+                android:id="@+id/provider_icon"
+                android:contentDescription="@null"
+                android:layout_width="@dimen/provider_icon_size"
+                android:layout_height="@dimen/provider_icon_size"
+                android:layout_gravity="center"
+                android:scaleType="fitCenter" />
 
             <TextView
-                android:id="@+id/credit_expiry"
-                style="@style/PanelMono"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="1dp"
-                android:importantForAccessibility="no"
-                android:textColor="@color/credit"
-                android:textSize="13sp" />
+                android:id="@+id/credit_count"
+                android:layout_width="@dimen/credit_badge_size"
+                android:layout_height="@dimen/credit_badge_size"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginTop="@dimen/credit_badge_top"
+                android:layout_marginStart="@dimen/credit_badge_offset"
+                android:background="@drawable/credit_badge"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:textColor="@color/page"
+                android:textSize="@dimen/credit_badge_text"
+                android:textStyle="bold"
+                android:visibility="gone" />
+        </FrameLayout>
 
-            <include android:id="@+id/credit_one" layout="@layout/usage_credit_tick" />
-            <include android:id="@+id/credit_two" layout="@layout/usage_credit_tick" />
-            <include android:id="@+id/credit_three" layout="@layout/usage_credit_tick" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/credit_expiry"
+            style="@style/PanelMono"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/credit_expiry_height"
+            android:layout_marginTop="@dimen/credit_expiry_top"
+            android:ellipsize="none"
+            android:gravity="center"
+            android:importantForAccessibility="no"
+            android:textColor="@color/credit"
+            android:textSize="@dimen/credit_expiry_text"
+            android:visibility="gone" />
     </LinearLayout>
 
     <FrameLayout

@@ -26,6 +26,9 @@ abstract class TurzxTile extends TileService {
      * the version to the install time makes the renderer drop cached resources after an update
      * instead of drawing a blank tile.
      */
+    /** The orchestrator-mode fork drawn after an Antigravity model. */
+    static final String FORK = "fork";
+
     private String resourcesVersion() {
         try {
             return "turzx-" + getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
@@ -71,6 +74,7 @@ abstract class TurzxTile extends TileService {
                 .addIdToImageMapping("claude", image(R.drawable.logo_claude))
                 .addIdToImageMapping("codex", image(R.drawable.logo_codex))
                 .addIdToImageMapping("agy", image(R.drawable.logo_agy))
+                .addIdToImageMapping(FORK, image(R.drawable.ic_fork))
                 .build();
         return CallbackToFutureAdapter.getFuture(completer -> {
             completer.set(resources);

@@ -56,9 +56,10 @@ def provider(pid, short, weekly, resets=0, expiry_in=None):
             "saved_resets": saved, "short": short, "weekly": weekly}
 
 
-def session(tool, topic, status, since_min, model, effort):
+def session(tool, topic, status, since_min, model, effort, orchestrator=False):
     return {"tool": tool, "topic": topic, "status": status, "since": time.time() - since_min * 60,
-            "model": model, "effort": effort, "context_percent": 40, "context_tokens": 120000}
+            "model": model, "effort": effort, "orchestrator": orchestrator,
+            "context_percent": 40, "context_tokens": 120000}
 
 
 SCENARIOS = {
@@ -90,13 +91,13 @@ SCENARIOS = {
     ], [
         session("claude", "turzx-5in-display", "working", 12, "opus-5-5", "high"),
         session("codex", "pipeline-v3", "idle", 40, "gpt-6.2-astra", "xhigh"),
-        session("agy", "notes", "idle", 90, "gemini", ""),
+        session("agy", "notes", "idle", 90, "gemini-4-neon", "xhigh", True),  # widest model line
     ]),
     "agents-busy": ("AgentsTile", [], [
         session("codex", "Review the mobile sync and preferred notification settings",
                 "possibly_waiting", 5, "gpt-6.2-astra", "xhigh"),
         session("claude", "Summarize the test results and open issues", "working", 67, "opus-5-5", "high"),
-        session("agy", "Compare all the watch preview scenarios", "working", 722, "gemini-4-argon", "max"),
+        session("agy", "Compare all the watch preview scenarios", "working", 722, "gemini-4-hydrogen", "high"),
         session("codex", "Follow up on the wear app", "idle", 85, "gpt-6.2-astra", "low"),
     ]),
     "agents-one": ("AgentsTile", [], [

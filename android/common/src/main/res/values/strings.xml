@@ -16,4 +16,29 @@
     <string name="quota_reset_due">Reset due</string>
     <string name="hours_minutes">%1$dh%2$02dm</string>
     <string name="days_hours">%1$dd%2$02dh</string>
+    <!-- Saved resets: the next expiry under the provider's logo, and its spoken form. -->
+    <string name="credit_days_short">%1$dd</string>
+    <string name="credit_hours_short">%1$dh</string>
+    <string name="credit_under_hour">&lt;1h</string>
+    <plurals name="saved_resets">
+        <item quantity="one">%1$d saved reset</item>
+        <item quantity="other">%1$d saved resets</item>
+    </plurals>
+    <plurals name="credit_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <plurals name="credit_hours">
+        <item quantity="one">%1$d hour</item>
+        <item quantity="other">%1$d hours</item>
+    </plurals>
+    <string name="credit_under_hour_description">less than an hour</string>
+    <string name="reset_expiry_description">%1$s, next expires in %2$s</string>
+    <!-- After the model (and the orchestrator fork): the effort, behind a dot set closer than
+         whole spaces would. The phone app overrides it for its font (see
+         UsageSnapshot.Agent.WATCH_DOT_SCALE). -->
+    <string name="effort_tail">\u2009\u200a•\u200a\u2009%1$s</string>
+    <string name="model_effort_description">%1$s, %2$s</string>
+    <!-- Antigravity's orchestrator mode, which the screens mark with a fork. -->
+    <string name="model_orchestrator_description">%1$s orchestrator</string>
 </resources>

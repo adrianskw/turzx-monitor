@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The saved-reset count on a provider icon, ringed in the card colour to stand off the icon. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/credit" />
+    <stroke android:width="2dp" android:color="@color/card" />
+</shape>

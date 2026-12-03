@@ -21,11 +21,14 @@ import android.content.Context;
 import androidx.wear.protolayout.ActionBuilders.LoadAction;
 import androidx.wear.protolayout.DimensionBuilders.DpProp;
 import androidx.wear.protolayout.LayoutElementBuilders.Box;
+import androidx.wear.protolayout.LayoutElementBuilders.ColorFilter;
 import androidx.wear.protolayout.LayoutElementBuilders.Column;
 import androidx.wear.protolayout.LayoutElementBuilders.FontStyle;
 import androidx.wear.protolayout.LayoutElementBuilders.Image;
 import androidx.wear.protolayout.LayoutElementBuilders.LayoutElement;
 import androidx.wear.protolayout.LayoutElementBuilders.Row;
+import androidx.wear.protolayout.LayoutElementBuilders.SpanText;
+import androidx.wear.protolayout.LayoutElementBuilders.Spannable;
 import androidx.wear.protolayout.LayoutElementBuilders.Spacer;
 import androidx.wear.protolayout.LayoutElementBuilders.Text;
 import androidx.wear.protolayout.ModifiersBuilders.Background;
@@ -53,14 +56,15 @@ final class WatchTileLayout {
     private static final int TOP_CLEARANCE = 28;
     private static final int BOTTOM_CLEARANCE = 50;
     private static final int LOGO_COLUMN = 27;
-    private static final int CREDIT_GAP = 6;
     private static final int CELL_GAP = 8;
     private static final int CELL_WIDTH = 78;
     private static final int ROW_WIDTH = LOGO_COLUMN + 2 * CELL_WIDTH + CELL_GAP;
-    private static final int CREDIT_REACH = 13;
     private static final int HEADER_HEIGHT = 17;
     private static final int HEADER_GAP = 4;
     private static final int HEADER_SP = 14;
+    /** The orchestrator fork: the 13 sp model text's cap height, lifted by its descent. */
+    private static final float FORK_HEIGHT = 9.2f;
+    private static final float FORK_LIFT = 3.4f;
     private static final int FIGURE_LINE = 24;
     private static final int CREDIT_LINE = 12;
     private static final int ROW_HEIGHT = FIGURE_LINE + CREDIT_LINE;
@@ -71,8 +75,17 @@ final class WatchTileLayout {
     private static final int STATUS_HEIGHT = 16;
     private static final int FIGURE_SP = 19;
     private static final int RESET_LIFT = 4;
-    private static final int SAVED_RESET_SP = 12;
+    private static final int SAVED_RESET_SP = 13;
+    private static final int LOGO = 22;
+    private static final int COUNT = 14;
+    private static final int COUNT_RING = 2;
+    private static final int COUNT_SP = 10;
     private static final int BAR_HEIGHT = 8;
+    // The expiry's line box (13 sp) is taller than the 12 dp bar line, which clipped its digits, so
+    // it sits at the bottom of the logo column, which spans both lines. Its digits ride high there,
+    // so the provider block runs this much into the gap below it to centre them on the bars.
+    private static final float EXPIRY_DROP = 1.5f;
+    private static final float USAGE_ROW = ROW_HEIGHT + EXPIRY_DROP;
     private static final int BADGE = 24;
     private final Context context;
     private final int maxAgentRows;
@@ -117,8 +130,8 @@ final class WatchTileLayout {
     }
 
     /**
-     * Each provider is two lines: the logo level with the percentages, then the saved-reset credits
-     * (Claude and Codex; Antigravity has none) level with the bars. Reset times end flush with
+     * Each provider is two lines: the logo level with the percentages, then the next saved-reset
+     * expiry (Claude and Codex; Antigravity has none) level with the bars. Reset times end flush with
      * their bar and sit slightly higher to leave a clearer gap.
      * Shorter bar lines make room for distinct gaps between providers and above the footer.
      */
@@ -129,8 +142,6 @@ final class WatchTileLayout {
                     dev.turzx.usage.wear.R.string.watch_no_usage);
             return;
         }
-        // Wider than the rows so a credit line can reach left; every row stays centred.
-        content.setWidth(scaledDp(ROW_WIDTH + 2 * CREDIT_REACH));
         boolean argonOnly = providers.stream().allMatch(p -> p.shortWindow() == null && p.argon() != null);
         // Column labels once, instead of on every row.
         addHeader(content, headerRow(LOGO_COLUMN)
@@ -139,14 +150,15 @@ final class WatchTileLayout {
                 .addContent(cellLabel(R.string.weekly_window)).build());
         for (int i = 0; i < providers.size(); i++) {
             if (i > 0) {
-                content.addContent(space(0, ROW_GAP));
+                content.addContent(space(0, ROW_GAP - EXPIRY_DROP));
             }
             addUsageRows(content, providers.get(i), reading.stale());
         }
         String status = providers.stream().anyMatch(Provider::stale) && !reading.stale()
                 ? context.getString(dev.turzx.usage.wear.R.string.watch_quota_stale) : WatchText.status(context, reading);
-        reserveFooterSpace(content, providers.size());
-        addStatus(content, status);
+        // With every row full, the overhang comes out of the gap above the status line instead.
+        float excess = reserveFooterSpace(content, providers.size(), EXPIRY_DROP);
+        addStatus(content, status, STATUS_GAP - excess);
     }
 
     private Box cellLabel(int label) {
@@ -159,46 +171,59 @@ final class WatchTileLayout {
         int color = provider.stale() || cached ? R.color.agent_idle : provider.color();
         Quota first = provider.shortWindow() == null ? provider.argon() : provider.shortWindow();
         Quota weekly = provider.weeklyWindow();
-        content.addContent(new Row.Builder().setWidth(scaledDp(ROW_WIDTH)).setHeight(scaledDp(FIGURE_LINE))
-                .setVerticalAlignment(VERTICAL_ALIGN_CENTER)
-                .addContent(new Box.Builder().setWidth(scaledDp(LOGO_COLUMN)).setHorizontalAlignment(HORIZONTAL_ALIGN_START)
-                        .addContent(logo(provider.name(), 22)).build())
-                .addContent(figures(first)).addContent(space(CELL_GAP, 0)).addContent(figures(weekly))
-                .build());
-
-        // Up to three ticks, then the expiry, right-aligned as one group so it ends just short of
-        // the bar whatever the count. It reaches left into the curve (CREDIT_REACH), so the logo
-        // column stays narrow and the bars long. The widest case, three ticks and "99d", keeps
-        // its ink within 114 dp of the centre (scripts/tile_preview.py); the last hour reads "<1h" because "59m"
-        // is 4 dp wider. The ticks and bars are about the height of a digit.
-        var credits = new Row.Builder().setVerticalAlignment(VERTICAL_ALIGN_CENTER);
-        long expiry = provider.nextExpiryAt() - now;
-        if (provider.savedResets() > 0 && (provider.nextExpiryAt() == 0 || expiry > 0)) {
-            for (int i = 0; i < Math.min(3, provider.savedResets()); i++) {
-                if (i > 0) {
-                    credits.addContent(space(1, 0));
-                }
-                credits.addContent(pill(2, 10, R.color.credit));
-            }
-            if (expiry > 0) {
-                // Whole days, then hours (amber) in the last day, then "<1h".
-                long span = expiry >= 86_400 ? 86_400 : 3_600;
-                int count = (int) Math.min(99, Math.max(1, (expiry + span - 1) / span));
-                String left = expiry < 3_600 ? context.getString(dev.turzx.usage.wear.R.string.watch_under_hour)
-                        : context.getString(span == 86_400 ? dev.turzx.usage.wear.R.string.watch_crd_days
-                                : dev.turzx.usage.wear.R.string.watch_hours, count);
-                credits.addContent(space(1, 0)).addContent(text(left, SAVED_RESET_SP,
-                        expiry <= 86_400 ? R.color.agent_waiting : R.color.credit, false, true, 1));
-            }
+        // Saved resets (Claude and Codex) show as a count on the logo, with the next expiry centred
+        // under it, level with the bars, as on the phone (ResetCredits).
+        boolean credits = ResetCredits.shown(provider, now);
+        // The logo column spans both lines as two layers, the logo level with the percentages and
+        // the expiry at the bottom, so the expiry isn't clipped to the bar line's 12 dp.
+        var logoColumn = new Box.Builder().setWidth(scaledDp(LOGO_COLUMN)).setHeight(scaledDp(USAGE_ROW))
+                .setHorizontalAlignment(HORIZONTAL_ALIGN_START).setVerticalAlignment(VERTICAL_ALIGN_TOP)
+                .addContent(new Box.Builder().setHeight(scaledDp(FIGURE_LINE)).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+                        .addContent(credits ? creditBadge(provider) : logo(provider.name(), LOGO)).build());
+        String expiry = credits ? ResetCredits.expiry(context, provider, now) : null;
+        if (expiry != null) {
+            logoColumn.addContent(new Box.Builder().setWidth(scaledDp(LOGO + 2)).setHeight(expand())
+                    .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER).setVerticalAlignment(VERTICAL_ALIGN_BOTTOM)
+                    .addContent(text(expiry, SAVED_RESET_SP,
+                            ResetCredits.soon(provider, now) ? R.color.agent_waiting : R.color.credit, false, true, 1))
+                    .build());
         }
-        // A fixed height keeps rows without credits the same pitch as rows with them.
-        content.addContent(new Row.Builder().setWidth(scaledDp(ROW_WIDTH + 2 * CREDIT_REACH)).setHeight(scaledDp(CREDIT_LINE))
-                .setVerticalAlignment(VERTICAL_ALIGN_CENTER)
-                .addContent(new Box.Builder().setWidth(scaledDp(CREDIT_REACH + LOGO_COLUMN - CREDIT_GAP))
-                        .setHorizontalAlignment(HORIZONTAL_ALIGN_END).addContent(credits.build()).build())
-                .addContent(space(CREDIT_GAP, 0))
-                .addContent(quotaBar(first, color)).addContent(space(CELL_GAP, 0))
-                .addContent(quotaBar(weekly, color)).addContent(space(CREDIT_REACH, 0)).build());
+        var grid = new Column.Builder()
+                .addContent(new Row.Builder().setHeight(scaledDp(FIGURE_LINE)).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+                        .addContent(figures(first)).addContent(space(CELL_GAP, 0)).addContent(figures(weekly)).build())
+                .addContent(new Row.Builder().setHeight(scaledDp(CREDIT_LINE)).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+                        .addContent(quotaBar(first, color)).addContent(space(CELL_GAP, 0))
+                        .addContent(quotaBar(weekly, color)).build());
+        content.addContent(new Row.Builder().setWidth(scaledDp(ROW_WIDTH)).setHeight(scaledDp(USAGE_ROW))
+                .setVerticalAlignment(VERTICAL_ALIGN_TOP)
+                .addContent(logoColumn.build()).addContent(grid.build()).build());
+    }
+
+    private Box quotaBar(Quota quota, int color) {
+        return quota == null ? bar(CELL_WIDTH, BAR_HEIGHT, 0, color, -1)
+                : bar(CELL_WIDTH, BAR_HEIGHT, quota.usedPercent(), color, quota.pacePercent());
+    }
+
+    /** The logo with the saved-reset count on its upper right, ringed in the page colour. */
+    private Box creditBadge(Provider provider) {
+        var count = new Box.Builder().setWidth(scaledDp(COUNT)).setHeight(scaledDp(COUNT))
+                .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+                .setModifiers(new Modifiers.Builder().setBackground(background(R.color.credit, COUNT / 2 + 1))
+                        .setBorder(new Border.Builder().setWidth(scaledDp(COUNT_RING))
+                                .setColor(argb(context.getColor(dev.turzx.usage.wear.R.color.page))).build())
+                        .build())
+                .addContent(text(ResetCredits.count(provider), COUNT_SP, dev.turzx.usage.wear.R.color.page,
+                        true, false, 1));
+        return new Box.Builder().setWidth(scaledDp(LOGO_COLUMN - 1)).setHeight(scaledDp(FIGURE_LINE))
+                .addContent(new Box.Builder().setWidth(expand()).setHeight(expand())
+                        .setHorizontalAlignment(HORIZONTAL_ALIGN_START).setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+                        .addContent(logo(provider.name(), LOGO)).build())
+                .addContent(new Box.Builder().setWidth(expand()).setHeight(expand())
+                        .setHorizontalAlignment(HORIZONTAL_ALIGN_END).setVerticalAlignment(VERTICAL_ALIGN_TOP)
+                        .setModifiers(new Modifiers.Builder().setSemantics(new Semantics.Builder()
+                                .setContentDescription(ResetCredits.describe(context, provider, now)).build()).build())
+                        .addContent(count.build()).build())
+                .build();
     }
 
     /** "48%" at the start and the reset time at the end, flush with the bar's right edge. */
@@ -218,11 +243,6 @@ final class WatchTileLayout {
                     .build());
         }
         return line.build();
-    }
-
-    private Box quotaBar(Quota quota, int color) {
-        return quota == null ? bar(CELL_WIDTH, BAR_HEIGHT, 0, color, -1)
-                : bar(CELL_WIDTH, BAR_HEIGHT, quota.usedPercent(), color, quota.pacePercent());
     }
 
     private void addAgents(Column.Builder content, WatchStore.Reading reading) {
@@ -283,14 +303,27 @@ final class WatchTileLayout {
     }
 
     private void reserveFooterSpace(Column.Builder content, int visibleRows) {
-        int usedHeight = visibleRows == 0 ? 0 : visibleRows * ROW_HEIGHT + (visibleRows - 1) * ROW_GAP;
+        reserveFooterSpace(content, visibleRows, 0);
+    }
+
+    /**
+     * {@code overhang}: how far the last row runs past the row grid. Returns how far the rows run
+     * past the body.
+     */
+    private float reserveFooterSpace(Column.Builder content, int visibleRows, float overhang) {
+        float usedHeight = visibleRows == 0 ? 0 : visibleRows * ROW_HEIGHT + (visibleRows - 1) * ROW_GAP + overhang;
         if (usedHeight < BODY_HEIGHT) {
             content.addContent(space(0, BODY_HEIGHT - usedHeight));
         }
+        return Math.max(0, usedHeight - BODY_HEIGHT);
     }
 
     private void addStatus(Column.Builder content, String status) {
-        content.addContent(space(0, STATUS_GAP));
+        addStatus(content, status, STATUS_GAP);
+    }
+
+    private void addStatus(Column.Builder content, String status, float gap) {
+        content.addContent(space(0, gap));
         content.addContent(band(text(status, 13, R.color.text_secondary, false, false, 1), STATUS_HEIGHT));
     }
 
@@ -323,11 +356,31 @@ final class WatchTileLayout {
     /** The topic and model share a left edge, with elapsed time right-aligned like the quota resets. */
     private Row agentRow(Agent agent, boolean stale, long observedAt) {
         int textWidth = ROW_WIDTH - LOGO_COLUMN;
-        var model = new Text.Builder().setText(WatchText.model(context, agent))
-                .setFontStyle(new FontStyle.Builder().setSize(sp(13 * scale))
-                        .setColor(argb(WatchText.vendorInk(context, agent.toolLabel()))).build())
+        int ink = WatchText.vendorInk(context, agent.toolLabel());
+        LayoutElement model = new Text.Builder().setText(WatchText.model(context, agent))
+                .setFontStyle(new FontStyle.Builder().setSize(sp(13 * scale)).setColor(argb(ink)).build())
                 .setMaxLines(1).setMultilineAlignment(TEXT_ALIGN_START)
                 .setOverflow(TEXT_OVERFLOW_ELLIPSIZE).build();
+        boolean fork = agent.orchestrator() && !agent.model().isEmpty();
+        String effort = agent.model().isEmpty() ? "" : agent.effort();
+        if (fork || !effort.isEmpty()) {
+            // "4 Neon", the fork on the text's baseline and as tall as its capitals, " · high"
+            var line = new Row.Builder().setVerticalAlignment(VERTICAL_ALIGN_BOTTOM).addContent(model);
+            if (fork) {
+                line.addContent(space(3, 0))
+                        .addContent(new Box.Builder().setHeight(scaledDp(FORK_HEIGHT + FORK_LIFT))
+                                .setVerticalAlignment(VERTICAL_ALIGN_TOP)
+                                .addContent(new Image.Builder().setResourceId(TurzxTile.FORK)
+                                        .setWidth(scaledDp(FORK_HEIGHT * 750f / 876f)).setHeight(scaledDp(FORK_HEIGHT))
+                                        .setColorFilter(new ColorFilter.Builder().setTint(argb(ink)).build())
+                                        .build())
+                                .build());
+            }
+            if (!effort.isEmpty()) {
+                line.addContent(effortTail(agent.effortTail(context, 1f, false).toString(), 13, ink));
+            }
+            model = line.build();
+        }
         var detail = new Row.Builder().setWidth(scaledDp(textWidth)).setVerticalAlignment(VERTICAL_ALIGN_BOTTOM)
                 .addContent(new Box.Builder().setWidth(expand()).setHorizontalAlignment(HORIZONTAL_ALIGN_START)
                         .addContent(model).build())
@@ -420,6 +473,19 @@ final class WatchTileLayout {
 
     private DpProp scaledDp(float value) {
         return dp(value * scale);
+    }
+
+    /** " • high" with the bullet set smaller, as the phone and desktop draw it. */
+    private LayoutElement effortTail(String tail, float size, int color) {
+        int dot = Math.max(0, tail.indexOf('•'));
+        FontStyle plain = new FontStyle.Builder().setSize(sp(size * scale)).setColor(argb(color)).build();
+        FontStyle dotStyle = new FontStyle.Builder().setSize(sp(size * UsageSnapshot.Agent.WATCH_DOT_SCALE * scale))
+                .setColor(argb(color)).build();
+        return new Spannable.Builder().setMaxLines(1)
+                .addSpan(new SpanText.Builder().setText(tail.substring(0, dot)).setFontStyle(plain).build())
+                .addSpan(new SpanText.Builder().setText(tail.substring(dot, dot + 1)).setFontStyle(dotStyle).build())
+                .addSpan(new SpanText.Builder().setText(tail.substring(dot + 1)).setFontStyle(plain).build())
+                .build();
     }
 
     private Spacer space(float width, float height) {

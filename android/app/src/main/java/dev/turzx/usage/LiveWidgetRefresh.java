@@ -39,7 +39,7 @@ import javax.net.ssl.HttpsURLConnection;
 
 /**
  * Keeps desktop readings fresh in the background: either via a long-lived {@code /v1/wait}
- * connection when the push trial is enabled, or exact-alarm polling.
+ * connection (desktop push, on by default), or exact-alarm polling.
  */
 public final class LiveWidgetRefresh extends Service {
     private static final String CHANNEL = "widget_live_refresh";
@@ -363,7 +363,7 @@ public final class LiveWidgetRefresh extends Service {
                 polling = false;
                 if (active && !runningPush) {
                     UsageWidget.redraw(context);
-                    scheduleNext(DesktopData.timeUntilRefresh(context));
+                    scheduleNext(Math.max(DesktopData.timeUntilRefresh(context), DesktopData.retryDelay()));
                 }
                 if (wake.isHeld()) {
                     wake.release();
