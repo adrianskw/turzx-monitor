@@ -7,8 +7,8 @@ render loop, or the visual rules.
 
 The Turzx 5" is a Turing Smart Screen "rev C" device. The protocol comes from
 [turing-smart-screen-python](https://github.com/mathoudebine/turing-smart-screen-python)
-(`library/lcd/lcd_comm_rev_c.py`); `turzx/driver.py` is a minimal
-reimplementation of the 5" subset.
+(`library/lcd/lcd_comm_rev_c.py`); `src/driver.rs` (ported from the earlier Python
+`driver.py`) is a minimal reimplementation of the 5" subset.
 
 **USB identities.** The screen shows up as two CDC-ACM devices on one internal
 hub:
@@ -244,9 +244,9 @@ These come from iterating on the real panel. Keep them when adding widgets.
   own thread so a slow HTTP call never delays the clock tick. The hourly list
   has no divider line; spacing separates it.
 
-- **agents.** Reads the Claude Code and Codex session logs incrementally, only
-  new bytes each time (about 15 MB/day on the first read), every 5 s. "Burn"
-  counts fresh tokens: input + output + cache writes, with Codex input minus
+- **agents.** Reads Claude Code and Codex session logs incrementally (and discovers Antigravity
+  sessions via open store locks), only new bytes each time (about 15 MB/day on the first read),
+  every 5 s. "Burn" counts fresh tokens: input + output + cache writes, with Codex input minus
   its cached input. Cache reads are excluded because they are over 95 % of raw
   input and cheap. A session is active if its log changed in the last 30 min,
   and working if it changed in the last 60 s. A long tool call can therefore
@@ -258,7 +258,7 @@ These come from iterating on the real panel. Keep them when adding widgets.
   widget.
 - **network.** Removed from the default layout; the code is kept.
 
-- **agentlog.** Token accounting lives in `turzx/agentlog.py` as one shared
+- **agentlog.** Token accounting lives in `src/agentlog.rs` as one shared
   `TokenLog`. Both `agents` (session list) and `burn` (rate and total) read
   from it, and `refresh()` skips if another widget refreshed within 2 s, so each
   log is parsed once. The burn rate is a rolling average (tokens in the last
@@ -286,7 +286,15 @@ System data comes directly from `/proc` and `/sys/class/hwmon` (`src/sys.rs`),
 NVML is loaded at run time via `dlopen` (`src/widgets/gpu.rs`), and Antigravity
 conversation databases are read via `rusqlite`. Only `scripts/reset_credits.py`
 still invokes system `/usr/bin/python3` to reuse `waybar-ai-usage`'s browser
-cookie loader.
+cookie loader. Every command goes through `util::run`: a deadline that also covers a stdout
+pipe a descendant keeps open, 4 MB of output at most, and its own process group, so a
+timeout kills the command's helpers as well.
+
+The phone feed (`src/companion.rs`) serves from one accept thread. The TLS handshake and
+the request read share a 3 s deadline that is checked before every socket read
+(`read_before`): rustls' blocking read restarts the socket timeout on each byte, so a client
+dribbling its handshake could otherwise hold the thread, and every phone request behind it,
+indefinitely. `/v1/wait` long polls then move to their own threads, eight at most.
 
 To prevent long-running memory growth:
 - `src/app.rs` uses a fixed 4-thread `WorkerPool`, reusable per-slot `scratch`

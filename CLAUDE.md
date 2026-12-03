@@ -1,7 +1,8 @@
 # turzx: notes for agents
 
-Start with `docs/STATUS.md` (what runs, what's open, what's unchecked), then `README.md` for
-usage and `docs/DESIGN.md` for protocol quirks, architecture and the visual rules (digit caps,
+Start with `docs/STATUS.md` (what runs, what's open, what's unchecked) and `docs/MAP.md`
+(repo map, data flow, task router and audit tracker), then `README.md` for usage and
+`docs/DESIGN.md` for protocol quirks, architecture and the visual rules (digit caps,
 right-alignment, exact-width bars). When you finish something, rewrite the affected lines of
 `docs/STATUS.md` and add a line to `docs/LOG.md`.
 
@@ -33,7 +34,8 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
   repository's one Gradle build (AGP 9.5 via mise). It also builds `android/` (the Turzx phone
   app and watch companion) as `:android:app`, `:android:common`, `:android:wear`:
   `cd pixel-watch && mise exec -- ./gradlew :android:wear:assembleDebug`, or
-  `scripts/watch install android/wear`.
+  `scripts/watch install android/wear`. Check everything with `./gradlew lint test
+  assembleDebug` (lint has no errors; `:android:common` has JVM tests in `src/test`).
 - Shared Android resources are in `android/common`; R classes are non-transitive, so code
   names `dev.turzx.usage.common.R` for them.
 - `scripts/device_log.py` merges the desktop, phone and watch event logs into one timeline.

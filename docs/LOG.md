@@ -3,8 +3,118 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-03
+
+- Checked the `workweek` 7d pace ticks: the live ticks (Claude 22 %, Codex 1 %, Antigravity
+  38 % on Thursday morning) match the weighted model, and a new test pins its landmarks (Monday
+  work day 15 %, Friday 18:00 88 %, flat while asleep, weekend under 9 % of the week).
+- Set up the new Pixel Watch 5 (Wear OS 7, API 37, 480 px) in place of the old one: paired
+  ADB, installed Still (set as the face), Health, Weather and the companion from the checkout,
+  granted Health's activity, heart-rate and background-health permissions and Weather's
+  location, started Health recording, and ordered the tiles Health, Weather, Usage, Agents.
+  All four tiles, the face and the waiting complication checked on the watch; the companion
+  gets snapshots from the phone. The drawer app, Favorites tile and old faces were left off.
+
+## 2026-12-02
+
+- Evening repo audit ([AUDIT.md](AUDIT.md)): audited the afternoon widget/layout edits and
+  diagnosed why `4 Neon Orchestrator` renders as `4 Hydrogen` (`src/agentlog.rs`: plan-execute
+  orchestrator execution turns emit `gemini-4-hydrogen` with no `"worker"` tag, `LOOK_BACK = 16`
+  is too short for long worker/execution runs, and `open_agy()` misses open `conversations/*.db`
+  sessions without `presence/*.lock`).
+- PC screen: larger logos. In the agents card the logo spans the name and model lines (about
+  48 px with three sessions, 36 px with five, up to 56 px for one or two; compact rows 26 px,
+  was 22), and as on the phone and watch the model line is tinted toward the tool's brand
+  color, with the effort and the context bar in the color itself. In the usage card each
+  provider's logo sits beside its header and bars (about 42 px, was 24) and the bars start
+  after it. The header's percents are 24 px bold (were 22) with "5h"/"7d" at 20 px on their
+  baseline, the reset countdowns 18 px (were 17) and centred on their bars, and the bars match
+  (5h 14 px, 7d 9; 12 and 8 with Argon's third bar). Agent names stay in the text color
+  (`context_colors` off in `compact5`); the context bar already shows the fill. With three to
+  five sessions the context count is 20 px bold (was 16) and its bar starts after it, so it is
+  shorter. Desktop restarted.
+- Removed `../pixel-watch` (the link left for old sessions after the move) and
+  `pixel-watch.git-backup-empty` beside the repo. The backup held only a Codex checkpoint of
+  2026-11-28: 95 of its 99 files are in this repo as they were, and the other four are earlier
+  drafts of files on the `pixel-watch-import` tag. Nothing in the repo or the user config named
+  the old path; its stale mise trust entry went too.
+- Full repo audit: wrote [AUDIT.md](AUDIT.md) covering confirmed bugs, races, battery/Doze issues,
+  Health `lastMove` root cause, deprecated APIs, doc drift, and a tiered improvement roadmap;
+  linked from [MAP.md](MAP.md) and [STATUS.md](STATUS.md). Verified 0 Rust clippy warnings,
+  35 Rust + 4 Python + 16 JVM tests passing, and clean `./gradlew lint test`.
+- Reset countdowns read the same everywhere: a window with any usage shows "4h59m" and "6d23h"
+  the moment it starts, and only an unstarted one shows its full "5h00m" / "7d00h". The phone
+  and watch rounded minutes up, so an Antigravity window (exact seconds) read "5h00m" and
+  "7d00h" after it started; they now round down like the desktop. The feed's `reset_at` is the
+  latest time the usage CLI's truncated text allows ("4h59m" plus 59 s, "6d23h" plus 59 min), so
+  rounding down reproduces the desktop's text. Desktop restarted; phone and watch installed.
+
 ## 2026-12-01
 
+- Watch Usage: the saved-reset expiry ("9d") was cut off at the bottom: its 13 sp line box
+  is taller than the 12 dp bar line it sat in. The logo column now spans both lines with the
+  expiry at its foot, and the provider block runs 1.5 dp into the gap below (taken from the
+  status gap when all three rows show) so the digits centre on the bars. In the renders the
+  digits are whole and centred on the bar to the pixel; everything else is where it was.
+  Installed; not yet looked at on the watch.
+- Installed the checkout's phone app and the watch companion, Health, Weather and Still. Push
+  started on the phone and works end to end: a waiting agent reached the watch's complication
+  about 3 s after the desktop saw it. The watch's Usage tile shows the saved-reset badges and
+  the Agents tile "Opus 5.5 • high". The watch's crash log showed the Health app crashing about
+  hourly since 11-29: `TileService.getUpdater()` binds SysUI through the context it gets, and
+  the passive-data service that called it is gone by the time the library unbinds. Every tile
+  update now passes the application context (Health, Weather and the companion). Also seen:
+  the Health tile's "Still 19h 19m+" after 9,875 steps.
+- Audit pass. The phone feed's one accept thread could be held by any client on the network,
+  token or not, that sent its TLS handshake a byte at a time (rustls' blocking read restarts
+  the timeout on every byte; a test client held it 11 s and could have gone on): reads now
+  stop at the 3 s deadline (`read_before`, with a regression test). A timed-out collector
+  command now ends its whole process group, so a CLI's helpers can't outlive it. `./gradlew
+  lint` failed on two errors: Still lacked the standalone flag (and lint can't see resources
+  that WFF names from XML) and the Health tile's permission guard was invisible to lint. Also
+  the Weather app finds icons by resource id rather than `getIdentifier`, the Health boot receiver
+  checks the action, prefs use `edit { }`, and the widget reads its sizes with the typed API
+  on Android 14+. `:android:common` has its first JVM tests (15: the feed parser against a
+  feed-shaped fixture, cadence and backoff, saved resets); a null `waiting_key` no longer
+  reads as "null". The whole Gradle build passes `lint test assembleDebug`. Desktop restarted
+  with it; the watch apps and face need reinstalling to pick up their changes.
+- Antigravity's model comes from the conversation's own generation records, so app and IDE
+  sessions show it (before, only a CLI launch named one: the PC showed "?", the phone the
+  state, the watch "Antigravity"), and a CLI that switches models mid-conversation updates.
+  Orchestrator workers' records are skipped, and "XHigh" is an effort. Labels drop the vendor
+  and read the same on the PC, phone and watch: "Opus 5.5 • high", "6.6 Astra • xhigh" (the feed
+  still sends ids). Orchestrator mode shows its planner with a fork (Octicons' repo-forked: the
+  Nerd Font glyph on the PC, `ic_fork` on Android), then the effort: "4 Neon ⑂ • high". The
+  feed sends it as `"orchestrator": true` beside a real effort. Antigravity records no effort
+  for orchestrator runs (its picker offers none), so the effort shows only when a CLI launch
+  passes `--effort`. The dot between model and effort is a bullet sized per font (smaller on
+  the watch, bold on the phone, slightly larger on the PC) and set closer than whole spaces.
+  Desktop restarted with it; the phone and watch need the new builds.
+- Repo audit and onboarding pass: added [MAP.md](MAP.md) (system data flow, task router,
+  ~20.5k LOC / 68-file module index, and iterative hygiene tracker), wired it into `README.md`,
+  `CLAUDE.md`, `GEMINI.md`, and `pixel-watch/CLAUDE.md`, and fixed doc drift across
+  `STATUS.md`, `PLAN-push.md`, `DESIGN.md`, `android/README.md`, and
+  `pixel-watch/watchfaces/still/README.md`.
+- Phone battery: desktop push is the default (the switch is now "Desktop push"; turning it
+  off polls). While polling, an unreachable desktop backs off to 2, 5, then 15 minutes after
+  two failures, and a network change, screen-on or watch look still tries at once. The TLS
+  setup for the paired certificate is built once, so requests resume the TLS session.
+  Checked on the phone emulator against a stand-in desktop: push fell back to polling on a
+  404, polls resumed TLS sessions, and the backoff spacing held. Not yet on the devices.
+
+- Phone app and widget use their space better: "5h" and "7d" label the columns once (as on the
+  watch) instead of every quota, so the percentages are larger (25 sp, bold). The app, and a
+  widget with height left after all its agent rows, use taller provider rows (31 sp figures,
+  32 dp icons, 12 dp bars; `usage_provider_tall.xml`). On Android 12+ the widget lays out
+  once per size the launcher reports; before, it sized for the landscape height in portrait
+  and left room unused.
+- Saved resets on the phone app, its widget and the watch Usage tile: a count on a small green
+  disc at the logo's top right (ringed in the card colour, like the Agents state dot) instead
+  of up to three ticks, and the next expiry centred under the logo, level with the bars. The
+  phone now counts down in hours in the last day ("18h", amber) and shows "<1h" in the last
+  hour, as the watch did; `ResetCredits` in `android/common` holds the rule for both. The
+  phone's sample data shows a Claude reset 18 h from expiry. Checked in local renders (watch
+  emulator and a new headless phone AVD, `turzx-phone`), not on the devices.
 - The 5" screen wedged after unlock: the monitor's hub had powered it off overnight, and on
   wake the dashboard sent HELLO 1.5 s after the screen enumerated, while its tty was still
   echoing. The driver now waits until a new enumeration is 5 s old, stops on an echoed

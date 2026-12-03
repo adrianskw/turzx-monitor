@@ -1,8 +1,9 @@
 # Desktop-driven companion updates
 
-The trial is implemented in the checkout. One-minute polling remains the default, and the
-saved polling interval also serves as the fallback for the opt-in **Desktop push trial**.
-Device validation and a comparison with the polling baseline are pending.
+**Desktop push** is on by default in the checkout (since 2026-12-01; not yet installed). The
+saved polling interval is the fallback, and turning the switch off polls at that interval.
+Device validation and a comparison with the polling baseline are pending: the first install
+of this build starts the trial, so steps 2 and 3 below are the check.
 
 ## Goal
 
@@ -19,7 +20,7 @@ The desktop continues its existing collector cadence for quota and agent data.
 
 | Surface | Trigger or limit |
 |---|---|
-| Phone settings | **Desktop push trial** opts in. The slider retains the fallback interval, including 1 and 15 minutes. Turning off the trial restores that interval. The notification shortcut selects 15-minute polling. |
+| Phone settings | **Desktop push** is on by default. The slider retains the fallback interval, including 1 and 15 minutes. Turning the switch off restores polling at that interval. The notification shortcut selects 15-minute polling. |
 | Background phone refresh | A dedicated thread holds one HTTPS request for up to 15 minutes with a 17-minute read timeout. The persisted job can recover the foreground service or fetch if the phone cache is stale at 25 minutes. A desktop that returns 404 to `/v1/wait` falls back to the saved polling interval. |
 | Visible phone app and widget | In push mode, screen-on and app-open can refresh a reading older than 2 minutes. The visible app also checks every 2 minutes. Explicit refresh requests can fetch immediately. |
 | Watch tiles | Show cached content immediately. Tile entry requests a reading when the cache is missing, stale or at least 2 minutes old. The phone checks its cache against the 2-minute window before fetching. The two tiles share a 10-second entry cooldown. |
@@ -91,8 +92,8 @@ callback cannot move the recorded baseline backward. Device receipt is measured 
    actually seen on both devices, so count missed or coalesced transitions separately and
    account for clock skew.
    [Merged device log](../scripts/device_log.py)
-4. Review the measurements before changing defaults. Keep the polling path available during
-   the trial. Extending the hold to 25 minutes would require revisiting the waiting expiry and
+4. Review the measurements and switch the default back to polling if push loses on battery or
+   on missed waiting transitions. Keep the polling path available. Extending the hold to 25 minutes would require revisiting the waiting expiry and
    liveness timing. Routine quota thresholds remain outside the urgent path.
 
 ## Review notes
