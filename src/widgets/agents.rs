@@ -19,6 +19,8 @@ use crate::widgets::burn::{FIRE, SIGMA, minutes};
 
 const DOT: &str = "\u{f444}";
 const BELL: &str = "\u{F009E}"; // nf-md-bell_ring
+/// The largest logo of the one- and two-session blocks (it spans the name and model lines).
+const BIG_ICON: i32 = 56;
 const CONTEXT_BAR_W: f64 = 48.0; // `context_bar`: fill bar width on single rows
 
 fn claude_settings() -> PathBuf {
@@ -57,6 +59,117 @@ fn ink(f: &Font) -> (f64, f64) {
 fn model_name(s: &Session) -> &str {
     let m = s.model.strip_prefix("claude-").unwrap_or(&s.model);
     if m.is_empty() { "?" } else { m }
+}
+
+/// The model as the phone and watch show it, without the vendor: "Opus 5.5", "6.6 Astra",
+/// "4 Hydrogen", "3.8 Flash". The phone feed keeps the id (`model_name`) and labels it itself.
+fn model_label(s: &Session) -> String {
+    let m = model_name(s);
+    let words = |text: &str| {
+        text.split('-')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Claude: "opus-5-5" or "opus-5-5-20260101" -> "Opus 5.5"
+    let parts: Vec<&str> = m.split('-').collect();
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit());
+    if parts.len() >= 3
+        && matches!(parts[0], "opus" | "sonnet" | "haiku")
+        && digits(parts[1])
+        && digits(parts[2])
+        && (parts.len() == 3 || (parts.len() == 4 && parts[3].len() == 8 && digits(parts[3])))
+    {
+        return format!("{} {}.{}", words(parts[0]), parts[1], parts[2]);
+    }
+    match ["gpt-", "gemini-"].iter().find_map(|p| m.strip_prefix(p)) {
+        Some(rest) => words(rest),
+        None => m.into(),
+    }
+}
+
+/// Antigravity's orchestrator mode is marked with a fork: Octicons' repo-forked in the Nerd Font
+/// (the phone and watch draw the same shape from a vector).
+const FORK: &str = "\u{f402}";
+
+/// The UI font sized so the fork stands as tall as `f`'s capitals.
+fn fork_font(f: &Font) -> Arc<Font> {
+    let (_, top, _, bottom) = f.bbox(FORK);
+    let (cap_top, cap_bottom) = theme::ink(f, "H");
+    let scale = if bottom > top { (cap_bottom - cap_top) / (bottom - top) } else { 1.0 };
+    font(size_of(f) * scale, "regular")
+}
+
+/// The dot between the model and its effort: a bullet a little larger than the text's, centred on
+/// the lowercase letters (JetBrains Mono's is small; the phone and watch set Roboto's smaller).
+const EFFORT_DOT: &str = "\u{2022}";
+
+/// What follows the model, as on the phone and watch: the fork for Antigravity's orchestrator
+/// mode, then the dot and the effort ("4 Neon ⑂ • high", "Opus 5.5 • high").
+struct Tail {
+    fork: Option<Arc<Font>>,
+    effort: String,
+    dot: Arc<Font>,
+}
+
+impl Tail {
+    fn of(s: &Session, f: &Font) -> Tail {
+        Tail {
+            fork: s.orchestrator.then(|| fork_font(f)),
+            effort: effort_text(&s.effort).into(),
+            dot: font(size_of(f) * 1.1, "regular"),
+        }
+    }
+
+    /// The space before the fork and either side of the dot: less than a monospace cell.
+    fn gap(f: &Font) -> f64 {
+        f.length(" ") * 0.5
+    }
+
+    /// Ink extents of `text` in `f`, left to right.
+    fn ink_x(f: &Font, text: &str) -> (f64, f64) {
+        let (x0, _, x1, _) = f.bbox(text);
+        (x0, x1)
+    }
+
+    fn width(&self, f: &Font) -> f64 {
+        let gap = Self::gap(f);
+        let mut w = 0.0;
+        if let Some(fork) = &self.fork {
+            let (x0, x1) = Self::ink_x(fork, FORK);
+            w += gap + (x1 - x0);
+        }
+        if !self.effort.is_empty() {
+            let (x0, x1) = Self::ink_x(&self.dot, EFFORT_DOT);
+            w += gap + (x1 - x0) + gap + f.length(&self.effort);
+        }
+        w
+    }
+
+    /// Draws from `x` (the model's end) on the baseline at `y`.
+    fn draw(&self, d: &mut D, x: f64, y: f64, f: &Font, dot: Rgb, effort_color: Rgb) {
+        let gap = Self::gap(f);
+        let mut x = x;
+        let (cap_top, _) = theme::ink(f, "H");
+        if let Some(fork) = &self.fork {
+            // stands on the baseline, its left ink a gap after the model
+            let (x0, top, x1, _) = fork.bbox(FORK);
+            d.text(x + gap - x0, y + cap_top - top, FORK, fork, effort_color);
+            x += gap + (x1 - x0);
+        }
+        if !self.effort.is_empty() {
+            // the smaller bullet keeps the text bullet's centre
+            let (x0, x1) = Self::ink_x(&self.dot, EFFORT_DOT);
+            let (t0, t1) = theme::ink(f, EFFORT_DOT);
+            let (b0, b1) = theme::ink(&self.dot, EFFORT_DOT);
+            d.text(x + gap - x0, y + (t0 + t1) / 2.0 - (b0 + b1) / 2.0, EFFORT_DOT, &self.dot, dot);
+            d.text(x + gap + (x1 - x0) + gap, y, &self.effort, f, effort_color);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,6 +305,7 @@ impl Agents {
                 "since": since,
                 "model": model,
                 "effort": effort,
+                "orchestrator": agent.orchestrator,
                 "context_tokens": context,
                 "context_percent": context_pct,
             }));
@@ -905,41 +1019,36 @@ impl Agents {
         let gap = ((slot - content) / 2.0).max(2.0); // centred in its slot: few sessions spread out
         let name_f = font(name_size, &self.name_weight);
         let small = regular(16.0 * k);
-        let small_b = bold(16.0 * k);
+        let count_f = bold(px(20.0 * k) as f64); // context tokens, larger than the model line
         let status_right = w - pad;
-        let text_x = left + px(30.0 * k) as f64;
-        let model_w = small.length("gemini-3.8-flash high"); // longest expected model + effort
-        let num_w = small_b.length("999K");
-        let icon = px(22.0 * k).min(name_size as i32);
+        let model_w = small.length("4 Hydrogen Y · xhigh"); // longest expected model + effort
+        let num_w = count_f.length("999K");
         let bar_h = px(8.0 * k) as f64;
         let (n0, n1) = ink(&name_f);
         let (s0, s1) = ink(&small);
-        let lines = vec![(n1 - n0).max(icon as f64), (s1 - s0).max(bar_h)]; // ink heights: name line, detail line
+        let (c0, c1) = ink(&count_f);
+        let lines = vec![n1 - n0, (s1 - s0).max(c1 - c0).max(bar_h)]; // ink heights: name line, detail line
         let tops = t
             .margin
             .map(|_| spread(pad, h - pad, &vec![lines.clone(); n], None, 2.0, Some(12.0)));
+        // the logo spans both lines, from the name's top to the detail line's bottom
+        let span = match &tops {
+            Some(tops) => tops[0][1] as f64 + lines[1] - tops[0][0] as f64,
+            None => name_size + 21.0 * k + lines[1] / 2.0 - n0,
+        };
+        let icon = px(span);
+        let text_x = left + icon as f64 + px(12.0 * k) as f64;
         for (i, s) in st.active.iter().enumerate() {
             let ry = match &tops {
                 Some(tops) => {
-                    let ry = tops[i][0] as f64 + (lines[0] - (n1 - n0)) / 2.0 - n0;
-                    d.icon(
-                        left,
-                        px(ry + (n0 + n1) / 2.0 - icon as f64 / 2.0) as f64,
-                        &s.tool,
-                        icon,
-                        1.0,
-                    );
+                    let ry = tops[i][0] as f64 - n0;
+                    let mid = (tops[i][0] as f64 + tops[i][1] as f64 + lines[1]) / 2.0;
+                    d.icon(left, px(mid - icon as f64 / 2.0) as f64, &s.tool, icon, 1.0);
                     ry
                 }
                 None => {
                     let ry = y + i as f64 * slot + gap;
-                    d.icon(
-                        left,
-                        ry + name_size * 0.6 - icon as f64 / 2.0,
-                        &s.tool,
-                        icon,
-                        1.0,
-                    );
+                    d.icon(left, px(ry + n0) as f64, &s.tool, icon, 1.0);
                     ry
                 }
             };
@@ -965,28 +1074,17 @@ impl Agents {
             let ty = cy - (s0 + s1) / 2.0;
             // left to right: model + effort under the name, context tokens in a column after
             // the longest model, then the fill bar out to the right edge
-            let effort = effort_text(&s.effort);
-            let eff_w = if effort.is_empty() {
-                0.0
-            } else {
-                small.length(&format!(" {effort}"))
-            };
-            let model = fit_text(model_name(s), &small, model_w - eff_w);
+            let tail = Tail::of(s, &small);
+            let model = fit_text(&model_label(s), &small, model_w - tail.width(&small));
             let model_right = text_x + model_w;
-            d.text(text_x, ty, &model, &small, t.muted);
-            if !effort.is_empty() {
-                // effort a step brighter than the model so it stands apart
-                d.text(
-                    text_x + small.length(&model) + eff_w - small.length(effort),
-                    ty,
-                    effort,
-                    &small,
-                    t.text,
-                );
-            }
+            let (model_ink, effort_ink, brand) = vendor_colors(&t, &s.tool);
+            d.text(text_x, ty, &model, &small, model_ink);
+            // effort a step brighter than the model so it stands apart
+            tail.draw(d, text_x + small.length(&model), ty, &small, model_ink, effort_ink);
             let count_right = model_right + 14.0 + num_w;
-            d.text_right(count_right, ty, &context_text(s.context), &small_b, t.text);
-            let bar_left = count_right + 10.0;
+            let count_y = cy - (c0 + c1) / 2.0;
+            d.text_right(count_right, count_y, &context_text(s.context), &count_f, t.text);
+            let bar_left = count_right + 12.0;
             if s.context != 0 {
                 // unknown (agy doesn't report it): no empty bar
                 d.bar(
@@ -995,7 +1093,7 @@ impl Agents {
                     status_right - bar_left,
                     bar_h,
                     self.fill(s),
-                    Some(t.accent),
+                    Some(brand),
                     1.0,
                 );
             }
@@ -1028,7 +1126,7 @@ impl Agents {
             };
             let tops = spread(pad, h - pad, &groups, None, 2.0, None);
             if vine {
-                self.draw_vine(d, st, left + 44.0, right, tops[0][3] as f64, vine_h);
+                self.draw_vine(d, st, left + big_text_x(k), right, tops[0][3] as f64, vine_h);
             }
             for (s, g) in st.active[..n].iter().zip(&tops) {
                 let g: Vec<f64> = g[..3].iter().map(|v| *v as f64).collect();
@@ -1041,7 +1139,7 @@ impl Agents {
             if vine {
                 // the vine's row, last
                 let gap = (h - 2.0 * y - vine_h) / 5.0; // as if a fourth line of the block
-                self.draw_vine(d, st, left + 44.0, right, bottom - gap - vine_h, vine_h);
+                self.draw_vine(d, st, left + big_text_x(k), right, bottom - gap - vine_h, vine_h);
                 bottom -= gap + vine_h;
             }
             self.draw_big(
@@ -1070,28 +1168,23 @@ impl Agents {
         }
     }
 
-    /// (name, mid, mid bold, icon, bar, bar gap) for draw_big at scale k.
-    fn big_fonts(&self, k: f64) -> (Arc<Font>, Arc<Font>, Arc<Font>, i32, f64, f64) {
+    /// (name, mid, mid bold, bar, bar gap) for draw_big at scale k.
+    fn big_fonts(&self, k: f64) -> (Arc<Font>, Arc<Font>, Arc<Font>, f64, f64) {
         (
             font(px(30.0 * k) as f64, &self.name_weight),
             regular(px(21.0 * k) as f64),
             bold(px(21.0 * k) as f64),
-            px(32.0 * k),
             px(14.0 * k) as f64,
             px(10.0 * k) as f64,
         )
     }
 
-    /// Ink heights of draw_big's lines: name (or its taller icon), model, context + bar.
+    /// Ink heights of draw_big's lines: name, model, context + bar.
     fn big_heights(&self, k: f64) -> [f64; 3] {
-        let (name_f, mid_f, _, icon, bar_h, bar_gap) = self.big_fonts(k);
+        let (name_f, mid_f, _, bar_h, bar_gap) = self.big_fonts(k);
         let (n0, n1) = ink(&name_f);
         let (m0, m1) = ink(&mid_f);
-        [
-            (n1 - n0).max(icon as f64),
-            m1 - m0,
-            m1 - m0 + bar_gap + bar_h,
-        ]
+        [n1 - n0, m1 - m0, m1 - m0 + bar_gap + bar_h]
     }
 
     /// A large name and status, the model and effort, then its context as "60K of 258K",
@@ -1109,22 +1202,17 @@ impl Agents {
         tops: &[f64],
     ) {
         let t = d.t.clone();
-        let (name_f, mid_f, mid_b, icon, bar_h, bar_gap) = self.big_fonts(k);
-        let (n0, n1) = ink(&name_f);
+        let (name_f, mid_f, mid_b, bar_h, bar_gap) = self.big_fonts(k);
+        let (n0, _) = ink(&name_f);
         let (m0, m1) = ink(&mid_f);
-        let line1 = self.big_heights(k)[0];
-        let top = tops[0] + (line1 - (n1 - n0)) / 2.0; // the name's digits, centred in the icon's height
-        // line 1: icon, name, status
-        let ny = top - n0;
-        d.icon(
-            left,
-            px(top + (n1 - n0) / 2.0 - icon as f64 / 2.0) as f64,
-            &s.tool,
-            icon,
-            1.0,
-        );
+        let (model_ink, effort_ink, brand) = vendor_colors(&t, &s.tool);
+        // line 1: name and status, the logo spanning it and the model line
+        let ny = tops[0] - n0;
+        let span = tops[1] + (m1 - m0) - tops[0];
+        let icon = px(span).min(BIG_ICON);
+        d.icon(left, px(tops[0] + (span - icon as f64) / 2.0) as f64, &s.tool, icon, 1.0);
         self.status(d, st, right, ny, s, &name_f);
-        let text_x = left + px(44.0 * k) as f64;
+        let text_x = left + (icon + px(14.0 * k)) as f64;
         let name_right = right - self.status_width(st, s, &name_f) - 14.0;
         let name_color = if self.opts.truthy("context_colors", false) {
             self.context_color(&t, s)
@@ -1140,18 +1228,9 @@ impl Agents {
         );
         // line 2: model, then effort a step brighter
         let top = tops[1];
-        let model = model_name(s);
-        let effort = effort_text(&s.effort);
-        d.text(text_x, top - m0, model, &mid_f, t.muted);
-        if !effort.is_empty() {
-            d.text(
-                text_x + mid_f.length(&format!("{model} ")),
-                top - m0,
-                effort,
-                &mid_f,
-                t.text,
-            );
-        }
+        let model = model_label(s);
+        d.text(text_x, top - m0, &model, &mid_f, model_ink);
+        Tail::of(s, &mid_f).draw(d, text_x + mid_f.length(&model), top - m0, &mid_f, model_ink, effort_ink);
         // line 3: context used of the window, fill % at the right, the bar under both
         let top = tops[2];
         if s.context == 0 {
@@ -1171,7 +1250,7 @@ impl Agents {
             right - text_x,
             bar_h,
             pct,
-            Some(t.accent),
+            Some(brand),
             1.0,
         );
     }
@@ -1248,7 +1327,7 @@ impl Agents {
         if t.margin.is_some() {
             // first row on the top margin, last on the bottom, even gaps
             let (n0, n1) = ink(&name_f);
-            let (top_off, bot_off) = (n0.min(2.0), n1.max(24.0)); // the icon (2..24) or the name's digits
+            let (top_off, bot_off) = (n0.min(-1.0), n1.max(25.0)); // the icon (-1..25) or the name's digits
             let count = shown.len() + more_row;
             row_y = spread(
                 pad,
@@ -1291,7 +1370,7 @@ impl Agents {
         );
         for (i, s) in shown.iter().enumerate() {
             let ry = row_y[i];
-            d.icon(left, px(ry + 2.0) as f64, &s.tool, 22, 1.0);
+            d.icon(left, px(ry - 1.0) as f64, &s.tool, 26, 1.0);
             self.status(d, st, status_right, ry, s, &name_f);
             if tokens {
                 d.text_right(
@@ -1312,7 +1391,7 @@ impl Agents {
                     t.cache_color(s.cache_hit()),
                 );
             }
-            let text_x = left + 30.0;
+            let text_x = left + 36.0;
             if context {
                 let (y0, y1) = ink(&name_f);
                 let cy = ry + (y0 + y1) / 2.0;
@@ -1324,7 +1403,7 @@ impl Agents {
                         CONTEXT_BAR_W,
                         6.0,
                         self.fill(s),
-                        Some(t.accent),
+                        Some(vendor_colors(&t, &s.tool).2),
                         1.0,
                     );
                 }
@@ -1357,7 +1436,7 @@ impl Agents {
                 more += &format!(" · {n} agents");
             }
             let ry = row_y[shown.len()];
-            d.text(left + 30.0, ry, &more, &name_f, t.muted);
+            d.text(left + 36.0, ry, &more, &name_f, t.muted);
             if o.truthy("summary", false) {
                 self.draw_summary(d, st, status_right, ry, &name_f);
             }
@@ -1393,6 +1472,22 @@ impl Agents {
             d.icon(x, y + 2.0, tool, 20, 1.0);
             x -= 16.0;
         }
+    }
+}
+
+/// Where one session's text starts: after its logo, which is the largest (its lines are
+/// taller than BIG_ICON).
+fn big_text_x(k: f64) -> f64 {
+    (BIG_ICON + px(14.0 * k)) as f64
+}
+
+/// A tool's colors, as on the phone and watch: the model line in secondary text tinted toward
+/// its brand color, and the effort and context bar in the brand color itself. Unknown tools
+/// keep the plain secondary text and accent.
+fn vendor_colors(t: &theme::Theme, tool: &str) -> (Rgb, Rgb, Rgb) {
+    match crate::widgets::ai_usage::brand_color(tool) {
+        Some(brand) => (blend(t.muted, brand, 0.6), blend(t.text, brand, 0.7), brand),
+        None => (t.muted, t.text, t.accent),
     }
 }
 
@@ -1514,13 +1609,14 @@ impl Widget for Agents {
             (s.context, s.window) = (context, window);
             s.model = match tool {
                 "codex" => "gpt-6.6-astra",
-                "agy" => "gemini-3.8-flash",
+                "agy" => "gemini-4-hydrogen",
                 _ => "claude-opus-5-5",
             }
             .into();
-            s.effort = match name {
-                "turzx-5in-display" => "xhigh",
-                "landing-page" => "medium",
+            s.orchestrator = tool == "agy"; // shows the fork
+            s.effort = match (tool, name) {
+                (_, "turzx-5in-display") => "xhigh",
+                (_, "landing-page") => "medium",
                 _ => "high",
             }
             .into();
@@ -1574,5 +1670,26 @@ impl Widget for Agents {
             Some("none") => self.draw_list(d, &st, d.t.pad as f64, y, w, h), // burn/today shown elsewhere (the burn widget)
             _ => self.draw_stats_top(d, &st, y, w, h),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_labels_drop_the_vendor() {
+        let label = |model: &str| {
+            let mut s = Session::new("agy", PathBuf::from("x"));
+            s.model = model.into();
+            model_label(&s)
+        };
+        assert_eq!(label("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(label("opus-5-5-20260101"), "Opus 5.5");
+        assert_eq!(label("gpt-6.2-astra"), "6.2 Astra");
+        assert_eq!(label("gemini-4-hydrogen"), "4 Hydrogen");
+        assert_eq!(label("gemini-3.8-flash"), "3.8 Flash");
+        assert_eq!(label(""), "?");
+        assert_eq!(label("other-model"), "other-model");
     }
 }

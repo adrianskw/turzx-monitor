@@ -6,8 +6,9 @@
 //! event_msg/token_count entries carry last_token_usage.
 //! Antigravity: the CLI or language server holds a per-conversation presence lock in its
 //! store. The matching conversations/<id>.db and its WAL supply activity, annotations/<id>.pbtxt
-//! supplies the title, and a CLI launch can supply its directory and model. Only the newest
-//! generation record is read for the context size and window (see agy_context).
+//! supplies the title, and a CLI launch can supply its directory. The newest generation records
+//! supply the context size and window and the model in use (see agy_generation); before the
+//! first one, a CLI's launch flags or settings name the model.
 //!
 //! "Burn" counts fresh tokens: input + output (+ cache writes), excluding cache reads,
 //! which dominate raw totals but are cheap re-reads of the same context.
@@ -35,7 +36,7 @@ const FINGERPRINT_BYTES: u64 = 256;
 const INTERRUPTED: &str = "[Request interrupted by user";
 const CLEAR: &str = "<command-name>/clear</command-name>";
 const CLEAR_SLACK: f64 = 10.0; // seconds between /clear and the replaced log's last write
-const AGY_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"]; // model id suffixes
+const AGY_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"]; // model id suffixes
 const QUIET_SECONDS: f64 = 60.0; // agy: a write after this long without one starts a new job
 
 fn home() -> PathBuf {
@@ -81,6 +82,7 @@ pub struct Session {
     pub turn_start: f64,     // when the latest prompt was sent: the running job's start
     pub model: String,
     pub effort: String,
+    pub orchestrator: bool, // Antigravity's orchestrator mode, shown with a fork
     pub title: String, // name given with /rename (Claude custom-title, Codex thread name)
     pub turn_open: bool,
     pub pending: Vec<(String, String)>, // tool calls with no result yet: call id -> tool name
@@ -88,6 +90,7 @@ pub struct Session {
     cleared_at: Option<f64>, // Claude: when /clear started this log (replacing another)
     subagent: bool,          // Codex: a thread spawned by another (e.g. a guardian review)
     agy_context: Option<(i64, Option<i64>)>,
+    agy_model: Option<String>, // the newest generation's model, e.g. "Gemini 4 Neon (High)"
 }
 
 impl Session {
@@ -717,29 +720,53 @@ fn open_agy() -> Option<HashMap<PathBuf, Option<AgyLaunch>>> {
     Some(found)
 }
 
-/// agy's model, by display name or id, to (model, effort): "Gemini 3.8 Flash (High)" and
-/// "gemini-3.8-flash-high" -> ("gemini-3.8-flash", "high").
-fn agy_model(name: &str) -> (String, String) {
-    let name = name.trim();
-    let (name, effort) = match name.split_once('(') {
-        Some((n, e)) => (n, Some(e)),
-        None => (name, None),
-    };
-    let model = name
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
-    match effort {
-        None => {
-            if let Some((base, tail)) = model.rsplit_once('-')
-                && !base.is_empty() && AGY_EFFORTS.contains(&tail) {
-                    return (base.into(), tail.into());
-                }
-            (model, String::new())
+/// agy's model, by display name or id, to (model, effort, orchestrator mode): "Gemini 3.8 Flash
+/// (High)" and "gemini-3.8-flash-high" -> ("gemini-3.8-flash", "high", false). Orchestrator mode
+/// names its planner and no effort: "Orchestrator (Neon)" and "gemini-pro-orchestrator-neon" ->
+/// ("gemini-4-neon", "", true), as do its workers' "Gemini 4 Hydrogen (Orchestrator)". Another
+/// bracket is part of the model.
+fn agy_model(name: &str) -> (String, String, bool) {
+    /// Orchestrator (Neon) plans with Gemini 4 Neon; other names stay as written.
+    fn planner(name: &str) -> String {
+        if matches!(name, "neon" | "argon" | "hydrogen") {
+            format!("gemini-4-{name}")
+        } else {
+            name.into()
         }
-        Some(e) => (model, e.trim_end_matches(')').trim().to_lowercase()),
     }
+    fn slug(text: &str) -> String {
+        text.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-")
+    }
+    let name = name.trim();
+    let (name, bracket) = match name.split_once('(') {
+        Some((n, b)) => (n, slug(b.trim_end_matches(')'))),
+        None => (name, String::new()),
+    };
+    let model = slug(name);
+    if AGY_EFFORTS.contains(&bracket.as_str()) {
+        return (model, bracket, false);
+    }
+    if model == "orchestrator" && !bracket.is_empty() {
+        return (planner(&bracket), String::new(), true);
+    }
+    if bracket == "orchestrator" {
+        return (model, String::new(), true);
+    }
+    if !bracket.is_empty() {
+        return (format!("{model}-{bracket}"), String::new(), false);
+    }
+    if let Some((_, family)) = model.split_once("orchestrator-")
+        && !family.is_empty()
+    {
+        return (planner(family), String::new(), true);
+    }
+    if let Some((base, tail)) = model.rsplit_once('-')
+        && !base.is_empty()
+        && AGY_EFFORTS.contains(&tail)
+    {
+        return (base.into(), tail.into(), false);
+    }
+    (model, String::new(), false)
 }
 
 /// A command line flag's value: `--name value` or `--name=value`.
@@ -828,22 +855,72 @@ fn pb_get<'a>(buf: &'a [u8], path: &[u64]) -> Result<Option<Pb<'a>>, ()> {
 /// (context tokens, context window) from a conversation's newest generation record, or
 /// None. In each gen_metadata row, field 1 is the generation, and its 9.10 the context: 1
 /// the tokens in use, 4 the window.
-fn agy_context(db: &Path) -> Option<(i64, Option<i64>)> {
-    let conn =
+/// What agy's newest generation records say: the context size and window (from the newest
+/// record) and the model in use. An orchestrator's workers write records too ("…-worker-…"
+/// ids), so the model comes from the newest record that isn't a worker's, or the newest worker's
+/// when the last few records are all theirs.
+#[derive(Default)]
+struct AgyGeneration {
+    context: Option<(i64, Option<i64>)>,
+    model: Option<String>,
+}
+
+fn agy_generation(db: &Path) -> AgyGeneration {
+    const LOOK_BACK: usize = 16;
+    let mut found = AgyGeneration::default();
+    let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    conn.busy_timeout(std::time::Duration::from_millis(500))
-        .ok()?;
-    let row: Vec<u8> = conn
-        .query_row(
-            "SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
-            [],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .ok()?;
-    let Ok(Some(Pb::Bytes(generation))) = pb_get(&row, &[1]) else {
-        return None;
+    else {
+        return found;
     };
+    if conn
+        .busy_timeout(std::time::Duration::from_millis(500))
+        .is_err()
+    {
+        return found;
+    }
+    let Ok(mut query) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC") else {
+        return found;
+    };
+    let Ok(mut rows) = query.query([]) else {
+        return found;
+    };
+    let mut worker = None;
+    // Rows are read one at a time, so the usual case reads only the newest.
+    for newest in (0..LOOK_BACK).map(|i| i == 0) {
+        let Ok(Some(row)) = rows.next() else { break };
+        let Ok(data) = row.get_ref(0).and_then(|v| Ok(v.as_bytes()?.to_vec())) else {
+            continue;
+        };
+        let Ok(Some(Pb::Bytes(generation))) = pb_get(&data, &[1]) else {
+            continue;
+        };
+        if newest {
+            found.context = agy_context(generation);
+        }
+        let text = |field| match pb_get(generation, &[field]) {
+            Ok(Some(Pb::Bytes(b))) => std::str::from_utf8(b)
+                .ok()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from),
+            _ => None,
+        };
+        let id = text(19);
+        let model = text(21).or_else(|| id.clone());
+        if id.as_deref().is_some_and(|id| id.contains("worker")) {
+            worker = worker.or(model);
+        } else if model.is_some() {
+            found.model = model;
+            break;
+        }
+    }
+    found.model = found.model.or(worker);
+    found
+}
+
+/// One generation record's context size and window.
+fn agy_context(generation: &[u8]) -> Option<(i64, Option<i64>)> {
     let Ok(Some(Pb::Bytes(ctx))) = pb_get(generation, &[9, 10]) else {
         return None;
     };
@@ -1182,17 +1259,30 @@ impl Inner {
                     s.turn_start = written;
                 }
                 (s.mtime, s.file_mtime, s.activity) = (written, written, written);
-                s.agy_context = agy_context(&path);
+                let generation = agy_generation(&path);
+                s.agy_context = generation.context;
+                s.agy_model = generation.model.or(s.agy_model.take());
             }
             if let Some((context, window)) = s.agy_context {
                 (s.context, s.window) = (context, window);
             }
+            // The conversation's own records name the model it runs (the app and IDE have no
+            // launch flags, and a CLI can switch models mid-conversation).
+            // A CLI launch's --effort sets the effort; with the records, it only fills in one
+            // they lack (orchestrator mode records none).
+            let launch_effort = launch.as_ref().and_then(|l| flag(&l.args, "--effort"));
+            if let Some(name) = &s.agy_model {
+                (s.model, s.effort, s.orchestrator) = agy_model(name);
+                if s.effort.is_empty() {
+                    s.effort = launch_effort.unwrap_or_default();
+                }
+            } else if let Some(launch) = &launch {
+                let model = flag(&launch.args, "--model");
+                (s.model, s.effort, s.orchestrator) = agy_model(model.as_deref().unwrap_or(&default));
+                s.effort = launch_effort.unwrap_or(std::mem::take(&mut s.effort));
+            }
             if let Some(launch) = launch {
                 s.cwd = launch.cwd;
-                let model = flag(&launch.args, "--model");
-                let (model, effort) = agy_model(model.as_deref().unwrap_or(&default));
-                s.model = model;
-                s.effort = flag(&launch.args, "--effort").unwrap_or(effort);
             }
             let note = store.join("annotations").join(format!("{}.pbtxt", s.stem()));
             s.title = std::fs::read_to_string(note)
@@ -1409,6 +1499,24 @@ mod tests {
         );
         assert_eq!(agy_title(r#"subtitle: "Ignore""#), None);
         assert_eq!(agy_title("title:"), None);
+    }
+
+    #[test]
+    fn antigravity_model_names() {
+        let pair = |name| {
+            let (model, effort, orchestrator) = agy_model(name);
+            format!("{model}|{effort}{}", if orchestrator { "|orch" } else { "" })
+        };
+        assert_eq!(pair("Gemini 4 Neon (High)"), "gemini-4-neon|high");
+        assert_eq!(pair("Gemini 4 Neon (XHigh)"), "gemini-4-neon|xhigh");
+        assert_eq!(pair("gemini-4-neon-xhigh"), "gemini-4-neon|xhigh");
+        assert_eq!(pair("gemini-3.8-flash-high"), "gemini-3.8-flash|high");
+        assert_eq!(pair("Orchestrator (Neon)"), "gemini-4-neon||orch");
+        assert_eq!(pair("Orchestrator (Argon)"), "gemini-4-argon||orch");
+        assert_eq!(pair("gemini-pro-orchestrator-neon"), "gemini-4-neon||orch");
+        assert_eq!(pair("Gemini 4 Hydrogen (Orchestrator)"), "gemini-4-hydrogen||orch");
+        assert_eq!(pair("Gemini 4 Neon (Preview)"), "gemini-4-neon-preview|");
+        assert_eq!(pair("gemini-4-hydrogen"), "gemini-4-hydrogen|");
     }
 
     #[test]

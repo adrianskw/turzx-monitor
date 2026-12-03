@@ -67,7 +67,9 @@ pub fn strftime(dt: &NaiveDateTime, fmt: &str) -> String {
 
 /// Run a command and return its stdout. The deadline covers both the child and its
 /// stdout pipe, which a descendant may keep open after the child exits. Output is
-/// bounded so a misbehaving command cannot grow the dashboard without limit.
+/// bounded so a misbehaving command cannot grow the dashboard without limit. The command
+/// runs in its own process group, so a timeout also ends the helpers it started (a CLI's
+/// subprocesses would otherwise outlive it).
 pub fn run(
     cmd: &str,
     args: &[&str],
@@ -77,6 +79,7 @@ pub fn run(
 ) -> Option<(String, i32)> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     const MAX_OUTPUT: usize = 4 * 1024 * 1024;
     if !timeout.is_finite() || timeout <= 0.0 {
@@ -86,7 +89,8 @@ pub fn run(
     c.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     if let Some(env) = env {
         c.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
@@ -152,6 +156,10 @@ pub fn run(
         }
     };
     if result.is_none() {
+        if let Ok(group) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -192,6 +200,30 @@ mod tests {
         let result = run("/bin/sh", &["-c", "sleep 1 & printf ok"], 0.15, None, None);
         assert_eq!(result, None);
         assert!(start.elapsed().as_secs_f64() < 0.8);
+    }
+
+    #[test]
+    fn a_timeout_ends_the_command_s_helpers_too() {
+        let dir = std::env::temp_dir().join(format!("turzx-run-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        assert_eq!(run("/bin/sh", &["-c", &script], 0.3, None, None), None);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Gone, or a zombie until its new parent reaps it.
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let state = std::fs::read_to_string(&stat).ok().and_then(|s| {
+                s.rsplit(')').next().and_then(|rest| rest.trim_start().chars().next())
+            });
+            if matches!(state, None | Some('Z' | 'X')) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "helper still running: {state:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

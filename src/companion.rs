@@ -578,6 +578,39 @@ fn write_no_content(stream: &mut StreamOwned<ServerConnection, TcpStream>) -> io
     stream.flush()
 }
 
+/// Reads request bytes, giving up at `deadline`. rustls' blocking `Stream::read` keeps reading
+/// until the handshake or a whole record is in, and each socket read gets the full timeout, so a
+/// client sending a byte every few seconds held the one accept thread, and with it every other
+/// phone request, for as long as it kept going. This checks the deadline before each socket read.
+fn read_before(
+    stream: &mut StreamOwned<ServerConnection, TcpStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<usize> {
+    let StreamOwned { conn, sock } = stream;
+    loop {
+        while conn.wants_write() {
+            conn.write_tls(sock)?;
+        }
+        match conn.reader().read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            done => return done,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        sock.set_read_timeout(Some(remaining))?;
+        if conn.read_tls(sock)? == 0 {
+            return Ok(0);
+        }
+        if let Err(e) = conn.process_new_packets() {
+            let _ = conn.write_tls(sock); // the alert, best effort
+            return Err(io::Error::other(e));
+        }
+    }
+}
+
 enum Route {
     Error(&'static str),
     Snapshot,
@@ -608,12 +641,10 @@ fn handle(
     let mut buffer = [0; 4096];
     let mut filled = 0;
     let route = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || filled == buffer.len() {
+        if filled == buffer.len() {
             return Ok(());
         }
-        stream.sock.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut buffer[filled..])?;
+        let count = read_before(&mut stream, &mut buffer[filled..], deadline)?;
         if count == 0 {
             return Ok(());
         }
@@ -779,6 +810,50 @@ fn serve_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dribbling_client_gives_up_at_the_deadline() {
+        // No certificate is needed: the handshake never gets that far.
+        #[derive(Debug)]
+        struct NoCert;
+        impl rustls::server::ResolvesServerCert for NoCert {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                None
+            }
+        }
+        let config = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(NoCert)),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            // A handshake record header announcing 512 bytes, then a byte every 50 ms.
+            let _ = socket.write_all(&[0x16, 0x03, 0x01, 0x02, 0x00]);
+            for _ in 0..40 {
+                if socket.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+        let started = Instant::now();
+        let read = read_before(&mut stream, &mut [0; 64], started + Duration::from_millis(300));
+        let held = started.elapsed();
+        drop(stream);
+        client.join().unwrap();
+        assert!(read.is_err());
+        assert!(held < Duration::from_millis(600), "held {held:?}");
+    }
 
     #[test]
     fn snapshots_are_ordered_even_without_an_agent_revision() {

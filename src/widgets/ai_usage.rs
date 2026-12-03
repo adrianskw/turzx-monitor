@@ -34,6 +34,12 @@ fn provider(p: &str) -> (&'static str, &'static str, &'static str, Rgb) {
         .expect("validated provider")
 }
 
+/// A tool's brand color (its usage bars' color), for tinting its agent rows as the phone and
+/// watch do.
+pub(crate) fn brand_color(tool: &str) -> Option<Rgb> {
+    PROVIDERS.iter().find(|x| x.0 == tool).map(|x| x.3)
+}
+
 fn window_secs(window: &str) -> f64 {
     if window == "5h" { 5.0 * 3600.0 } else { WEEK }
 }
@@ -66,6 +72,18 @@ pub fn parse_duration(text: &str) -> Option<f64> {
         i = j + 1;
     }
     found.then_some(total)
+}
+
+/// The step of a countdown's last unit: "6d23h" counts in hours, "4h59m" in minutes, "12m30s" and
+/// "17999s" in seconds. The CLIs truncate, so the true time left is under the parsed value plus
+/// this.
+fn reset_resolution(text: &str) -> f64 {
+    match text.trim_end().bytes().rev().find(|b| b"dhms".contains(b)) {
+        Some(b'd') => 86400.0,
+        Some(b'h') => 3600.0,
+        Some(b'm') => 60.0,
+        _ => 1.0,
+    }
 }
 
 /// Normalize the CLI's countdown to at most 5 chars, never seconds: 55m, 4h55m, 6d01h.
@@ -517,9 +535,12 @@ impl AiUsage {
                     if reset == NO_WINDOW {
                         return serde_json::Value::Null;
                     }
+                    // The latest time the truncated countdown allows, so the phone and watch, which
+                    // round down, read what this screen reads: "4h59m" the moment a window starts,
+                    // never "5h00m" (a full window is the unstarted one).
                     let reset_at = updated
                         .zip(parse_duration(reset))
-                        .map(|(base, seconds)| base + seconds);
+                        .map(|(base, seconds)| base + seconds + reset_resolution(reset) - 1.0);
                     json!({
                         "used_percent": pct.clamp(0, 100),
                         "reset_at": reset_at,
@@ -768,23 +789,18 @@ impl AiUsage {
         }
     }
 
-    /// Per provider: logo with "5h 43%   7d 31%" over the bars, then a thick 5h bar and a
-    /// thin 7d bar (plus a second thin 7d bar for Antigravity's Argon pool when present),
-    /// each with its reset countdown in the right-hand column. All bars share one scale.
+    /// Per provider: a large logo spanning "5h 43%   7d 31%" and the bars under it, a thick
+    /// 5h bar and a thin 7d bar (plus a second thin 7d bar for Antigravity's Argon pool when
+    /// present), each with its reset countdown in the right-hand column. All bars share one
+    /// scale.
     fn draw_stacked(&self, d: &mut D, s: &State, w: f64, h: f64, y: f64) {
-        let (f, small) = (bold(22.0), regular(17.0));
-        let logo: f64 = 24.0;
+        let small = regular(18.0);
         let pad = d.t.pad as f64;
         let (text, muted, card) = (d.t.text, d.t.muted, d.t.card);
         let right = w - pad;
-        let bw = right - small.length("6d23h") - 12.0 - pad;
-        let (_, y0, _, y1) = f.bbox("0%");
+        let bar_right = right - small.length("6d23h") - 8.0;
+        let (_, y0, _, y1) = bold(25.0).bbox("0%"); // the header's height, before its size is fitted
         let (_, sy0, _, sy1) = small.bbox("0");
-        // left-aligned header text centred on cy; returns its end
-        let label = |d: &mut D, x: f64, cy: f64, t: &str, fill: Rgb| -> f64 {
-            d.text(x, cy - (y0 + y1) / 2.0, t, &f, fill);
-            x + f.length(t)
-        };
         let n = self.providers.len();
         let block = (h - 2.0 * y) / n as f64;
         let has_three_bars = |p: &str| {
@@ -793,10 +809,9 @@ impl AiUsage {
                 && matches!(s.data.get(p), Some(Value::Usage(..)))
         };
         let any_three_bars = self.providers.iter().any(|p| has_three_bars(p));
-        let logo: f64 = if any_three_bars { 22.0 } else { logo };
-        let bar5_px: f64 = if any_three_bars { 12.0 } else { 16.0 };
-        let bar7_px: f64 = if any_three_bars { 7.0 } else { 8.0 };
-        let head_h = logo.max(y1 - y0);
+        let bar5_px: f64 = if any_three_bars { 12.0 } else { 14.0 };
+        let bar7_px: f64 = if any_three_bars { 8.0 } else { 9.0 };
+        let head_h = y1 - y0;
         let bar5_h = bar5_px.max(sy1 - sy0);
         let bar7_h = bar7_px.max(sy1 - sy0);
         let rows = if d.t.margin.is_some() {
@@ -827,16 +842,62 @@ impl AiUsage {
         } else {
             None
         };
+        // line centres per provider: header, 5h bar, 7d bar(s)
+        let centres: Vec<Vec<f64>> = match &rows {
+            Some(r) => r.clone(),
+            None => self
+                .providers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let top = y + i as f64 * block;
+                    let at: &[f64] = if has_three_bars(p) {
+                        &[0.18, 0.46, 0.70, 0.88]
+                    } else {
+                        &[0.22, 0.56, 0.82]
+                    };
+                    at.iter().map(|k| top + block * k).collect()
+                })
+                .collect(),
+        };
+        let span = |c: &[f64], last: usize| (c[0] - head_h / 2.0, c[last] + bar7_px / 2.0);
+        // one logo size for all: a little under the height of a header and its two bars
+        let logo = (centres
+            .iter()
+            .map(|c| {
+                let (a, b) = span(c, 2);
+                b - a
+            })
+            .fold(f64::INFINITY, f64::min)
+            * 0.82)
+            .floor();
+        let x = pad + logo + 8.0;
+        let bw = bar_right - x;
+        // "5h 99%" over the bars' start and "7d 99%" over their end: bold percents up to
+        // 26 px, their labels a size smaller on the same baseline, half a space between
+        // them and at least a space between the groups
+        let fonts = |size: f64| (bold(size), regular((size * 0.85).round()));
+        let group_w =
+            |f: &crate::text::Font, lf: &crate::text::Font| lf.length("5h") + f.length(" ") * 0.5 + f.length("99%");
+        let (f, lf) = (16..=26)
+            .rev()
+            .map(|size| fonts(size as f64))
+            .find(|(f, lf)| 2.0 * group_w(f, lf) + f.length(" ") <= bw)
+            .unwrap_or_else(|| fonts(16.0));
+        let (_, y0, _, y1) = f.bbox("0%");
+        let (_, _, _, ly1) = lf.bbox("0");
+        // a label left-aligned on the percents' baseline (header centred on cy); returns its end
+        let label = |d: &mut D, x: f64, cy: f64, t: &str, fill: Rgb| -> f64 {
+            d.text(x, cy - (y0 + y1) / 2.0 + y1 - ly1, t, &lf, fill);
+            x + lf.length(t)
+        };
         for (i, p) in self.providers.iter().enumerate() {
             let color = provider(p).3;
-            let top = y + i as f64 * block;
             let three_bars = has_three_bars(p);
-            let head = match &rows {
-                Some(r) => r[i][0],
-                None => top + block * if three_bars { 0.18 } else { 0.22 },
-            };
-            d.icon(pad, px(head - logo / 2.0) as f64, p, logo as i32, 1.0);
-            let x = pad + logo + 12.0;
+            let head = centres[i][0];
+            let (logo_top, logo_bottom) = span(&centres[i], centres[i].len() - 1);
+            let logo_y = px((logo_top + logo_bottom - logo) / 2.0) as f64;
+            d.icon(pad, logo_y, p, logo as i32, 1.0);
             let Value::Usage(five, seven, r5, r7) = &s.data[p] else {
                 let Value::Text(t) = &s.data[p] else {
                     unreachable!()
@@ -848,7 +909,7 @@ impl AiUsage {
             // "5h 43%   7d 31%" over the bars: the 5h group after the logo, the 7d group
             // ending where the bars end; percents right-aligned in 2-digit slots so nothing
             // moves, in plain text: the bars and their pace ticks show how usage is tracking.
-            let (space, pct_w) = (f.length(" "), f.length("99%"));
+            let (space, pct_w) = (f.length(" ") * 0.5, f.length("99%"));
             let ty = head - (y0 + y1) / 2.0;
             let end5 = label(d, x, head, "5h", muted) + space + pct_w;
             let five_text = if r5 == NO_WINDOW {
@@ -863,8 +924,8 @@ impl AiUsage {
                 &f,
                 if r5 == NO_WINDOW { muted } else { text },
             );
-            let end7 = pad + bw;
-            label(d, end7 - pct_w - space - f.length("7d"), head, "7d", muted);
+            let end7 = x + bw;
+            label(d, end7 - pct_w - space - lf.length("7d"), head, "7d", muted);
             let seven_text = if r7 == NO_WINDOW {
                 "n/a".to_string()
             } else {
@@ -906,7 +967,7 @@ impl AiUsage {
                 // five-character timer column, at the same font size, right-aligned
                 // as one group: the expiry sits a fixed gap left of the leftmost
                 // tick, however many show. More than three saved resets still show
-                // three, as on the phone and watch.
+                // three. (The phone and watch show a count on the logo instead.)
                 let counter_font = small.clone();
                 let shown = count.min(MAX_RESET_TICKS);
                 let tick_height = px(sy1 - sy0).max(1) as f64;
@@ -943,62 +1004,29 @@ impl AiUsage {
                 reset: &'a str,
                 color: Rgb,
             }
-            let mut bar_rows: Vec<BarRow<'_>> = if three_bars {
-                let (row5, row7) = match &rows {
-                    Some(r) => (r[i][1], r[i][2]),
-                    None => (top + block * 0.46, top + block * 0.70),
-                };
-                vec![
-                    BarRow {
-                        win: "5h",
-                        cy: row5,
-                        bh: bar5_px,
-                        pct: *five,
-                        pace: pace5,
-                        reset: r5.as_str(),
-                        color,
-                    },
-                    BarRow {
-                        win: "7d",
-                        cy: row7,
-                        bh: bar7_px,
-                        pct: *seven,
-                        pace: pace7,
-                        reset: r7.as_str(),
-                        color,
-                    },
-                ]
-            } else {
-                let (row5, row7) = match &rows {
-                    Some(r) => (r[i][1], r[i][2]),
-                    None => (top + block * 0.56, top + block * 0.82),
-                };
-                vec![
-                    BarRow {
-                        win: "5h",
-                        cy: row5,
-                        bh: bar5_px,
-                        pct: *five,
-                        pace: pace5,
-                        reset: r5.as_str(),
-                        color,
-                    },
-                    BarRow {
-                        win: "7d",
-                        cy: row7,
-                        bh: bar7_px,
-                        pct: *seven,
-                        pace: pace7,
-                        reset: r7.as_str(),
-                        color,
-                    },
-                ]
-            };
+            let (row5, row7) = (centres[i][1], centres[i][2]);
+            let mut bar_rows: Vec<BarRow<'_>> = vec![
+                BarRow {
+                    win: "5h",
+                    cy: row5,
+                    bh: bar5_px,
+                    pct: *five,
+                    pace: pace5,
+                    reset: r5.as_str(),
+                    color,
+                },
+                BarRow {
+                    win: "7d",
+                    cy: row7,
+                    bh: bar7_px,
+                    pct: *seven,
+                    pace: pace7,
+                    reset: r7.as_str(),
+                    color,
+                },
+            ];
             if three_bars && let Some((argon_pct, argon_reset)) = &s.agy_argon {
-                let row_argon = match &rows {
-                    Some(r) => r[i][3],
-                    None => top + block * 0.88,
-                };
+                let row_argon = centres[i][3];
                 bar_rows.push(BarRow {
                     win: "7d",
                     cy: row_argon,
@@ -1023,17 +1051,17 @@ impl AiUsage {
                     continue;
                 }
                 let by = px(cy - bh / 2.0) as f64;
-                d.bar(pad, by, bw, bh, pct as f64, Some(bar_color), 1.0);
+                d.bar(x, by, bw, bh, pct as f64, Some(bar_color), 1.0);
                 if win == "7d" && self.session_pct != 0.0 && bw * self.session_pct / 100.0 >= 2.0 {
                     // Skip notches too close to distinguish on this bar.
                     for k in 1..(100.0 / self.session_pct).ceil() as i64 {
-                        let nx = pad + pyround(bw * k as f64 * self.session_pct / 100.0);
+                        let nx = x + pyround(bw * k as f64 * self.session_pct / 100.0);
                         d.line(&[(nx, by), (nx, by + bh - 1.0)], card, 1);
                     }
                 }
                 if let Some(pace) = pace {
                     // usage target at this point in the window
-                    let mx = pyround(pad + bw * pace / 100.0);
+                    let mx = pyround(x + bw * pace / 100.0);
                     d.rectangle(mx - 1.0, by - 2.0, mx, by + bh + 1.0, text);
                 }
                 // an unused window hasn't started its clock: show the full span it will get
@@ -1051,7 +1079,7 @@ impl AiUsage {
                 }
             }
             if self.freshness_text(s, p).is_some() {
-                d.stale_mark(pad + logo - 12.0, (px(head - logo / 2.0) - 6) as f64, 18.0);
+                d.stale_mark(pad + logo - 12.0, logo_y - 6.0, 18.0);
             }
         }
     }
@@ -1309,6 +1337,54 @@ impl Widget for AiUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_started_window_counts_down_from_just_under_its_length() {
+        assert_eq!(reset_text("17999s"), "4h59m");
+        assert_eq!(reset_text("604799s"), "6d23h");
+        assert_eq!(shown_reset("not started", "5h"), "5h00m");
+        assert_eq!(shown_reset("not started", "7d"), "7d00h");
+        // The feed's reset time is the latest the truncated text allows, so rounding down
+        // reproduces the text.
+        for (text, resolution) in [("4h59m", 60.0), ("6d23h", 3600.0), ("12m30s", 1.0), ("17999s", 1.0)] {
+            assert_eq!(reset_resolution(text), resolution, "{text}");
+            let latest = parse_duration(text).unwrap() + resolution - 1.0;
+            assert_eq!(reset_text(&format!("{latest}s")), reset_text(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_workweek_tick_follows_working_hours() {
+        // defaults: work 9-18 Mon-Fri (1), other waking weekday hours 0.25, waking weekend
+        // hours 0.15, asleep 1-7. A window from Monday 09:00 to the next Monday 09:00 holds
+        // Monday 9-1 (10.75), Tue-Fri 7-1 (4 x 11.25), Sat and Sun 7-1 (2 x 2.7) and next
+        // Monday 7-9 (0.5): 61.65 in all.
+        let ww = WorkWeek::new(&Opts::default()).unwrap();
+        let at = |d: u32, h: u32| {
+            let day = chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+            local_ts(&day.and_hms_opt(h, 0, 0).unwrap())
+        };
+        let end = at(14, 9); // Monday
+        let pace = |t: f64| ww.pace(t, end - t);
+        let total = 61.65;
+        for (when, behind, what) in [
+            (at(7, 9), 0.0, "Monday 09:00, the window opens"),
+            (at(7, 18), 9.0, "Monday's work day"),
+            (at(8, 1), 10.75, "Monday evening, to bed"),
+            (at(8, 7), 10.75, "asleep: the tick stands still"),
+            (at(11, 18), 54.0, "Friday 18:00"),
+            (at(12, 1), 55.75, "Friday night"),
+            (at(14, 1), 61.15, "the weekend is light"),
+            (end, total, "Monday 09:00, the reset"),
+        ] {
+            let want = 100.0 * behind / total;
+            assert!((pace(when) - want).abs() < 0.01, "{what}: {} vs {want}", pace(when));
+        }
+        // a work hour moves the tick 4x an evening hour and ~6.7x a weekend hour
+        let step = |t: f64| pace(t + 3600.0) - pace(t);
+        assert!((step(at(9, 10)) / step(at(9, 20)) - 4.0).abs() < 1e-6);
+        assert!((step(at(9, 10)) / step(at(12, 12)) - 1.0 / 0.15).abs() < 1e-6);
+    }
 
     #[test]
     fn every_provider_uses_the_default_minute_for_quota_freshness() {
