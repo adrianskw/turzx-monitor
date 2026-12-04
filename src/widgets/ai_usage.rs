@@ -11,15 +11,15 @@ use crate::theme::{self, D, bold, pct_text, px, pyround, regular, size_of};
 use crate::util::{from_ts, local_ts, mono, now, run};
 use crate::widget::{Opts, Widget, interval};
 
-/// (name, label, command, brand color): the same CLIs the Omarchy bar widgets use.
+/// (name, label, command, brand color). Claude needs no command: Claude Code's status line
+/// leaves its limits in a file (see `fetch_claude`).
 const PROVIDERS: [(&str, &str, &str, Rgb); 3] = [
-    ("claude", "Claude", "claude-usage", [222, 115, 86]),
-    ("codex", "Codex", "codex-usage", [116, 170, 156]),
+    ("claude", "Claude", "", [222, 115, 86]),
+    ("codex", "Codex", "codex", [116, 170, 156]),
     ("agy", "Antigravity", "agy", [80, 140, 245]),
 ];
 /// Dedicated Argon weekly bar/percentage tint: brighter sky-blue paired with Antigravity blue.
 const ARGON_COLOR: Rgb = [135, 185, 255];
-const FORMAT: &str = "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}";
 const WEEK: f64 = 7.0 * 86400.0;
 const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the span.
 /// Saved resets beyond this many draw no extra ticks (the column has room for three).
@@ -68,10 +68,13 @@ pub fn parse_duration(text: &str) -> Option<f64> {
             }
         };
         total += text[i..j].parse::<f64>().unwrap_or(0.0) * unit;
+        if !total.is_finite() {
+            return None;
+        }
         found = true;
         i = j + 1;
     }
-    found.then_some(total)
+    (found && total.is_finite()).then_some(total)
 }
 
 /// The step of a countdown's last unit: "6d23h" counts in hours, "4h59m" in minutes, "12m30s" and
@@ -151,7 +154,7 @@ fn hours_span(
         s.parse().map_err(|_| err())
     };
     let (start, end) = (num(a)?, num(b)?);
-    if start > 24 || end > 24 {
+    if start > 24 || end > 36 || start == end || (end > 24 && (end <= start || end - start > 24)) {
         return Err(err());
     }
     Ok((start, if end > start { end } else { end + 24 }))
@@ -233,6 +236,9 @@ impl WorkWeek {
 
     /// Percent of the window's weight elapsed at `now` (unix), given seconds to its reset.
     fn pace(&self, now: f64, remaining: f64) -> f64 {
+        if !remaining.is_finite() || remaining < 0.0 {
+            return 100.0;
+        }
         let end = now + remaining;
         let start = end - WEEK;
         let (mut done, mut total) = (0.0, 0.0);
@@ -243,7 +249,7 @@ impl WorkWeek {
             let hour = local.date().and_hms_opt(local.hour(), 0, 0).unwrap() + TimeDelta::hours(1);
             let mut nxt = end.min(local_ts(&hour));
             if nxt <= at {
-                nxt = at + 3600.0;
+                nxt = end.min(at + 3600.0);
             }
             let w = self.weight(&from_ts((at + nxt) / 2.0)) * (nxt - at);
             total += w;
@@ -275,6 +281,7 @@ struct ResetInventory {
 }
 
 impl ResetInventory {
+    /// `{"observed_at": t, "grants": [{"count": n, "expires_at": t|null}]}`
     fn parse(data: &serde_json::Value) -> Option<Self> {
         let grants = data
             .get("grants")?
@@ -318,18 +325,6 @@ impl ResetInventory {
         }
         (count <= 1000).then_some((count, expiry))
     }
-}
-
-fn fetch_reset_inventory(provider: &str) -> Option<ResetInventory> {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/reset_credits.py");
-    let (out, status) = run("/usr/bin/python3", &[script, provider], 20.0, None, None)?;
-    if status != 0 {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_str(&out).ok()?;
-    let inventory = ResetInventory::parse(&data)?;
-    inventory.status(now())?;
-    Some(inventory)
 }
 
 struct State {
@@ -376,26 +371,175 @@ fn run_cli(
         .ok_or_else(|| "TimeoutExpired".to_string())
 }
 
-/// The codex-usage CLI caches the raw response, including earned reset credits.
-/// Only trust a fresh cache from the usage fetch, and never print its account data.
-fn codex_reset_credits() -> Option<u32> {
-    let path = std::path::PathBuf::from(std::env::var_os("HOME")?)
-        .join(".cache/waybar-ai-usage/codex.json");
-    let modified = path.metadata().ok()?.modified().ok()?;
-    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
-    if age > std::time::Duration::from_secs(75) {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    parse_codex_reset_credits(&data)
+/// What one Codex reading holds: the two windows, the saved-reset count, and (when asked for)
+/// each saved reset's expiry.
+struct CodexReading {
+    usage: Value,
+    credits: Option<u32>,
+    inventory: Option<ResetInventory>,
 }
 
-fn parse_codex_reset_credits(data: &serde_json::Value) -> Option<u32> {
-    let count = data
-        .get("rate_limit_reset_credits")?
-        .get("available_count")?
-        .as_u64()?;
-    u32::try_from(count).ok()
+/// Codex's own app server (`codex app-server`, JSON-RPC over stdio) reports the account's
+/// limits and saved resets with the CLI's login; nothing here sees the login itself.
+/// `details` asks for each saved reset's expiry too, a separate backend lookup, so it's only
+/// asked for every few minutes.
+fn fetch_codex(cmd: &str, details: bool) -> Result<CodexReading, String> {
+    let request = |id: u32, method: &str, params: serde_json::Value| {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            .to_string()
+    };
+    let input = [
+        request(
+            1,
+            "initialize",
+            serde_json::json!({
+                "clientInfo": {"name": "turzx", "title": null, "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": false, "requestAttestation": false},
+            }),
+        ),
+        serde_json::json!({"jsonrpc": "2.0", "method": "initialized"}).to_string(),
+        request(
+            2,
+            "account/rateLimits/read",
+            serde_json::json!({"excludeResetCreditDetails": !details}),
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    if crate::util::which(cmd).is_none() {
+        return Err("FileNotFoundError".into());
+    }
+    let reply = crate::util::run_session(cmd, &["app-server"], &input, 45.0, |line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|m| m.get("id").and_then(|id| id.as_u64()) == Some(2))
+    })
+    .ok_or_else(|| "TimeoutExpired".to_string())?;
+    let reply: serde_json::Value = serde_json::from_str(&reply).map_err(json_err)?;
+    if reply.get("error").is_some() {
+        return Err("RpcError".into());
+    }
+    parse_codex_limits(key(&reply, "result")?, now(), details)
+}
+
+fn parse_codex_limits(
+    result: &serde_json::Value,
+    at: f64,
+    details: bool,
+) -> Result<CodexReading, String> {
+    let limits = key(result, "rateLimits")?;
+    let window = |name: &str, span: f64| -> Result<(i64, String), String> {
+        let w = match limits.get(name) {
+            None | Some(serde_json::Value::Null) => return Ok((0, NO_WINDOW.into())),
+            Some(w) => w,
+        };
+        let used = key(w, "usedPercent")?.as_f64().ok_or("TypeError")?;
+        if !used.is_finite() {
+            return Err("ValueError".into());
+        }
+        let used = pyround(used.clamp(0.0, 1000.0)) as i64;
+        let reset = match w.get("resetsAt").and_then(|r| r.as_f64()) {
+            Some(end) if end.is_finite() => {
+                let left = end - at;
+                // an untouched window's reset just trails the clock
+                if used == 0 && left >= span - 120.0 {
+                    "not started".to_string()
+                } else {
+                    format!("{}s", (left as i64).max(0))
+                }
+            }
+            _ => "not started".to_string(),
+        };
+        Ok((used, reset))
+    };
+    let (five, r5) = window("primary", 5.0 * 3600.0)?;
+    let (seven, r7) = window("secondary", WEEK)?;
+    let resets = result.get("rateLimitResetCredits").filter(|c| !c.is_null());
+    let credits = resets
+        .and_then(|c| c.get("availableCount")?.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    // details: one grant per available credit with its expiry; null rows mean the count alone
+    let inventory = resets
+        .filter(|_| details)
+        .and_then(|c| c.get("credits")?.as_array())
+        .map(|rows| ResetInventory {
+            grants: rows
+                .iter()
+                .filter(|r| r.get("status").and_then(|s| s.as_str()) == Some("available"))
+                .map(|r| ResetGrant {
+                    count: 1,
+                    expires_at: r.get("expiresAt").and_then(|t| t.as_f64()),
+                })
+                .collect(),
+            observed_at: at,
+        });
+    Ok(CodexReading {
+        usage: Value::Usage(five, seven, r5, r7),
+        credits,
+        inventory,
+    })
+}
+
+/// Where Claude Code's status line (`scripts/claude_statusline.py`) leaves the 5h and 7d
+/// limits it is given.
+fn claude_limits_path() -> Option<std::path::PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
+    Some(cache.join("turzx/claude-limits.json"))
+}
+
+/// Claude's 5h and 7d limits as Claude Code last saw them. They change only through use, so an
+/// old reading stays right until a window resets (then it reads unused), except for use on
+/// claude.ai, which shows up at Claude Code's next reply.
+fn fetch_claude() -> Result<Value, String> {
+    let path = claude_limits_path().ok_or("KeyError")?;
+    let text = std::fs::read_to_string(path).map_err(|_| "no Claude Code reading".to_string())?;
+    let data: serde_json::Value = serde_json::from_str(&text).map_err(json_err)?;
+    parse_claude_limits(&data, now())
+}
+
+/// Claude's saved resets from `scripts/claude_resets.py`, which asks claude.ai with the
+/// browser's login (Claude Code's status line doesn't carry them). Only counts and expiry
+/// times come back; the cookies stay in the helper.
+fn fetch_claude_resets() -> Option<ResetInventory> {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/claude_resets.py");
+    let (out, status) = run("/usr/bin/python3", &[script], 20.0, None, None)?;
+    if status != 0 {
+        return None;
+    }
+    let inventory = ResetInventory::parse(&serde_json::from_str(&out).ok()?)?;
+    inventory.status(now())?;
+    Some(inventory)
+}
+
+fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, String> {
+    let window = |name: &str| -> Result<(i64, String), String> {
+        let w = match data.get(name) {
+            None | Some(serde_json::Value::Null) => return Ok((0, "not started".into())),
+            Some(w) => w,
+        };
+        let used = key(w, "used_percentage")?.as_f64().ok_or("TypeError")?;
+        let end = key(w, "resets_at")?.as_f64().ok_or("TypeError")?;
+        if !used.is_finite() || !end.is_finite() {
+            return Err("ValueError".into());
+        }
+        if end <= at {
+            return Ok((0, "not started".into())); // reset since: unused until the next reply
+        }
+        Ok((
+            pyround(used.clamp(0.0, 1000.0)) as i64,
+            format!("{}s", (end - at) as i64),
+        ))
+    };
+    if data.get("five_hour").is_none_or(|w| w.is_null())
+        && data.get("seven_day").is_none_or(|w| w.is_null())
+    {
+        return Err("ValueError".into());
+    }
+    let (five, r5) = window("five_hour")?;
+    let (seven, r7) = window("seven_day")?;
+    Ok(Value::Usage(five, seven, r5, r7))
 }
 
 /// Fetch Gemini and Argon quota pools together; third-party model quotas are excluded.
@@ -491,27 +635,6 @@ fn parse_agy_group(group: &serde_json::Value) -> Result<Value, String> {
     let (five, r5) = found.get("5h").cloned().unwrap_or((0, NO_WINDOW.into()));
     let (seven, r7) = found.get("7d").cloned().unwrap_or((0, NO_WINDOW.into()));
     Ok(Value::Usage(five, seven, r5, r7))
-}
-
-fn fetch(cmd: &str) -> Result<Value, String> {
-    let out = run_cli(
-        cmd,
-        &["--waybar", "--show-5h", "--format", FORMAT],
-        None,
-        None,
-    )?;
-    let v: serde_json::Value = serde_json::from_str(&out).map_err(json_err)?;
-    let text = key(&v, "text")?.as_str().ok_or("AttributeError")?;
-    let parts: Vec<&str> = text.split('|').collect();
-    let [five, seven, r5, r7] = parts[..] else {
-        return Err("ValueError".into());
-    };
-    let int = |s: &str| {
-        s.trim()
-            .parse::<i64>()
-            .map_err(|_| "ValueError".to_string())
-    };
-    Ok(Value::Usage(int(five)?, int(seven)?, r5.into(), r7.into()))
 }
 
 impl AiUsage {
@@ -870,7 +993,8 @@ impl AiUsage {
             })
             .fold(f64::INFINITY, f64::min)
             * 0.82)
-            .floor();
+            .floor()
+            .max(1.0);
         let x = pad + logo + 8.0;
         let bw = bar_right - x;
         // "5h 99%" over the bars' start and "7d 99%" over their end: bold percents up to
@@ -1143,49 +1267,72 @@ impl Widget for AiUsage {
     fn update(&self) {
         for p in &self.providers {
             let cmd = provider(p).2;
-            let (result, agy_argon) = if p == "agy" {
-                match fetch_agy(cmd) {
-                    Ok((usage, argon)) => (Ok(usage), Some(argon)),
-                    Err(error) => (Err(error), None),
+            let mut agy_argon = None;
+            let mut codex = None;
+            let mut claude_resets = None;
+            let result = match p.as_str() {
+                "agy" => fetch_agy(cmd).map(|(usage, argon)| {
+                    agy_argon = Some(argon);
+                    usage
+                }),
+                "codex" => {
+                    // each saved reset's expiry is a separate lookup: every few minutes
+                    let details = {
+                        let mut s = self.state.lock().unwrap();
+                        let due = s
+                            .reset_tried
+                            .get(p)
+                            .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
+                        if due {
+                            s.reset_tried.insert(p.clone(), mono());
+                        }
+                        due
+                    };
+                    fetch_codex(cmd, details).map(|reading| {
+                        codex = Some((reading.credits, reading.inventory));
+                        reading.usage
+                    })
                 }
-            } else {
-                (fetch(cmd), None)
-            };
-            let reset_credits = if p == "codex" && result.is_ok() {
-                codex_reset_credits()
-            } else {
-                None
-            };
-            let poll_resets = if matches!(p.as_str(), "claude" | "codex") && result.is_ok() {
-                let mut s = self.state.lock().unwrap();
-                let due = s
-                    .reset_tried
-                    .get(p)
-                    .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
-                if due {
-                    s.reset_tried.insert(p.clone(), mono());
+                _ => {
+                    // saved resets come from claude.ai with the browser's login, every few
+                    // minutes; a failed poll keeps the last one until it ages out (600 s)
+                    let due = {
+                        let mut s = self.state.lock().unwrap();
+                        let due = s
+                            .reset_tried
+                            .get(p)
+                            .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
+                        if due {
+                            s.reset_tried.insert(p.clone(), mono());
+                        }
+                        due
+                    };
+                    if due && let Some(inventory) = fetch_claude_resets() {
+                        claude_resets = Some(inventory);
+                    }
+                    fetch_claude()
                 }
-                due
-            } else {
-                false
-            };
-            let inventory = if poll_resets {
-                fetch_reset_inventory(p)
-            } else {
-                None
             };
             let mut s = self.state.lock().unwrap();
             if let Some(argon) = agy_argon {
                 s.agy_argon = argon;
             }
-            if poll_resets || result.is_err() {
-                s.reset_inventory.remove(p);
-                if let Some(inventory) = inventory {
-                    s.reset_inventory.insert(p.clone(), inventory);
-                }
+            if let Some(inventory) = claude_resets {
+                s.reset_inventory.insert(p.clone(), inventory);
             }
             if p == "codex" {
-                s.reset_credits = reset_credits;
+                match codex.take() {
+                    Some((credits, inventory)) => {
+                        s.reset_credits = credits;
+                        if let Some(inventory) = inventory {
+                            s.reset_inventory.insert(p.clone(), inventory);
+                        }
+                    }
+                    None => {
+                        s.reset_credits = None;
+                        s.reset_inventory.remove(p);
+                    }
+                }
             }
             match result {
                 Ok(v) => {
@@ -1423,37 +1570,93 @@ mod tests {
 
     #[test]
     fn saved_reset_expiry_updates_between_fetches() {
-        let data = serde_json::json!({"observed_at": 100.0, "grants": [
-            {"count": 1, "expires_at": 150.0}, {"count": 2, "expires_at": 300.0}
-        ]});
-        let inventory = ResetInventory::parse(&data).unwrap();
+        let grant = |count, end| ResetGrant {
+            count,
+            expires_at: Some(end),
+        };
+        let inventory = ResetInventory {
+            grants: vec![grant(1, 150.0), grant(2, 300.0)],
+            observed_at: 100.0,
+        };
         assert_eq!(inventory.status(149.0), Some((3, Some(150.0))));
         assert_eq!(inventory.status(150.0), Some((2, Some(300.0))));
         assert_eq!(inventory.status(701.0), None);
     }
 
+    /// `account/rateLimits/read` from `codex app-server`, trimmed to what is read.
+    fn codex_result(details: bool) -> serde_json::Value {
+        serde_json::json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 5, "windowDurationMins": 300, "resetsAt": 1000.0 + 4.0 * 3600.0},
+                "secondary": {"usedPercent": 0, "windowDurationMins": 10080, "resetsAt": 1000.0 + WEEK},
+                "credits": {"hasCredits": false, "balance": "0"}
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 2,
+                "credits": details.then(|| serde_json::json!([
+                    {"status": "available", "expiresAt": 9000.0},
+                    {"status": "redeemed", "expiresAt": 5000.0},
+                    {"status": "available", "expiresAt": 7000.0}
+                ]))
+            }
+        })
+    }
+
     #[test]
-    fn earned_reset_count_is_optional_and_distinct_from_purchased_credits() {
-        assert_eq!(
-            parse_codex_reset_credits(&serde_json::json!({
-                "credits": {"balance": "0"},
-                "rate_limit_reset_credits": {"available_count": 3}
-            })),
-            Some(3)
-        );
-        assert_eq!(
-            parse_codex_reset_credits(&serde_json::json!({
-                "rate_limit_reset_credits": {"available_count": 0}
-            })),
-            Some(0)
-        );
-        assert_eq!(parse_codex_reset_credits(&serde_json::json!({})), None);
-        assert_eq!(
-            parse_codex_reset_credits(&serde_json::json!({
-                "rate_limit_reset_credits": {"available_count": -1}
-            })),
-            None
-        );
+    fn codex_limits_and_saved_resets_come_from_its_app_server() {
+        let reading = parse_codex_limits(&codex_result(true), 1000.0, true).unwrap();
+        let Value::Usage(five, seven, r5, r7) = reading.usage else {
+            panic!("usage expected")
+        };
+        assert_eq!((five, seven), (5, 0));
+        assert_eq!(r5, "14400s");
+        assert_eq!(r7, "not started", "an unused window's reset trails the clock");
+        assert_eq!(reading.credits, Some(2));
+        let inventory = reading.inventory.expect("details asked for");
+        assert_eq!(inventory.status(1000.0), Some((2, Some(7000.0))), "redeemed ones don't count");
+
+        let reading = parse_codex_limits(&codex_result(false), 1000.0, false).unwrap();
+        assert_eq!(reading.credits, Some(2));
+        assert!(reading.inventory.is_none(), "the count alone keeps the last expiry");
+
+        let mut no_resets = codex_result(false);
+        no_resets["rateLimitResetCredits"] = serde_json::Value::Null;
+        no_resets["rateLimits"]["secondary"] = serde_json::Value::Null;
+        let reading = parse_codex_limits(&no_resets, 1000.0, false).unwrap();
+        assert_eq!(reading.credits, None);
+        let Value::Usage(_, _, _, r7) = reading.usage else {
+            panic!("usage expected")
+        };
+        assert_eq!(r7, NO_WINDOW);
+    }
+
+    #[test]
+    fn claude_saved_resets_come_from_the_browser_login_helper() {
+        let data = serde_json::json!({"observed_at": 1000.0, "grants": [
+            {"count": 1, "expires_at": 5000.0}, {"count": 2, "expires_at": null},
+            {"count": 1, "expires_at": 1100.0}]});
+        let inventory = ResetInventory::parse(&data).unwrap();
+        assert_eq!(inventory.status(1050.0), Some((4, Some(1100.0))));
+        assert_eq!(inventory.status(1200.0), Some((3, Some(5000.0))));
+        assert_eq!(inventory.status(1700.0), None); // older than ten minutes
+        assert!(ResetInventory::parse(&serde_json::json!({"grants": []})).is_none());
+    }
+
+    #[test]
+    fn claude_limits_come_from_claude_codes_status_line() {
+        let data = serde_json::json!({
+            "observed_at": 900.0,
+            "five_hour": {"used_percentage": 12.6, "resets_at": 1000.0 + 3600.0},
+            "seven_day": {"used_percentage": 41.0, "resets_at": 500.0}
+        });
+        let Ok(Value::Usage(five, seven, r5, r7)) = parse_claude_limits(&data, 1000.0) else {
+            panic!("usage expected")
+        };
+        assert_eq!((five, r5.as_str()), (13, "3600s"));
+        assert_eq!((seven, r7.as_str()), (0, "not started"), "reset since the reading");
+        assert!(parse_claude_limits(&serde_json::json!({"observed_at": 1.0}), 1000.0).is_err());
+        let bad = serde_json::json!({"five_hour": {"used_percentage": "x", "resets_at": 2000.0}});
+        assert!(parse_claude_limits(&bad, 1000.0).is_err());
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub fn local_ts(dt: &NaiveDateTime) -> f64 {
 /// Local wall-clock time of a unix time (Python datetime.fromtimestamp()).
 pub fn from_ts(ts: f64) -> NaiveDateTime {
     let secs = ts.floor();
-    let nanos = ((ts - secs) * 1e9) as u32;
+    let nanos = (((ts - secs) * 1e9).clamp(0.0, 999_999_999.0)) as u32;
     Local
         .timestamp_opt(secs as i64, nanos)
         .single()
@@ -99,7 +99,7 @@ pub fn run(
     }
     let mut child = c.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout);
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout.min(86_400.0));
     let mut out = Vec::new();
     let mut eof = false;
     let mut status = None;
@@ -152,11 +152,14 @@ pub fn run(
         match stdout.read(&mut buf) {
             Ok(0) => eof = true,
             Ok(n) if out.len() + n <= MAX_OUTPUT => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(_) | Err(_) => break None,
         }
     };
     if result.is_none() {
-        if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        if let Ok(group) = libc::pid_t::try_from(child.id())
+            && group > 0
+        {
             // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
             unsafe { libc::kill(-group, libc::SIGKILL) };
         }
@@ -164,6 +167,79 @@ pub fn run(
         let _ = child.wait();
     }
     result
+}
+
+/// Runs a line-based server (JSON-RPC over stdio): writes `input`, keeps stdin open, and reads
+/// stdout until a line satisfies `done`, which is returned. The process group is killed then,
+/// or at `timeout`, or when the output passes 4 MiB; None if no line matched.
+pub fn run_session(
+    cmd: &str,
+    args: &[&str],
+    input: &str,
+    timeout: f64,
+    done: impl Fn(&str) -> bool,
+) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+    if !timeout.is_finite() || timeout <= 0.0 {
+        return None;
+    }
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let group = libc::pid_t::try_from(child.id()).ok().filter(|g| *g > 0);
+    let kill = |child: &mut std::process::Child| {
+        if let Some(group) = group {
+            // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        kill(&mut child);
+        return None;
+    };
+    if stdin.write_all(input.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+        kill(&mut child);
+        return None;
+    }
+    // The reader thread ends when the pipe closes, which killing the group guarantees.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stdout.take(MAX_OUTPUT));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match lines.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout.min(86_400.0));
+    let found = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) if done(&line) => break Some(line),
+            Ok(_) => continue,
+            Err(_) => break None, // timed out, or the server closed its output
+        }
+    };
+    drop(stdin);
+    kill(&mut child);
+    found
 }
 
 /// The path of an executable on $PATH, like shutil.which().
@@ -185,6 +261,18 @@ pub fn which(cmd: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_stops_at_the_answer_and_keeps_stdin_open_till_then() {
+        // the server answers only after reading its input, then would idle for 30 s
+        let started = Instant::now();
+        let script = "read a; read b; echo \"noise\"; echo \"$a$b\"; sleep 30";
+        let line = run_session("/bin/sh", &["-c", script], "x\ny\n", 5.0, |l| l.contains("xy"));
+        assert_eq!(line.as_deref(), Some("xy\n"));
+        assert!(started.elapsed().as_secs_f64() < 4.0);
+        let none = run_session("/bin/sh", &["-c", "sleep 30"], "", 0.3, |_| true);
+        assert!(none.is_none());
+    }
 
     #[test]
     fn command_output_and_exit_status() {
