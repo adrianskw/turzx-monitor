@@ -8,6 +8,10 @@ the tile and saves a screenshot per scenario. Nothing touches the real watch.
     scripts/tile_preview.py                 # build, then render every scenario
     scripts/tile_preview.py widest typical  # just these
     scripts/tile_preview.py --no-build --stop
+    scripts/tile_preview.py --idle 30       # keep the emulator up for 30 idle minutes
+
+The emulator stays up between runs so iterating doesn't pay for a boot each time, and shuts
+itself down after `--idle` minutes (10 by default) without a run; `--stop` shuts it at once.
 
 Each PNG gets a `-guide` twin showing the safe circle and the top and bottom clearances.
 The script measures how far the tile content reaches toward those limits.
@@ -37,6 +41,9 @@ SAFE_DP = 114  # usage rows keep their ink within this radius (see WatchTileLayo
 TOP_CLEARANCE_DP = 28
 BOTTOM_CLEARANCE_DP = 50
 PX_PER_DP = 2
+AVD = "turzx-preview"
+LAST_RUN = OUT / ".last-run"  # touched by each run; the idle watcher reads its age
+WATCHER_LOCK = OUT / ".idle-watcher.lock"
 
 H, D = 3600, 86400
 
@@ -128,7 +135,7 @@ def ensure_emulator():
         return
     env = dict(os.environ, ANDROID_AVD_HOME=str(AVD_HOME))
     log = open(OUT / "emulator.log", "w")
-    subprocess.Popen(["mise", "exec", "--", "emulator", "-avd", "turzx-preview", "-no-snapshot-save",
+    subprocess.Popen(["mise", "exec", "--", "emulator", "-avd", AVD, "-no-snapshot-save",
                       "-no-window", "-no-audio"], cwd=GRADLE_ROOT, env=env, stdout=log,
                      stderr=subprocess.STDOUT, start_new_session=True)
     deadline = time.time() + 300
@@ -143,6 +150,37 @@ def ensure_emulator():
     adb("shell", "wm", "density", "320")
     adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
     time.sleep(20)  # first-boot prompts settle before the first render
+
+
+def ours():
+    """True if emulator-5554 is this script's AVD (not `watch emu`'s, which is left alone)."""
+    r = adb("emu", "avd", "name", check=False)
+    return r.returncode == 0 and r.stdout.splitlines()[:1] == [AVD]
+
+
+def watch_idle(minutes):
+    """Shut the preview emulator down once no run has touched LAST_RUN for `minutes`."""
+    import fcntl
+    lock = open(WATCHER_LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # another watcher is already on it
+    while EMU in run("adb", "devices").stdout and ours():
+        try:  # the latest run's --idle wins over the one this watcher started with
+            minutes = float(LAST_RUN.read_text() or minutes)
+            idle = time.time() - LAST_RUN.stat().st_mtime
+        except (OSError, ValueError):
+            idle = math.inf
+        if idle >= minutes * 60:
+            adb("emu", "kill", check=False)
+            return
+        time.sleep(60)
+
+
+def start_idle_watcher(minutes):
+    subprocess.Popen([sys.executable, __file__, "--watch-idle", str(minutes)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def focus():
@@ -260,16 +298,23 @@ def main():
     ap.add_argument("scenarios", nargs="*", default=list(SCENARIOS))
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--stop", action="store_true", help="shut the emulator down afterwards")
+    ap.add_argument("--idle", type=float, default=10, metavar="MIN",
+                    help="shut the emulator down after MIN minutes without a run (default 10)")
+    ap.add_argument("--watch-idle", type=float, help=argparse.SUPPRESS)
     ap.add_argument("-v", "--verbose", action="store_true", help="print each line's extent and radius")
     args = ap.parse_args()
+    if args.watch_idle is not None:
+        return watch_idle(args.watch_idle)
     global VERBOSE
     VERBOSE = args.verbose
     OUT.mkdir(parents=True, exist_ok=True)
+    LAST_RUN.touch()  # a waiting idle watcher leaves the emulator up for this run
     if not args.no_build:
         mise("./gradlew", "-q", ":android:wear:assembleDebug")
     ensure_emulator()
     install(APK)
     for name in args.scenarios:
+        LAST_RUN.touch()
         tile, usage, sessions = SCENARIOS[name]
         png = render(name, tile, usage, sessions)
         print(png.relative_to(ROOT))
@@ -278,8 +323,11 @@ def main():
         print(f"    furthest ink {worst:.1f} dp at {spot}{flag}")
         flag = "" if top >= TOP_CLEARANCE_DP and bottom >= BOTTOM_CLEARANCE_DP else "  ** icon clearance too small"
         print(f"    clear space {top:.1f} dp above, {bottom:.1f} dp below{flag}")
-    if args.stop:
+    LAST_RUN.write_text(str(args.idle))
+    if args.stop or args.idle <= 0:
         adb("emu", "kill", check=False)
+    else:
+        start_idle_watcher(args.idle)
 
 
 if __name__ == "__main__":
