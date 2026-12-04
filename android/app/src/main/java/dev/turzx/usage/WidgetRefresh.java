@@ -100,7 +100,7 @@ public final class WidgetRefresh extends JobService {
         }
         EventLog.log(context, "phone", "refresh.now", "manual", manual,
                 "user", userRequested, "expedited", false);
-        return scheduler.schedule(job(context, id).setOverrideDeadline(0).build())
+        return scheduler.schedule(job(context, id).setMinimumLatency(0).build())
                 == JobScheduler.RESULT_SUCCESS;
     }
 

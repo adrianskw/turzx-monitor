@@ -38,6 +38,9 @@ abstract class AgentComplication extends ComplicationDataSourceService {
                                       @NonNull ComplicationRequestListener listener) {
         try {
             var reading = WatchStore.read(this);
+            if (reading.state().isEmpty()) {
+                WatchStore.hydrate(this);
+            }
             var data = build(reading);
             EventLog.log(this, "watch", "complication", "source", waitingOnly() ? "waiting" : "agents",
                     "slot", request.getComplicationInstanceId(), "shown", data.getType() != ComplicationType.NO_DATA,
@@ -65,23 +68,28 @@ abstract class AgentComplication extends ComplicationDataSourceService {
         if (counts.waiting() > 0 && !reading.waitingStale()) {
             // One waiting agent is named by its tool, with its topic as the title.
             var first = snapshot.agents.stream().filter(a -> a.state() == AgentState.WAITING).findFirst();
-            String text = counts.waiting() == 1 && first.isPresent()
+            boolean single = counts.waiting() == 1 && first.isPresent();
+            String text = single
                     ? getString(R.string.complication_waiting_one, getString(first.get().toolLabel()))
                     : getString(R.string.watch_count_waiting, counts.waiting());
-            String title = first.map(a -> WatchText.topic(this, a)).orElse(null);
+            String title = single ? WatchText.topic(this, first.get()) : null;
             return shortText(text, title)
                     .setValidTimeRange(TimeRange.before(
                             Instant.ofEpochMilli(reading.fetchedAt() + reading.waitingMaxAge())))
                     .build();
         }
         if (!waitingOnly() && counts.working() > 0) {
-            return shortText(getString(R.string.watch_count_working, counts.working()), null).build();
+            return shortText(getString(R.string.watch_count_working, counts.working()), null)
+                    .setValidTimeRange(TimeRange.before(
+                            Instant.ofEpochMilli(reading.fetchedAt() + reading.maxAge())))
+                    .build();
         }
         return new NoDataComplicationData();
     }
 
     private ShortTextComplicationData.Builder shortText(String text, @Nullable String title) {
-        var builder = new ShortTextComplicationData.Builder(plain(text), plain(text)).setTapAction(refresh());
+        String description = (title != null && !title.isEmpty()) ? text + ", " + title : text;
+        var builder = new ShortTextComplicationData.Builder(plain(text), plain(description)).setTapAction(refresh());
         if (title != null && !title.isEmpty()) {
             builder.setTitle(plain(title));
         }

@@ -29,6 +29,7 @@ import java.util.concurrent.Executors
 
 private const val RESOURCES_VERSION = "1"
 private const val FRESHNESS_MS = 30 * 60_000L
+private const val RETRY_FRESHNESS_MS = 5 * 60_000L
 
 /**
  * Weather at a glance: now (icon, temperature, today's high/low), the next hours in
@@ -71,7 +72,7 @@ class WeatherTileService : TileService() {
         }
         return TileBuilders.Tile.Builder()
             .setResourcesVersion(RESOURCES_VERSION)
-            .setFreshnessIntervalMillis(FRESHNESS_MS)
+            .setFreshnessIntervalMillis(if (forecast == null) RETRY_FRESHNESS_MS else FRESHNESS_MS)
             .setTileTimeline(TimelineBuilders.Timeline.fromLayoutElement(layout))
             .build()
     }

@@ -18,17 +18,19 @@ import java.time.Instant
 
 private const val TAG = "HealthRecorder"
 
-/** A step batch counts as "moving" at >= 40 steps and >= 8 steps/min (filters out shuffling). */
+/** A 15-minute bucket counts as "moving" once it reaches >= 40 steps. */
 private const val MOVE_STEPS = 40
-private const val MOVE_RATE = 8.0
 
 /**
  * Health Services passive monitoring: the system batches heart rate and step data and
  * delivers it here in the background, even while the app is closed. Registration doesn't
  * survive a reboot, so [BootReceiver] re-registers.
  */
-fun Context.startRecording() {
-    if (missingPermissions().isNotEmpty()) return
+fun Context.startRecording(onDone: () -> Unit = {}) {
+    if (missingPermissions().isNotEmpty()) {
+        onDone()
+        return
+    }
     val config = PassiveListenerConfig.Builder()
         .setDataTypes(setOf(DataType.HEART_RATE_BPM, DataType.STEPS))
         .setShouldUserActivityInfoBeRequested(true)
@@ -42,6 +44,7 @@ fun Context.startRecording() {
                 flush()
             }
             .onFailure { Log.w(TAG, "passive registration failed", it) }
+        onDone()
     }, mainExecutor)
 }
 
@@ -74,10 +77,8 @@ class PassiveDataService : PassiveListenerService() {
             for (p in steps) {
                 val end = p.getEndInstant(boot)
                 val b = bucketOf(end) ?: continue
-                val n = p.value.toInt()
-                this.steps[b] += n
-                val minutes = (end.toEpochMilli() - p.getStartInstant(boot).toEpochMilli()) / 60_000.0
-                if (n >= MOVE_STEPS && n / maxOf(minutes, 1.0) >= MOVE_RATE) lastMove = maxOf(lastMove, end.toEpochMilli())
+                this.steps[b] += p.value.toInt()
+                if (this.steps[b] >= MOVE_STEPS) lastMove = maxOf(lastMove, end.toEpochMilli())
             }
         }
         // The updater binds to SysUI with the context it is given; this service is destroyed soon
@@ -87,7 +88,14 @@ class PassiveDataService : PassiveListenerService() {
 
     override fun onUserActivityInfoReceived(info: UserActivityInfo) {
         Log.d(TAG, "activity state ${info.userActivityState}")
-        HealthLog.update(this) { asleep = info.userActivityState == UserActivityState.USER_ACTIVITY_ASLEEP }
+        HealthLog.update(this) {
+            val nowAsleep = info.userActivityState == UserActivityState.USER_ACTIVITY_ASLEEP
+            if ((asleep && !nowAsleep) || info.userActivityState == UserActivityState.USER_ACTIVITY_EXERCISE) {
+                lastMove = maxOf(lastMove, System.currentTimeMillis())
+            }
+            asleep = nowAsleep
+        }
+        TileService.getUpdater(applicationContext).requestUpdate(HealthTileService::class.java)
     }
 
     override fun onPermissionLost() {
@@ -99,6 +107,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         // Exported for the system's broadcasts; ignore anything else sent to it.
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        context.startRecording()
+        val pending = goAsync()
+        context.startRecording { pending.finish() }
     }
 }

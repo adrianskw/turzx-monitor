@@ -22,9 +22,11 @@ final class WatchStore {
     private static long lastViewRequest = -1;
 
     record Reading(UsageSnapshot snapshot, String state, boolean stale, boolean waitingStale,
-                   long fetchedAt, long waitingMaxAge) {}
+                   long fetchedAt, long maxAge, long waitingMaxAge) {}
 
     record Change(boolean usage, boolean agents, boolean status) {}
+
+    private static final Object STORE_LOCK = new Object();
 
     static Reading read(Context context) {
         SharedPreferences store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -46,15 +48,21 @@ final class WatchStore {
         if (body != null && WatchLink.CONNECTED.equals(state)) {
             try {
                 return new Reading(UsageSnapshot.parse(body), state, stale, waitingStale,
-                        fetchedAt, waitingMaxAge);
+                        fetchedAt, maxAge, waitingMaxAge);
             } catch (JSONException ignored) {
                 // A phone with an unsupported snapshot can send a later, compatible reading.
             }
         }
-        return new Reading(null, state, failed, failed, 0, waitingMaxAge);
+        return new Reading(null, state, failed, failed, 0, maxAge, waitingMaxAge);
     }
 
     static Change put(Context context, DataMap data) {
+        synchronized (STORE_LOCK) {
+            return putLocked(context, data);
+        }
+    }
+
+    private static Change putLocked(Context context, DataMap data) {
         Reading prev = read(context);
         String state = data.getString(WatchLink.STATE, "");
         String rawBody = data.getString(WatchLink.BODY);
@@ -96,7 +104,9 @@ final class WatchStore {
     }
 
     static void clear(Context context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+        synchronized (STORE_LOCK) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+        }
     }
 
     /** Coalesced tile-enter refresh across UsageTile and AgentsTile. */
@@ -108,7 +118,7 @@ final class WatchStore {
             }
             lastViewRequest = elapsed;
         }
-        requestRefresh(context, WatchLink.REFRESH_VIEW);
+        requestRefresh(context, WatchLink.REFRESH_VIEW, null);
     }
 
     /**
@@ -116,24 +126,47 @@ final class WatchStore {
      * its freshness window; a background request only gets the phone's latest reading.
      */
     static void requestRefresh(Context context, boolean tap) {
-        requestRefresh(context, tap ? WatchLink.REFRESH_TAP : (byte) 0);
+        requestRefresh(context, tap ? WatchLink.REFRESH_TAP : (byte) 0, null);
     }
 
-    private static void requestRefresh(Context context, byte mode) {
+    static void requestRefresh(Context context, boolean tap, Runnable onComplete) {
+        requestRefresh(context, tap ? WatchLink.REFRESH_TAP : (byte) 0, onComplete);
+    }
+
+    private static void requestRefresh(Context context, byte mode, Runnable onComplete) {
         Context app = context.getApplicationContext();
         byte[] payload = mode != 0 ? new byte[] {mode} : new byte[0];
         boolean tap = mode == WatchLink.REFRESH_TAP;
         boolean view = mode == WatchLink.REFRESH_VIEW;
         Wearable.getNodeClient(app).getConnectedNodes().addOnSuccessListener(nodes -> {
             EventLog.log(app, "watch", "refresh.request", "tap", tap, "view", view, "phones", nodes.size());
+            if (nodes.isEmpty()) {
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+                return;
+            }
+            java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(nodes.size());
             for (var node : nodes) {
                 Wearable.getMessageClient(app).sendMessage(node.getId(), WatchLink.REFRESH_PATH, payload)
-                        .addOnFailureListener(error -> Log.w(TAG, "refresh request failed", error));
+                        .addOnFailureListener(error -> {
+                            Log.w(TAG, "refresh request failed", error);
+                            EventLog.log(app, "watch", "refresh.request.fail", "tap", tap, "view", view,
+                                    "error", error.getClass().getSimpleName());
+                        })
+                        .addOnCompleteListener(task -> {
+                            if (remaining.decrementAndGet() == 0 && onComplete != null) {
+                                onComplete.run();
+                            }
+                        });
             }
         }).addOnFailureListener(error -> {
             Log.w(TAG, "no connected phone", error);
             EventLog.log(app, "watch", "refresh.request.fail", "tap", tap, "view", view,
                     "error", error.getClass().getSimpleName());
+            if (onComplete != null) {
+                onComplete.run();
+            }
         });
     }
 
@@ -149,11 +182,19 @@ final class WatchStore {
         Uri uri = new Uri.Builder().scheme(PutDataRequest.WEAR_URI_SCHEME).path(WatchLink.SNAPSHOT_PATH).build();
         Wearable.getDataClient(app).getDataItems(uri).addOnSuccessListener(items -> {
             boolean found = false;
-            for (var item : items) {
-                put(app, DataMapItem.fromDataItem(item).getDataMap());
-                found = true;
+            try {
+                synchronized (STORE_LOCK) {
+                    if (app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).contains(WatchLink.STATE)) {
+                        return;
+                    }
+                    for (var item : items) {
+                        putLocked(app, DataMapItem.fromDataItem(item).getDataMap());
+                        found = true;
+                    }
+                }
+            } finally {
+                items.release();
             }
-            items.release();
             if (found) {
                 WatchSnapshotListener.redraw(app);
             }

@@ -93,7 +93,7 @@ case "$cmd" in
         mise exec -- java -jar tools/wff/wff-validator.jar "$ver" "$mod"/src/main/res/raw/*.xml ;;
     memory)
         mod="$1"
-        ver="$(grep -oP 'watchface.format.version"\s*android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml")"
+        ver="$(grep -zoP 'watchface.format.version"\s+android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml" | tr -d '\0')"
         mise exec -- "$ROOT/gradlew" -q "$(gradle_path "$mod"):assembleRelease"
         mise exec -- java -jar tools/wff/memory-footprint.jar --watch-face "$(ls -t "$mod"/build/outputs/apk/release/*.apk | head -1)" \
             --schema-version "$ver" --ambient-limit-mb 10 --active-limit-mb 100 ;;

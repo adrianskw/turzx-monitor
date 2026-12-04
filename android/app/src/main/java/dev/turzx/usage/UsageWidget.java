@@ -32,6 +32,9 @@ public final class UsageWidget extends AppWidgetProvider {
         } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             WidgetRefresh.syncSchedule(context);
+            if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                redraw(context);
+            }
         } else {
             super.onReceive(context, intent);
         }
@@ -85,12 +88,16 @@ public final class UsageWidget extends AppWidgetProvider {
             DesktopData.Reading reading = DesktopData.reading(context);
             EventLog.log(context, "widget", "redraw", "widgets", widgetIds.length,
                     "age_ms", EventLog.age(reading.updatedAt()), "stale", reading.stale());
-            show(context, manager, widgetIds);
+            show(context, manager, widgetIds, reading);
         }
     }
 
     private static void show(Context context, AppWidgetManager manager, int[] widgetIds) {
-        DesktopData.Reading reading = DesktopData.reading(context);
+        show(context, manager, widgetIds, DesktopData.reading(context));
+    }
+
+    private static void show(Context context, AppWidgetManager manager, int[] widgetIds,
+                             DesktopData.Reading reading) {
         Intent openApp = new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent open = PendingIntent.getActivity(context, 0, openApp, PendingIntent.FLAG_IMMUTABLE);

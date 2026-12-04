@@ -283,7 +283,7 @@
       <DefaultProviderPolicy
           primaryProvider="com.google.android.deskclock/com.google.android.deskclock.complications.NextAlarmProviderService"
           primaryProviderType="SHORT_TEXT"
-          defaultSystemProvider="NEXT_EVENT" defaultSystemProviderType="SHORT_TEXT" />
+          defaultSystemProvider="EMPTY" defaultSystemProviderType="SHORT_TEXT" />
       <BoundingBox x="0" y="0" width="290" height="35" />
       <Variant mode="AMBIENT" target="alpha" value="0" duration="0.6" startOffset="0.4" />
       <Complication type="SHORT_TEXT">

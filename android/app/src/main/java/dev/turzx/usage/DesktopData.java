@@ -207,6 +207,17 @@ final class DesktopData {
         }
     }
 
+    /** Remaining backoff delay relative to the last failed attempt. */
+    static long remainingRetryDelay() {
+        synchronized (STORE_LOCK) {
+            long delay = RefreshCadence.retryAfter(pollFailures);
+            if (delay <= 0 || lastAttempt < 0) {
+                return delay;
+            }
+            return Math.max(0, delay - (SystemClock.elapsedRealtime() - lastAttempt));
+        }
+    }
+
     /** Whether this process tried the desktop within the last {@code millis}. */
     static boolean attemptedWithin(long millis) {
         synchronized (STORE_LOCK) {
@@ -233,8 +244,11 @@ final class DesktopData {
                 return;
             }
             boolean periodicInPush = !manual && isPushEnabled(context) && "job.periodic".equals(source);
+            boolean immediateWake = store.getBoolean(FAILED, false)
+                    && ("live.network".equals(source) || "live.screen_on".equals(source))
+                    && (lastAttempt < 0 || started - lastAttempt >= 5_000);
             long wait;
-            if (manual) {
+            if (manual || immediateWake) {
                 wait = 0;
             } else if (periodicInPush) {
                 long updatedAt = store.getLong(UPDATED_AT, 0);
@@ -351,6 +365,11 @@ final class DesktopData {
     static Task<DataItem> applyWaitResponse(Context context, long generation, long startedMono,
                                             long receivedMono, String body) throws JSONException {
         UsageSnapshot snapshot = UsageSnapshot.parse(body);
+        synchronized (STORE_LOCK) {
+            if (generation == pairingGeneration) {
+                pollFailures = 0;
+            }
+        }
         EventLog.log(context, "phone", "wait.ok", "held_ms", receivedMono - startedMono, "bytes", body.length(),
                 "epoch", snapshot.epoch, "rev", snapshot.rev,
                 "waiting", snapshot.agentCounts.waiting(), "working", snapshot.agentCounts.working());
@@ -482,19 +501,25 @@ final class DesktopData {
             boolean usageChanged = (prevSnap != null || newSnap != null)
                     && (prevSnap == null || newSnap == null || newSnap.usageChangedFrom(prevSnap, nowSec));
             boolean livenessNeeded = WatchLink.CONNECTED.equals(state) && body != null
-                    && (fetchedAt - prevAt >= RefreshCadence.WATCH_LIVENESS_MILLIS);
+                    && (fetchedAt < prevAt || fetchedAt - prevAt >= RefreshCadence.WATCH_LIVENESS_MILLIS);
 
             boolean waitingRenewal = hasWaiting && !failed
-                    && fetchedAt - prevWaitingAt >= RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS;
+                    && (fetchedAt < prevWaitingAt || fetchedAt - prevWaitingAt >= RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS);
             UsageSnapshot queued = pendingWatch == null ? null : pendingWatch.snapshot();
             boolean queuedHadWaiting = queued != null && queued.hasWaiting();
             boolean queuedWaitingChanged = queuedHadWaiting
                     && (!hasWaiting || !queued.waitingSignature().equals(newSnap.waitingSignature()));
+            boolean queuedAgentsChanged = pendingWatch != null && !Objects.equals(
+                    queued == null ? "" : queued.watchAgentsSignature(),
+                    newSnap == null ? "" : newSnap.watchAgentsSignature());
+            boolean queuedUsageChanged = pendingWatch != null
+                    && ((queued == null) != (newSnap == null)
+                    || (queued != null && newSnap != null && newSnap.usageChangedFrom(queued, nowSec)));
             boolean queuedStateChanged = pendingWatch != null
                     && (!state.equals(pendingWatch.state()) || failed != pendingWatch.failed());
             if (!force && !userRequested && !stateChanged && !waitingChanged && !agentsChanged
                     && !usageChanged && !livenessNeeded && !waitingRenewal && !queuedWaitingChanged
-                    && !queuedStateChanged) {
+                    && !queuedAgentsChanged && !queuedUsageChanged && !queuedStateChanged) {
                 EventLog.log(context, "phone", "watch.skip", "state", state, "rev", rev,
                         "age_ms", EventLog.age(fetchedAt), "failed", failed);
                 return null;
@@ -507,8 +532,8 @@ final class DesktopData {
             String reason = userRequested ? "user"
                     : waitingChanged || queuedWaitingChanged ? "waiting"
                     : waitingRenewal ? "waiting.renew"
-                    : agentsChanged ? "agents"
-                    : usageChanged ? "usage"
+                    : agentsChanged || queuedAgentsChanged ? "agents"
+                    : usageChanged || queuedUsageChanged ? "usage"
                     : stateChanged || queuedStateChanged ? "state"
                     : livenessNeeded ? "liveness" : "force";
 
@@ -519,7 +544,7 @@ final class DesktopData {
             Task<DataItem> task = WatchSync.publish(context, state, body, fetchedAt, failed, urgent,
                     maxAge, waitingMaxAge, epoch, rev, userRequested ? now : 0L);
             Context app = context.getApplicationContext();
-            task.addOnCompleteListener(result -> {
+            task.addOnCompleteListener(WidgetRefresh.NETWORK, result -> {
                 synchronized (STORE_LOCK) {
                     if (generation != pairingGeneration) {
                         return;
@@ -586,11 +611,21 @@ final class DesktopData {
             throw new IllegalArgumentException("Invalid desktop token");
         }
         URL endpoint = new URL("https", uri.getHost(), uri.getPort(), file);
-        SSLSocketFactory factory = parts.length == 2 ? socketFactory(parts[1]) : null;
+        SSLSocketFactory factory;
+        if (parts.length == 2) {
+            factory = socketFactory(parts[1]);
+        } else {
+            clearTrusted();
+            factory = null;
+        }
         return new Connection(endpoint, parts[0], factory);
     }
 
-    private static SSLSocketFactory socketFactory(String certificate)
+    private static synchronized void clearTrusted() {
+        trusted = null;
+    }
+
+    private static synchronized SSLSocketFactory socketFactory(String certificate)
             throws GeneralSecurityException, IOException {
         TrustedDesktop cached = trusted;
         if (cached != null && cached.certificate().equals(certificate)) {

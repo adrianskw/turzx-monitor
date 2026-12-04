@@ -38,9 +38,10 @@ object Weather {
     private const val MAX_AGE_MS = 20 * 60_000L
 
     /** Cached forecast, refreshed from the network when older than 20 minutes (or when [force]). */
+    @Synchronized
     fun get(context: Context, force: Boolean = false): Forecast? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val cached = prefs.getString("json", null)?.let { runCatching { parse(it) }.getOrNull() }
+        val cached = cached(context)
         val fresh = cached != null && System.currentTimeMillis() - cached.fetchedAt.toEpochMilli() < MAX_AGE_MS
         if (fresh && !force) return cached
 
@@ -59,6 +60,10 @@ object Weather {
             cached
         }
     }
+
+    fun cached(context: Context): Forecast? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("json", null)?.let { runCatching { parse(it) }.getOrNull() }
 
     fun hasLocation(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).contains("lat") || context.lastLocation() != null
@@ -84,7 +89,7 @@ object Weather {
         conn.readTimeout = 8_000
         try {
             check(conn.responseCode == 200) { "Open-Meteo HTTP ${conn.responseCode}" }
-            return conn.inputStream.bufferedReader().readText().let {
+            return conn.inputStream.bufferedReader().use { it.readText() }.let {
                 JSONObject(it).put("fetched_at", System.currentTimeMillis()).toString()
             }
         } finally {
@@ -108,7 +113,7 @@ object Weather {
                 rain = h.getJSONArray("precipitation_probability").optInt(i),
             )
         }.filter { it.time.isAfter(now) }
-        val days = (0 until d.getJSONArray("time").length()).map { i ->
+        val allDays = (0 until d.getJSONArray("time").length()).map { i ->
             Day(
                 date = Instant.ofEpochSecond(d.getJSONArray("time").getLong(i)).atZone(zone).toLocalDate(),
                 code = d.getJSONArray("weather_code").optInt(i),
@@ -116,14 +121,16 @@ object Weather {
                 low = d.getJSONArray("temperature_2m_min").optDouble(i).roundInt(),
                 rain = d.getJSONArray("precipitation_probability_max").optInt(i),
             )
-        }.filter { !it.date.isBefore(LocalDate.now(zone)) }
+        }
+        val days = allDays.filter { !it.date.isBefore(LocalDate.now(zone)) }
+        val summaryDay = days.firstOrNull() ?: allDays.lastOrNull()
         return Forecast(
             fetchedAt = Instant.ofEpochMilli(o.optLong("fetched_at")),
             temp = cur.getDouble("temperature_2m").roundInt(),
             code = cur.getInt("weather_code"),
             isDay = cur.getInt("is_day") == 1,
-            high = days.firstOrNull()?.high ?: 0,
-            low = days.firstOrNull()?.low ?: 0,
+            high = summaryDay?.high ?: 0,
+            low = summaryDay?.low ?: 0,
             hours = hours,
             days = days,
         )

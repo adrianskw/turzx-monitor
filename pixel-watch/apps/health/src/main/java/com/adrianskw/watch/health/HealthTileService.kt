@@ -194,7 +194,7 @@ private fun MaterialScope.sedentary(day: Day): LayoutElement {
     // Without a walk since recording began, the streak is "at least" since then.
     val from = if (day.lastMove > 0) day.lastMove else day.since
     val plus = if (day.lastMove > 0) "" else "+"
-    val stillMin = ((System.currentTimeMillis() - from) / 60_000).toInt()
+    val stillMin = maxOf(0, ((System.currentTimeMillis() - from) / 60_000).toInt())
     val still = when {
         day.since == 0L -> "Collecting data…"
         day.asleep -> "Asleep"
@@ -203,7 +203,7 @@ private fun MaterialScope.sedentary(day: Day): LayoutElement {
         else -> "Still ${stillMin / 60}h ${stillMin % 60}m$plus"
     }
     val hours = if (doneHours.isEmpty()) "" else "  ·  $active of ${doneHours.size} hrs active"
-    val warn = stillMin >= 60 && !day.asleep && now.hour in WAKING_HOURS
+    val warn = day.since > 0L && stillMin >= 60 && !day.asleep && now.hour in WAKING_HOURS
     return text("$still$hours".layoutString, typography = Typography.LABEL_SMALL, color = if (warn) WARN else MUTED)
 }
 

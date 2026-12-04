@@ -220,4 +220,15 @@ public class UsageSnapshotTest {
         assertEquals(3, s.providers.size());
         assertTrue(s.agents.stream().anyMatch(Agent::orchestrator));
     }
+
+    @Test
+    public void nullEpochAndUppercaseClaudeModelAreNormalized() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        root.put("epoch", JSONObject.NULL);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        sessions.getJSONObject(0).put("model", "OPUS-5-5");
+        UsageSnapshot s = UsageSnapshot.parse(root.toString());
+        assertEquals("", s.epoch);
+        assertEquals("Opus 5.5", s.agents.get(0).model());
+    }
 }

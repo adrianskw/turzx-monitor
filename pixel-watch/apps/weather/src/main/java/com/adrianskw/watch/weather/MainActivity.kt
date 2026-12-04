@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.CancellationSignal
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -76,7 +77,14 @@ fun ForecastScreen() {
         }
     }
     LaunchedEffect(Unit) {
-        forecast = Weather.get(context)
+        thread {
+            val cached = Weather.cached(context)
+            if (forecast == null && cached != null) forecast = cached
+            if (!permitted) {
+                val f = Weather.get(context)
+                if (f != null) forecast = f
+            }
+        }
         if (permitted) refresh()
     }
 
@@ -166,10 +174,19 @@ private fun Context.seedLocation(then: () -> Unit) {
     val provider = listOf(LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
         .firstOrNull { lm?.isProviderEnabled(it) == true }
     if (lm == null || provider == null || !hasLocationPermission()) return then()
+    val app = applicationContext
     val done = AtomicBoolean(false)
-    val finish = { if (done.compareAndSet(false, true)) then() }
-    lm.getCurrentLocation(provider, null, Executors.newSingleThreadExecutor()) { loc ->
-        if (loc != null) Weather.remember(this, loc)
+    val signal = CancellationSignal()
+    val exec = Executors.newSingleThreadExecutor()
+    val finish = {
+        if (done.compareAndSet(false, true)) {
+            signal.cancel()
+            exec.shutdown()
+            then()
+        }
+    }
+    lm.getCurrentLocation(provider, signal, exec) { loc ->
+        if (loc != null) Weather.remember(app, loc)
         finish()
     }
     thread { Thread.sleep(10_000); finish() } // don't wait forever for a fix

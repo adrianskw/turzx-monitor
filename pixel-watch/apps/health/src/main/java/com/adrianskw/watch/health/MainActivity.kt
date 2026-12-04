@@ -84,7 +84,9 @@ fun SetupScreen() {
                     item {
                         Button(
                             onClick = {
-                                context.startActivity(Intent().setComponent(FITBIT_TODAY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                runCatching {
+                                    context.startActivity(Intent().setComponent(FITBIT_TODAY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Open Fitbit Today") },

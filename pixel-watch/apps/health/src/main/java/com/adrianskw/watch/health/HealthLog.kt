@@ -10,7 +10,6 @@ import java.time.ZoneId
 
 /** Buckets per day: 15 minutes each. The tile groups them into hours. */
 const val BUCKETS = 96
-private const val BUCKET_MS = 15 * 60_000L
 
 /** Hours that count toward "active hours" (Fitbit's rule: 250+ steps in the hour). */
 val WAKING_HOURS = 8 until 21
@@ -60,9 +59,9 @@ object HealthLog {
     @Synchronized
     fun update(context: Context, block: Day.(bucketOf: (Instant) -> Int?) -> Unit) {
         val day = today(context)
-        val start = day.date.atStartOfDay(zone).toInstant().toEpochMilli()
         val bucketOf = { t: Instant ->
-            ((t.toEpochMilli() - start) / BUCKET_MS).toInt().takeIf { it in 0 until BUCKETS }
+            val zdt = t.atZone(zone)
+            if (zdt.toLocalDate() == day.date) (zdt.hour * 4 + zdt.minute / 15).takeIf { it in 0 until BUCKETS } else null
         }
         day.block(bucketOf)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("day", encode(day).toString()) }

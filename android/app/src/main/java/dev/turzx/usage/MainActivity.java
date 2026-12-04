@@ -29,6 +29,8 @@ public final class MainActivity extends Activity {
     private boolean visible;
     private boolean refreshing;
     private boolean manualRefreshPending;
+    private boolean updatingSettings;
+    private AlertDialog pairingDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,15 +96,22 @@ public final class MainActivity extends Activity {
             }
         });
         Switch pushTrial = findViewById(R.id.push_trial);
-        pushTrial.setOnClickListener(toggle -> {
-            DesktopData.setPushEnabled(this, pushTrial.isChecked());
+        pushTrial.setOnCheckedChangeListener((toggle, checked) -> {
+            if (updatingSettings) {
+                return;
+            }
+            DesktopData.setPushEnabled(this, checked);
             WidgetRefresh.syncSchedule(this);
             DesktopData.publishWatch(this, false);
             redraw();
             refresh(false);
         });
         Switch watchSync = findViewById(R.id.watch_sync);
-        watchSync.setOnClickListener(toggle -> WatchSync.setEnabled(this, watchSync.isChecked()));
+        watchSync.setOnCheckedChangeListener((toggle, checked) -> {
+            if (!updatingSettings) {
+                WatchSync.setEnabled(this, checked);
+            }
+        });
     }
 
     private static long stepMillis(int step) {
@@ -118,19 +127,24 @@ public final class MainActivity extends Activity {
 
     /** The slider and switch only matter once a desktop is paired. */
     private void updateSettings() {
-        findViewById(R.id.settings).setVisibility(DesktopData.isPaired(this) ? View.VISIBLE : View.GONE);
-        long current = WidgetRefresh.interval(this);
-        ((Switch) findViewById(R.id.push_trial)).setChecked(DesktopData.isPushPreferred(this));
-        SeekBar interval = findViewById(R.id.refresh_interval);
-        if (!interval.isPressed()) { // A redraw while dragging would snap the thumb back.
-            for (int step = 0; step < RefreshCadence.STEPS_MINUTES.length; step++) {
-                if (stepMillis(step) == current) {
-                    interval.setProgress(step);
+        updatingSettings = true;
+        try {
+            findViewById(R.id.settings).setVisibility(DesktopData.isPaired(this) ? View.VISIBLE : View.GONE);
+            long current = WidgetRefresh.interval(this);
+            ((Switch) findViewById(R.id.push_trial)).setChecked(DesktopData.isPushPreferred(this));
+            SeekBar interval = findViewById(R.id.refresh_interval);
+            if (!interval.isPressed()) { // A redraw while dragging would snap the thumb back.
+                for (int step = 0; step < RefreshCadence.STEPS_MINUTES.length; step++) {
+                    if (stepMillis(step) == current) {
+                        interval.setProgress(step);
+                    }
                 }
+                showInterval(current);
             }
-            showInterval(current);
+            ((Switch) findViewById(R.id.watch_sync)).setChecked(WatchSync.isEnabled(this));
+        } finally {
+            updatingSettings = false;
         }
-        ((Switch) findViewById(R.id.watch_sync)).setChecked(WatchSync.isEnabled(this));
     }
 
     @Override
@@ -156,10 +170,23 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (pairingDialog != null) {
+            pairingDialog.dismiss();
+            pairingDialog = null;
+        }
+        super.onDestroy();
+    }
+
     private void showPairing() {
+        if (pairingDialog != null && pairingDialog.isShowing()) {
+            return;
+        }
         EditText code = new EditText(this);
         code.setSingleLine(true);
         code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        code.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         code.setSaveEnabled(false);
         code.setHint(R.string.pairing_code);
         AlertDialog dialog = new AlertDialog.Builder(this)
@@ -176,8 +203,15 @@ public final class MainActivity extends Activity {
                             redraw();
                         })
                 .create();
+        pairingDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (pairingDialog == dialog) {
+                pairingDialog = null;
+            }
+        });
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            boolean wasPaired = DesktopData.isPaired(this);
             try {
                 DesktopData.pair(this, code.getText().toString().trim());
             } catch (IllegalArgumentException | IOException | GeneralSecurityException error) {
@@ -186,7 +220,9 @@ public final class MainActivity extends Activity {
             }
             dialog.dismiss();
             WidgetRefresh.syncSchedule(this);
-            LiveWidgetRefresh.reconnect(this);
+            if (wasPaired) {
+                LiveWidgetRefresh.reconnect(this);
+            }
             UsageWidget.redraw(this);
             redraw();
             refresh(true);

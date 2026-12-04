@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Build;
@@ -73,6 +74,10 @@ public final class LiveWidgetRefresh extends Service {
                 if (!active) {
                     return;
                 }
+                if (available.equals(currentNetwork)) {
+                    return;
+                }
+                currentNetwork = available;
                 if (runningPush) {
                     cancelActiveWait();
                 } else {
@@ -80,8 +85,18 @@ public final class LiveWidgetRefresh extends Service {
                 }
             });
         }
+
+        @Override
+        public void onLost(Network lost) {
+            handler.post(() -> {
+                if (lost.equals(currentNetwork)) {
+                    currentNetwork = null;
+                }
+            });
+        }
     };
 
+    private Network currentNetwork;
     private volatile boolean active;
     private volatile boolean runningPush;
     private volatile long waitCancellation;
@@ -142,7 +157,17 @@ public final class LiveWidgetRefresh extends Service {
         }
         boolean wantPush = DesktopData.isPushEnabled(this);
         if (!active) {
-            startForeground(NOTIFICATION_ID, notification(wantPush));
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTIFICATION_ID, notification(wantPush),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+                } else {
+                    startForeground(NOTIFICATION_ID, notification(wantPush));
+                }
+            } catch (RuntimeException unavailable) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             if (!needed(this)) {
                 stopSelf();
                 return START_NOT_STICKY;
@@ -155,7 +180,9 @@ public final class LiveWidgetRefresh extends Service {
             } else {
                 registerReceiver(screen, wakes);
             }
-            getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            currentNetwork = cm.getActiveNetwork();
+            cm.registerDefaultNetworkCallback(network);
             wake = getSystemService(PowerManager.class)
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turzx:desktop-poll");
             wake.setReferenceCounted(false);
@@ -178,7 +205,7 @@ public final class LiveWidgetRefresh extends Service {
                 if (wantPush) {
                     startWaitLoop();
                 } else {
-                    poll("fallback");
+                    pollSoon("fallback");
                 }
             } else if (!runningPush) {
                 pollSoon("restart");
@@ -278,7 +305,8 @@ public final class LiveWidgetRefresh extends Service {
                             if (DesktopData.isPushEnabled(context)) {
                                 startWaitLoop();
                             } else {
-                                sync(context);
+                                WidgetRefresh.syncSchedule(context);
+                                DesktopData.publishWatch(context, false);
                             }
                         });
                         return;
@@ -311,6 +339,7 @@ public final class LiveWidgetRefresh extends Service {
             throws JSONException {
         PowerManager.WakeLock receipt = getSystemService(PowerManager.class)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turzx:desktop-receipt");
+        receipt.setReferenceCounted(false);
         receipt.acquire(WAKE_MILLIS);
         try {
             Task<DataItem> publishTask = DesktopData.applyWaitResponse(context, generation, started, received, body);
@@ -325,8 +354,9 @@ public final class LiveWidgetRefresh extends Service {
             }
             UsageWidget.redraw(context);
         } finally {
-            // A timed acquire still requires one matching release.
-            receipt.release();
+            if (receipt.isHeld()) {
+                receipt.release();
+            }
         }
     }
 
@@ -338,7 +368,6 @@ public final class LiveWidgetRefresh extends Service {
             try {
                 waitLock.wait(millis);
             } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
             }
         }
     }
@@ -363,7 +392,7 @@ public final class LiveWidgetRefresh extends Service {
                 polling = false;
                 if (active && !runningPush) {
                     UsageWidget.redraw(context);
-                    scheduleNext(Math.max(DesktopData.timeUntilRefresh(context), DesktopData.retryDelay()));
+                    scheduleNext(Math.max(DesktopData.timeUntilRefresh(context), DesktopData.remainingRetryDelay()));
                 }
                 if (wake.isHeld()) {
                     wake.release();

@@ -167,7 +167,7 @@ final class UsageSnapshot {
             throw new JSONException("Unsupported snapshot format");
         }
 
-        String epoch = root.optString("epoch", "");
+        String epoch = root.isNull("epoch") ? "" : root.optString("epoch", "");
         long rev = root.has("rev") && !root.isNull("rev") ? root.optLong("rev", -1L) : -1L;
 
         long sample = root.optLong("sample", -1L);
@@ -300,7 +300,8 @@ final class UsageSnapshot {
         Matcher claude = CLAUDE_MODEL.matcher(model);
         if (claude.matches()) {
             String family = claude.group(1);
-            return family.substring(0, 1).toUpperCase(Locale.ROOT) + family.substring(1)
+            return family.substring(0, 1).toUpperCase(Locale.ROOT)
+                    + family.substring(1).toLowerCase(Locale.ROOT)
                     + " " + claude.group(2) + "." + claude.group(3);
         }
         return model;

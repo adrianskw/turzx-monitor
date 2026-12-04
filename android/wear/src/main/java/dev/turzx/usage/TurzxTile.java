@@ -29,12 +29,20 @@ abstract class TurzxTile extends TileService {
     /** The orchestrator-mode fork drawn after an Antigravity model. */
     static final String FORK = "fork";
 
+    private volatile String cachedVersion;
+
     private String resourcesVersion() {
-        try {
-            return "turzx-" + getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
-        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
-            return "turzx";
+        String v = cachedVersion;
+        if (v != null) {
+            return v;
         }
+        try {
+            v = "turzx-" + getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
+            v = "turzx";
+        }
+        cachedVersion = v;
+        return v;
     }
 
     abstract boolean showsAgents();
@@ -91,6 +99,9 @@ abstract class TurzxTile extends TileService {
     @Override
     protected void onTileEnterEvent(@NonNull TileEnterEvent request) {
         var reading = WatchStore.read(this);
+        if (WatchLink.PAUSED.equals(reading.state()) || WatchLink.UNPAIRED.equals(reading.state())) {
+            return;
+        }
         long age = EventLog.age(reading.fetchedAt());
         boolean old = reading.snapshot() == null || reading.stale()
                 || age < 0 || age >= RefreshCadence.ON_LOOK_FRESH_MILLIS;

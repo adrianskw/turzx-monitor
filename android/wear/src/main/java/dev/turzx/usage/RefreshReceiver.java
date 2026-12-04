@@ -9,6 +9,7 @@ public final class RefreshReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         EventLog.log(context, "watch", "complication.tap");
-        WatchStore.requestRefresh(context, true);
+        PendingResult pending = goAsync();
+        WatchStore.requestRefresh(context, true, pending::finish);
     }
 }
