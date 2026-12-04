@@ -10,7 +10,7 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
 
 - Build `cargo build --release`; check `cargo clippy --all-targets -- -D warnings` (keep at
   **0 warnings**); test `cargo test --release` and
-  `/usr/bin/python3 -m unittest tests/test_reset_credits.py`.
+  `/usr/bin/python3 -m unittest tests/test_claude_resets.py`.
 - The `turzx` systemd user service drives the screen. Apply changes with
   `cargo build --release && systemctl --user restart turzx`; logs in `journalctl --user -u turzx`.
 - Previews: `python3 scripts/preview.py --show` (the user watches an `imv` window on
@@ -19,8 +19,12 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
   hot-reload while the service runs.
 - Layouts: `default`, `compact5` (active), `dense-vertical`. Retired ones and the old Python
   dashboard are in git (`1fcea65`, tag `python-final`).
-- `scripts/reset_credits.py` is the one Python helper (run with `/usr/bin/python3` for
-  `waybar-ai-usage` cookie access). Logos in `assets/` are embedded with `include_bytes!`.
+- Usage sources: Codex from `codex app-server` (limits and saved resets, its own login);
+  Claude from Claude Code's status line, `scripts/claude_statusline.py`, which writes
+  `~/.cache/turzx/claude-limits.json`, and Claude's saved resets from claude.ai with the browser's
+  login cookies (`scripts/claude_resets.py`; never print cookies or the keyring key);
+  Antigravity from `agy -p /usage`.
+  Logos in `assets/` are embedded with `include_bytes!`.
 - Stop a manual run with `pkill -x turzx`, never `pkill -f` (it matches and kills your own
   shell). Don't kill a hardware run mid-transfer: the screen can wedge and need a replug.
   "Screen dropped an update … resend full frame" warnings are expected.
@@ -42,6 +46,7 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
 - Tile layout work: `scripts/tile_preview.py [-v] [scenario…]` renders the companion's tiles on a
   headless emulator sized like the watch, from fixture data (widest text, maxed, two providers),
   and reports how far ink reaches from the centre (keep it within 114 dp). Iterate there; use
-  the real watch only for a final check.
+  the real watch only for a final check. The emulator stays up between runs and shuts itself
+  down after 10 idle minutes (`--idle MIN`; `--stop` right away); don't leave others running.
 - Keep `.turzx-phone/` (pairing token) and signing keys private; never print the token.
 - Retired watch faces, early mockups and the 2026-11 audit are on the `pixel-watch-import` tag.

@@ -2,6 +2,8 @@
 
 Full read-only repository audit across desktop Rust (`src/`), Android companion (`android/`), Pixel Watch standalone (`pixel-watch/`), Python/shell tooling (`scripts/`, `pixel-watch/scripts/`), and documentation (`docs/`). Audited on commit `0954602` plus the uncommitted 2026-12-01/02 working tree (48 modified/deleted files, 8 untracked files/dirs, updated 2026-12-02 evening after the larger-logos desktop changes and `4 Neon Orchestrator -> 4 Hydrogen` root-cause investigation).
 
+> **Resolution status (2026-12-04):** All 13 P0 items (section 2) and targeted P1 reliability/edge-case fixes (Antigravity `4 Neon Orchestrator` + `open_agy()`, Health `lastMove`/bucket-0, Phone `receipt`/network/backoff/settings/Dialog, Watch `RefreshReceiver`/`WatchStore`/`TurzxTile`/`AgentComplication`, Watch Weather off-main-thread/`CancellationSignal`/`Forecast` fallback/retry freshness, Still `slot_alarm`, `watch memory`, and desktop shutdown/companion/math/widget guards) are implemented and verified (`cargo clippy --all-targets -- -D warnings` 0 warnings, 41 Rust tests, 4 Python tests, `./gradlew lint test assembleDebug` with 0 lint errors and 17 JVM tests). Desktop `turzx` service restarted with the new release build; Android/Watch APK fixes are built in checkout and pending device install.
+
 ---
 
 ## 1. Baseline & Executive Summary

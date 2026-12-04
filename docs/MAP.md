@@ -20,7 +20,7 @@ rationale in [DESIGN.md](DESIGN.md); keep this file scannable.
 ## System data flow
 
 ```text
-Desktop collectors (/proc, /sys, NVML dlopen, Open-Meteo, usage CLIs, scripts/reset_credits.py,
+Desktop collectors (/proc, /sys, NVML dlopen, Open-Meteo, codex app-server, agy, Claude Code status line, claude.ai (browser login),
                     Claude / Codex / Antigravity session logs in src/agentlog.rs)
    │
    ▼
@@ -47,7 +47,7 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 | To change… | Edit | Verify with |
 |---|---|---|
 | Desktop layout / spacing | `layouts/{compact5,default,dense-vertical}.toml` | `python3 scripts/preview.py --show` (live service hot-reloads TOML) |
-| Desktop widget / helper / credits | `src/widgets/<name>.rs`, `src/widgets/mod.rs`, `src/theme.rs`, `src/agentlog.rs`, `scripts/reset_credits.py` | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_reset_credits.py` + `scripts/preview.py` |
+| Desktop widget / helper / credits | `src/widgets/<name>.rs`, `src/widgets/mod.rs`, `src/theme.rs`, `src/agentlog.rs`, `scripts/claude_statusline.py`, `scripts/claude_resets.py` | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_claude_resets.py` + `scripts/preview.py` |
 | USB protocol / wake / session follow | `src/driver.rs`, `src/session.rs`, `src/app.rs`, `70-turzx.rules` | `cargo build --release && systemctl --user restart turzx` + `journalctl --user -u turzx` |
 | Desktop feed / push protocol | `src/companion.rs`, `android/common/.../{UsageSnapshot,RefreshCadence,WatchLink}.java`, `android/app/.../{DesktopData,LiveWidgetRefresh,WidgetRefresh}.java` | `cargo test --release`, Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug`, `scripts/device_log.py` |
 | Phone UI / home-screen widget | `android/app/.../{MainActivity,UsagePanel,UsageWidget}.java`, `android/app/src/main/res/`, `android/common/.../ResetCredits.java` | Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug` + `turzx-phone` AVD/device |
@@ -56,7 +56,7 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 | Standalone watch apps / tiles | `pixel-watch/apps/{health,weather}/src/main/java/com/adrianskw/watch/...` | `watch install apps/<name>`, `watch tile apps/<name> <Service>`, `watch shot <name>` |
 | Shared weather / alarm icons | `pixel-watch/design/icons/{weather_icons.py,still_icons.py}` | Regenerate `--face` / `--app` assets + face/app screenshot |
 | Timing / push / Doze delays | `scripts/device_log.py [--since 1d] [--grep ...]` | Inspect merged hop latencies & gaps |
-| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_reset_credits.py`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` (about 30 s warm) |
+| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_claude_resets.py`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` (about 30 s warm) |
 
 ## Module index (~21.3k LOC across 71 source, script, and test files)
 
@@ -75,7 +75,7 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
   - `apps/launcher/` (3 files, 215 LOC: `Favorites`, `FavoritesTileService`, `MainActivity` — installed, unused).
   - Build & helpers: `settings.gradle.kts` (auto-discovers `watchfaces/*`, `apps/*`, `../android`), `gradle/libs.versions.toml`, `scripts/watch`, `scripts/bootstrap.sh`, `design/icons/`, `.claude/skills/{watch,watchface,wear-app}`.
 - **Scripts & tests (`scripts/`, `tests/`, 6 Python files, 870 LOC):**
-  - `scripts/preview.py`, `scripts/tile_preview.py`, `scripts/device_log.py`, `scripts/phone_pair.py`, `scripts/reset_credits.py`, `tests/test_reset_credits.py`.
+  - `scripts/preview.py`, `scripts/tile_preview.py`, `scripts/device_log.py`, `scripts/phone_pair.py`, `scripts/claude_statusline.py`, `scripts/claude_resets.py`, `tests/test_claude_resets.py`.
 
 ## Key invariants and gotchas
 
@@ -88,9 +88,9 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 
 ## Audit and iterative improvement tracker
 
-- **Immediate device verification ([STATUS.md](STATUS.md), [PLAN-push.md](PLAN-push.md)):** install the 2026-12-01 build (Desktop push default, backoff + TLS session reuse, taller phone rows & per-size widgets, `ResetCredits` count badge) on real phone & watch; run Doze + 24-hour comparison; bump `versionCode`/`versionName` (`15` / `0.5.2`) when cutting a release.
+- **Immediate device verification ([STATUS.md](STATUS.md), [PLAN-push.md](PLAN-push.md)):** install the updated phone/watch companion, Still, Health, and Weather APKs (including the 2026-12-04 audit fixes built in the checkout) onto the real phone & watch; run Doze + 24-hour comparison; verify Health `lastMove` after a walk; bump `versionCode`/`versionName` when cutting a release.
 - **Product backlog ([STATUS.md](STATUS.md)):** align Still vs Weather tile source (`apps/weather` complication), full-day `HealthRecorder` audit + detail screen, optional phone-timer relay and Health Connect bridge.
-- **Last audit (2026-12-01):** clippy 0 warnings, 34 Rust + 4 Python + 15 JVM tests pass, and the whole Gradle build passes `lint test assembleDebug`. Fixed: a pre-auth slow-handshake stall of the phone feed, process-group kill for timed-out commands, the Gradle lint errors (Still standalone flag, Health permission guard), Weather icons by resource id, the Health boot receiver's action check, the typed widget-size API, and the first `:android:common` tests. Accepted lint warnings: `NotShrinkingResources` (apps' release builds are unused; installs are debug) and `WearRecents` (Health → Fitbit and the launcher open other apps in their own task).
+- **Last audit ([AUDIT.md](AUDIT.md), verified 2026-12-04):** clippy 0 warnings, 41 Rust + 4 Python + 17 JVM tests pass, and `./gradlew lint test assembleDebug` passes cleanly (0 lint errors). Fixed all 13 P0 findings (Antigravity plan-execute `4 Neon Orchestrator` -> `4 Hydrogen` mislabeling & `open_agy()` DB locks, Health `lastMove` & midnight bucket-0 spillover, phone `receipt` WakeLock / `cancelActiveWait` / polling backoff / settings switches / pairing dialog, Watch `RefreshReceiver`/`WatchStore`/`TurzxTile`/`AgentComplication`, Watch Weather off-main-thread HTTP / `CancellationSignal` / stale fallback, Still `slot_alarm="EMPTY"`, desktop `WorkerPool` join & driver guards, GPU `Device` enum & `OnceLock` NVML, `ClockWeather` `weather_interval` & `Drop` guard, widget bounds, `codex_delta` & `scan_agy` mtime retry, `70-turzx.rules` `0525:a4a7`, `watch memory` `grep -zoP`). Remaining accepted lint warnings: `OldTargetApi` (`:android:app`), `NotShrinkingResources` (`apps/{health,weather,launcher}`), and `WearRecents` (`apps/health`, `apps/launcher`).
 - **Code & repo hygiene (small → medium):**
   - *Deprecated Wear tile APIs*: `Image.Builder()` / `setResourceId(String)` (protolayout 1.4 prefers inline `ImageResource`s) in `WatchTileLayout`, and `TileService.onTileEnterEvent` (tiles 1.6: `onRecentInteractionEventsAsync`) in `TurzxTile`. Migrate with `tile_preview.py` renders, then a watch check; the tile-entry refresh timing must survive.
   - *Phone target SDK*: `android/app` targets an older SDK than `compileSdk` 37 (lint `OldTargetApi`); raising it needs a pass over the new platform behaviours on the phone.

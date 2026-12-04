@@ -205,9 +205,15 @@ These come from iterating on the real panel. Keep them when adding widgets.
   world-readable here. Temperature is k10temp `Tctl`.
 - **gpu.** NVML loaded at run time via `dlopen` (`libnvidia-ml.so.1`); in-process,
   cheaper than running `nvidia-smi` and requires no NVIDIA headers at build time.
-- **ai_usage.** Runs the same `claude-usage` / `codex-usage` CLIs as the Omarchy
-  bar widgets, with `--format "{5h_pct}|{7d_pct}|{5h_reset}|{7d_reset}"` for
-  output that's easy to parse. The **pace tick** marks how much of the window has
+- **ai_usage.** Codex: `codex app-server` (the CLI's JSON-RPC mode) answers
+  `account/rateLimits/read` with both windows and the saved resets, under the CLI's
+  own login. Claude: Claude Code passes `rate_limits` to its status line command, and
+  `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`;
+  a window whose reset time has passed reads as unused. Claude's saved resets: Anthropic's API
+  shows them only to a known app, so `scripts/claude_resets.py` asks claude.ai's usage page
+  (`/api/organizations/<org>/usage?cedar_ember=1`) with the browser's cookies, decrypted with
+  the browser's keyring key; it returns only counts and expiry times. (These replaced the
+  `waybar-ai-usage` CLIs and their Python dependencies, removed 2026-12-04.) The **pace tick** marks how much of the window has
   elapsed, derived from the reset countdown. A percentage more than 5 points
   ahead of pace turns yellow, and ≥ 80 % turns red. In the stacked layout,
   Claude and Codex show one green tick per saved reset in the header's right
@@ -215,12 +221,10 @@ These come from iterating on the real panel. Keep them when adding widgets.
   left, amber within a day. Up to three ticks and a three-character expiry share
   the timer column at the same 17 px font size as the countdowns below; tick slots
   stay fixed as the count changes. Expired credits disappear between inventory polls.
-  `scripts/reset_credits.py` runs with system Python and uses the usage CLIs' existing
-  browser login to read Claude's `cedar_ember` grants and Codex's reset inventory
-  every five minutes, with a 20-second process deadline and no immediate retries.
-  It returns only counts and timestamps. Failed/stale inventories hide the expiry;
-  Codex can still show its count from the fresh ordinary usage cache. These private
-  endpoints may change; missing inventory never prevents normal usage updates.
+  Each minute's reading carries the count; each saved reset's expiry is a separate
+  backend lookup, asked for every five minutes. A stale inventory hides the expiry and
+  keeps the count. Claude's helper runs every five minutes (20-second deadline); a failed
+  poll keeps the last inventory until it is ten minutes old.
   In the stacked layout, Antigravity uses the same header and full-width bar
   alignment as Claude and Codex, showing three bars when both pools are present:
   Gemini `5h`, Gemini `7d`, and a sky-blue Argon `7d` bar (with Argon's 7d %
@@ -284,11 +288,10 @@ into the binary via `include_bytes!`.
 
 System data comes directly from `/proc` and `/sys/class/hwmon` (`src/sys.rs`),
 NVML is loaded at run time via `dlopen` (`src/widgets/gpu.rs`), and Antigravity
-conversation databases are read via `rusqlite`. Only `scripts/reset_credits.py`
-still invokes system `/usr/bin/python3` to reuse `waybar-ai-usage`'s browser
-cookie loader. Every command goes through `util::run`: a deadline that also covers a stdout
+conversation databases are read via `rusqlite`. Every command goes through `util::run`: a deadline that also covers a stdout
 pipe a descendant keeps open, 4 MB of output at most, and its own process group, so a
-timeout kills the command's helpers as well.
+timeout kills the command's helpers as well. `codex app-server` needs its stdin open until it
+answers, so it goes through `util::run_session` instead, with the same deadline and group kill.
 
 The phone feed (`src/companion.rs`) serves from one accept thread. The TLS handshake and
 the request read share a 3 s deadline that is checked before every socket read

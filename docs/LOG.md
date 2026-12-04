@@ -3,8 +3,35 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-04
+
+- Usage pane off `waybar-ai-usage` (uninstalled with ~30 Python dependencies), with no new
+  packages: Codex reads `codex app-server` (limits, saved resets and expiries under the CLI's own
+  login, via `util::run_session`); Claude's limits come from Claude Code's status line
+  (`scripts/claude_statusline.py`, set in `~/.claude/settings.json`) and its saved resets from
+  claude.ai with Chrome's cookies (`scripts/claude_resets.py`: keyring key via `secret-tool`,
+  `openssl`, `curl`, stdlib only). Anthropic's OAuth usage endpoint answers "ineligible: surface"
+  to anything but its own apps, so Claude Code's login can't stand in for the cookies.
+  `scripts/reset_credits.py` and its test removed. Checked live: all three bars, Claude one tick
+  "6d", Codex two ticks "8d"; 44 Rust tests, 3 Python tests, 0 clippy warnings.
+
 ## 2026-12-03
 
+- `scripts/tile_preview.py` no longer leaves its emulator running: a detached watcher shuts it
+  down after 10 minutes without a run (`--idle MIN`; `--stop` at once), and only if it's the
+  `turzx-preview` AVD.
+- Fixed the [AUDIT.md](AUDIT.md) P0/P1 bugs and verified the full repo (41 Rust tests, 0 clippy
+  warnings, 4 Python tests, `./gradlew lint test assembleDebug` with 0 lint errors and 17 JVM
+  tests; `turzx` user service restarted): fixed `4 Neon Orchestrator` plan-execute / `4 Hydrogen`
+  mislabeling & `open_agy()` DB tracking (`src/agentlog.rs`), `codex_delta` negative-fresh clamping
+  & `scan_agy` mtime retry, `WorkerPool` shutdown join & USB/companion/math/widget guards
+  (`gpu.rs` `Device`/NVML `OnceLock`, `ClockWeather` `weather_interval`/`Drop` guard, `agents.rs`
+  `model_label`/`head`/`draw_summary`, `ai_usage.rs`, `cpu.rs`, `memory.rs`, `70-turzx.rules`),
+  phone `receipt` WakeLock / `cancelActiveWait` network / backoff / settings switches / dialog
+  lifecycle, watch companion `RefreshReceiver`/`WatchStore`/`TurzxTile`/`AgentComplication`, Health
+  `lastMove`/bucket-0/`BootReceiver` `goAsync()`, Weather off-main-thread/`CancellationSignal`/tile
+  retry, Still `slot_alarm="EMPTY"`, and `pixel-watch/scripts/watch` `memory` `grep -zoP` (phone
+  and watch APKs pending reinstall).
 - Checked the `workweek` 7d pace ticks: the live ticks (Claude 22 %, Codex 1 %, Antigravity
   38 % on Thursday morning) match the weighted model, and a new test pins its landmarks (Monday
   work day 15 %, Friday 18:00 88 %, flat while asleep, weekend under 9 % of the week).
