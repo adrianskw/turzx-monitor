@@ -21,11 +21,12 @@ pub fn elevation(lat: f64, lon: f64, ts: f64) -> f64 {
     let ecl_lon = (mean_lon + 1.915 * anomaly.sin() + 0.020 * (2.0 * anomaly).sin()).to_radians();
     let obliquity = (23.439 - 0.0000004 * n).to_radians();
     let ra = (obliquity.cos() * ecl_lon.sin()).atan2(ecl_lon.cos());
-    let dec = (obliquity.sin() * ecl_lon.sin()).asin();
+    let dec = (obliquity.sin() * ecl_lon.sin()).clamp(-1.0, 1.0).asin();
     let sidereal = pymod(280.46061837 + 360.98564736629 * n + lon, 360.0).to_radians();
     let hour_angle = sidereal - ra;
     let lat = lat.to_radians();
     (lat.sin() * dec.sin() + lat.cos() * dec.cos() * hour_angle.cos())
+        .clamp(-1.0, 1.0)
         .asin()
         .to_degrees()
 }

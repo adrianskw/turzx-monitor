@@ -193,7 +193,14 @@ fn settle(port: &str) {
             "display on {port} just appeared; waiting {:.0} s",
             left.as_secs_f64()
         ));
-        std::thread::sleep(left);
+        let deadline = Instant::now() + left;
+        while crate::app::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(100)));
+        }
     }
 }
 
@@ -217,6 +224,9 @@ fn find_sleep_port() -> Option<String> {
 /// Opening a sleeping device's port makes it re-enumerate as the awake device.
 fn wake(port: &str, retries: u32) -> Option<String> {
     for _ in 0..retries {
+        if !crate::app::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let _ = Serial::open(port);
         if let Some(awake) = find_port() {
             return Some(awake); // `settle` gives it time before the first HELLO
@@ -327,6 +337,12 @@ impl Serial {
                     continue;
                 }
                 return Err(e);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "serial write returned 0 bytes",
+                ));
             }
             data = &data[n as usize..];
         }
@@ -459,6 +475,9 @@ impl TurzxDisplay {
         self.serial.reset_input();
         let mut ident = None;
         for _ in 0..10 {
+            if !crate::app::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+            }
             let raw = self.send(HELLO, &[], 0, Some(23))?;
             let text: String = String::from_utf8_lossy(&raw)
                 .chars()

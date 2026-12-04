@@ -55,6 +55,7 @@ struct PoolState {
 /// Fixed-size worker pool so widget updates and session checks never churn OS threads.
 struct WorkerPool {
     state: Arc<(Mutex<PoolState>, Condvar)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl WorkerPool {
@@ -66,9 +67,10 @@ impl WorkerPool {
             }),
             Condvar::new(),
         ));
+        let mut handles = Vec::with_capacity(threads);
         for i in 0..threads {
             let shared = state.clone();
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("turzx-worker-{i}"))
                 .spawn(move || {
                     loop {
@@ -87,9 +89,12 @@ impl WorkerPool {
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                         }
                     }
-                });
+                })
+            {
+                handles.push(handle);
+            }
         }
-        WorkerPool { state }
+        WorkerPool { state, handles }
     }
 
     fn spawn(&self, job: impl FnOnce() + Send + 'static) {
@@ -105,10 +110,15 @@ impl WorkerPool {
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         let (lock, cv) = &*self.state;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        g.closed = true;
-        g.queue.clear();
-        cv.notify_all();
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            g.queue.clear();
+            cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1056,7 +1066,9 @@ impl App {
                 } else {
                     s.last = Some(s.scratch.clone());
                 }
-                display.show_region(&self.crop_buf, x + x0, y + y0)?;
+                if !display.needs_full() {
+                    display.show_region(&self.crop_buf, x + x0, y + y0)?;
+                }
             } else if let Some(last) = s.last.as_mut() {
                 std::mem::swap(&mut s.scratch, last);
             } else {

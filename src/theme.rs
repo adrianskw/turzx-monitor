@@ -314,7 +314,11 @@ pub fn use_font(family: Option<&str>, scale: Option<f64>) -> Result<(), String> 
     let value = match scale {
         None => {
             let probe = Font::open(&paths[0], 1000, 1000.0)?;
-            REFERENCE_ADVANCE * 1000.0 / probe.length("0")
+            let adv = probe.length("0");
+            if adv <= 0.0 || !adv.is_finite() {
+                return Err("font advance for '0' is invalid".into());
+            }
+            REFERENCE_ADVANCE * 1000.0 / adv
         }
         Some(v) => v,
     };
@@ -376,13 +380,17 @@ type FadedIconCache = Mutex<HashMap<(String, i32, u64), Arc<Image>>>;
 fn icon_image(name: &str, size: i32) -> Arc<Image> {
     static CACHE: OnceLock<IconCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(im) = cache.lock().unwrap().get(&(name.to_string(), size)) {
+    if let Some(im) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(name.to_string(), size))
+    {
         return im.clone();
     }
     let src = Image::from_png_bytes(icon_bytes(name))
         .unwrap_or_else(|e| panic!("embedded icon {name}: {e}"));
     let im = Arc::new(src.resize(size, size, Filter::Lanczos));
-    let mut c = cache.lock().unwrap();
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     if c.len() >= 64 {
         c.clear();
     }
@@ -394,7 +402,11 @@ fn faded_icon(name: &str, size: i32, alpha: f64) -> Arc<Image> {
     static CACHE: OnceLock<FadedIconCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let key = (name.to_string(), size, alpha.to_bits());
-    if let Some(im) = cache.lock().unwrap().get(&key) {
+    if let Some(im) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
         return im.clone();
     }
     let mut im = (*icon_image(name, size)).clone();
@@ -402,7 +414,7 @@ fn faded_icon(name: &str, size: i32, alpha: f64) -> Arc<Image> {
         p[3] = (p[3] as f64 * alpha) as u8;
     }
     let im = Arc::new(im);
-    let mut c = cache.lock().unwrap();
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     if c.len() >= 256 {
         c.clear();
     }
@@ -565,8 +577,11 @@ pub fn spread(
     ratio: f64,
     max_within: Option<f64>,
 ) -> Vec<Vec<i64>> {
+    if groups.is_empty() {
+        return Vec::new();
+    }
     let heights: f64 = groups.iter().flatten().sum();
-    let n_in: usize = groups.iter().map(|g| g.len() - 1).sum();
+    let n_in: usize = groups.iter().map(|g| g.len().saturating_sub(1)).sum();
     let n_between = groups.len() - 1;
     let spare = bottom - top - heights;
     let (mut inside, mut between);

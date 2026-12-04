@@ -44,11 +44,10 @@ fn context_text(n: i64) -> String {
     format!("{:.0}K", n as f64 / 1e3)
 }
 
-/// Python's v[:n], negative n counting from the end.
+/// Return at most `n` leading elements (`n <= 0` returns empty).
 fn head<T>(v: &[T], n: i64) -> &[T] {
-    let len = v.len() as i64;
-    let end = if n < 0 { (len + n).max(0) } else { n.min(len) };
-    &v[..end as usize]
+    let end = n.max(0).min(v.len() as i64) as usize;
+    &v[..end]
 }
 
 /// Digits' ink (top, bottom) relative to the drawing origin.
@@ -75,16 +74,22 @@ fn model_label(s: &Session) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    // Claude: "opus-5-5" or "opus-5-5-20260101" -> "Opus 5.5"
-    let parts: Vec<&str> = m.split('-').collect();
+    // Claude: "opus-5-5" or "opus-5-5-20260101" or "opus-4-20250514" -> "Opus 5.5" / "Opus 4"
+    let base_model = m.strip_suffix("[1m]").unwrap_or(m);
+    let parts: Vec<&str> = base_model.split('-').collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit());
-    if parts.len() >= 3
-        && matches!(parts[0], "opus" | "sonnet" | "haiku")
-        && digits(parts[1])
-        && digits(parts[2])
-        && (parts.len() == 3 || (parts.len() == 4 && parts[3].len() == 8 && digits(parts[3])))
-    {
-        return format!("{} {}.{}", words(parts[0]), parts[1], parts[2]);
+    if !parts.is_empty() && matches!(parts[0], "opus" | "sonnet" | "haiku") {
+        if parts.len() >= 3
+            && digits(parts[1])
+            && digits(parts[2])
+            && parts[2].len() != 8
+            && (parts.len() == 3 || (parts.len() == 4 && parts[3].len() == 8 && digits(parts[3])))
+        {
+            return format!("{} {}.{}", words(parts[0]), parts[1], parts[2]);
+        }
+        if parts.len() == 3 && digits(parts[1]) && parts[2].len() == 8 && digits(parts[2]) {
+            return format!("{} {}", words(parts[0]), parts[1]);
+        }
     }
     match ["gpt-", "gemini-"].iter().find_map(|p| m.strip_prefix(p)) {
         Some(rest) => words(rest),
@@ -349,6 +354,14 @@ impl Agents {
             Some(toml::Value::Integer(n)) if *n >= 0 => *n,
             Some(_) => return Err("detail_rows must be a nonnegative integer".into()),
         };
+        if matches!(opts.get("row_height"), Some(v) if !matches!(v, toml::Value::Integer(n) if *n > 0))
+        {
+            return Err("row_height must be a positive integer".into());
+        }
+        if matches!(opts.get("max_rows"), Some(v) if !matches!(v, toml::Value::Integer(n) if *n >= 0))
+        {
+            return Err("max_rows must be a nonnegative integer".into());
+        }
         // "auto": Claude Code's autoCompactWindow from ~/.claude/settings.json (compaction
         // fires there, so that is the usable window), else 1M
         let claude_window = match opts.get("claude_window") {
@@ -1036,7 +1049,7 @@ impl Agents {
             Some(tops) => tops[0][1] as f64 + lines[1] - tops[0][0] as f64,
             None => name_size + 21.0 * k + lines[1] / 2.0 - n0,
         };
-        let icon = px(span);
+        let icon = px(span).max(1);
         let text_x = left + icon as f64 + px(12.0 * k) as f64;
         for (i, s) in st.active.iter().enumerate() {
             let ry = match &tops {
@@ -1126,7 +1139,9 @@ impl Agents {
             };
             let tops = spread(pad, h - pad, &groups, None, 2.0, None);
             if vine {
-                self.draw_vine(d, st, left + big_text_x(k), right, tops[0][3] as f64, vine_h);
+                let span = tops[0][1] as f64 + heights[1] - tops[0][0] as f64;
+                let vine_x = left + (px(span).clamp(1, BIG_ICON) + px(14.0 * k)) as f64;
+                self.draw_vine(d, st, vine_x, right, tops[0][3] as f64, vine_h);
             }
             for (s, g) in st.active[..n].iter().zip(&tops) {
                 let g: Vec<f64> = g[..3].iter().map(|v| *v as f64).collect();
@@ -1136,11 +1151,20 @@ impl Agents {
         }
         let mut bottom = h - y;
         if n == 1 {
-            if vine {
+            let vine_y = if vine {
                 // the vine's row, last
                 let gap = (h - 2.0 * y - vine_h) / 5.0; // as if a fourth line of the block
-                self.draw_vine(d, st, left + big_text_x(k), right, bottom - gap - vine_h, vine_h);
-                bottom -= gap + vine_h;
+                let vy = bottom - gap - vine_h;
+                bottom = vy;
+                Some(vy)
+            } else {
+                None
+            };
+            let block_tops = even(y, bottom, &heights);
+            if let Some(vy) = vine_y {
+                let span = block_tops[1] + heights[1] - block_tops[0];
+                let vine_x = left + (px(span).clamp(1, BIG_ICON) + px(14.0 * k)) as f64;
+                self.draw_vine(d, st, vine_x, right, vy, vine_h);
             }
             self.draw_big(
                 d,
@@ -1149,7 +1173,7 @@ impl Agents {
                 left,
                 right,
                 k,
-                &even(y, bottom, &heights),
+                &block_tops,
             );
             return;
         }
@@ -1209,7 +1233,7 @@ impl Agents {
         // line 1: name and status, the logo spanning it and the model line
         let ny = tops[0] - n0;
         let span = tops[1] + (m1 - m0) - tops[0];
-        let icon = px(span).min(BIG_ICON);
+        let icon = px(span).clamp(1, BIG_ICON);
         d.icon(left, px(tops[0] + (span - icon as f64) / 2.0) as f64, &s.tool, icon, 1.0);
         self.status(d, st, right, ny, s, &name_f);
         let text_x = left + (icon + px(14.0 * k)) as f64;
@@ -1228,9 +1252,10 @@ impl Agents {
         );
         // line 2: model, then effort a step brighter
         let top = tops[1];
-        let model = model_label(s);
+        let tail = Tail::of(s, &mid_f);
+        let model = fit_text(&model_label(s), &mid_f, right - text_x - tail.width(&mid_f));
         d.text(text_x, top - m0, &model, &mid_f, model_ink);
-        Tail::of(s, &mid_f).draw(d, text_x + mid_f.length(&model), top - m0, &mid_f, model_ink, effort_ink);
+        tail.draw(d, text_x + mid_f.length(&model), top - m0, &mid_f, model_ink, effort_ink);
         // line 3: context used of the window, fill % at the right, the bar under both
         let top = tops[2];
         if s.context == 0 {
@@ -1310,11 +1335,11 @@ impl Agents {
             );
             return;
         }
-        let cap = o.int("max_rows", rows); // e.g. 5: at most 5 sessions, then "+N more"
+        let cap = o.int("max_rows", rows); // e.g. 5: at most 5 sessions, or 4 + "+N more"
         let shown = if n as i64 <= cap.min(rows) {
             &st.active[..]
         } else {
-            head(&st.active, cap.min(rows - 1))
+            head(&st.active, cap.min(rows) - 1)
         };
         let more_row = (shown.len() < n) as usize;
         if o.truthy("spread", false) {
@@ -1451,7 +1476,7 @@ impl Agents {
         let working = st
             .active
             .iter()
-            .filter(|s| now - s.mtime < self.working_seconds)
+            .filter(|s| !self.waiting(st, s) && now - s.mtime < self.working_seconds)
             .count();
         let mut x = right;
         if working > 0 {
@@ -1473,12 +1498,6 @@ impl Agents {
             x -= 16.0;
         }
     }
-}
-
-/// Where one session's text starts: after its logo, which is the largest (its lines are
-/// taller than BIG_ICON).
-fn big_text_x(k: f64) -> f64 {
-    (BIG_ICON + px(14.0 * k)) as f64
 }
 
 /// A tool's colors, as on the phone and watch: the model line in secondary text tinted toward
@@ -1686,10 +1705,14 @@ mod tests {
         };
         assert_eq!(label("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(label("opus-5-5-20260101"), "Opus 5.5");
+        assert_eq!(label("claude-opus-4-20250514"), "Opus 4");
+        assert_eq!(label("claude-opus-4-5[1m]"), "Opus 4.5");
         assert_eq!(label("gpt-6.2-astra"), "6.2 Astra");
         assert_eq!(label("gemini-4-hydrogen"), "4 Hydrogen");
         assert_eq!(label("gemini-3.8-flash"), "3.8 Flash");
         assert_eq!(label(""), "?");
         assert_eq!(label("other-model"), "other-model");
+        assert_eq!(head(&[1, 2, 3], -1), &[] as &[i32]);
+        assert_eq!(head(&[1, 2, 3], 2), &[1, 2]);
     }
 }

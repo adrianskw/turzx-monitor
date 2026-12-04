@@ -1,7 +1,7 @@
 # compact5: time, weather and a forecast column on top; CPU and GPU cards;
 # AI limits and agents in the bottom card.
 #   - no token counts anywhere: the limit bars (with pace ticks) and the agent dots,
-#     timers and name colors carry what matters
+#     timers and context bars carry what matters
 #   - no wattage, memory numbers or per-core bars; a RAM bar (teal) after the CPU icon,
 #     a VRAM bar (purple) after the GPU's, in line with the readings; the graphs
 #     sit under the numbers in a short row, leaving the height to AI limits and agents

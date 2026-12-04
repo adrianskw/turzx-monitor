@@ -48,41 +48,62 @@ fn nvml() -> Option<&'static Nvml> {
             let p = libc::dlsym(lib, name.as_ptr() as *const c_char);
             (!p.is_null()).then_some(p)
         };
-        Some(Nvml {
-            init: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(sym(
-                c"nvmlInit_v2",
-            )?),
-            handle_by_index: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(c_uint, *mut Handle) -> c_int,
-            >(sym(c"nvmlDeviceGetHandleByIndex_v2")?),
-            utilization: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(Handle, *mut Utilization) -> c_int,
-            >(sym(c"nvmlDeviceGetUtilizationRates")?),
-            temperature: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(Handle, c_int, *mut c_uint) -> c_int,
-            >(sym(c"nvmlDeviceGetTemperature")?),
-            memory: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(Handle, *mut MemoryInfo) -> c_int,
-            >(sym(c"nvmlDeviceGetMemoryInfo")?),
-            power: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(Handle, *mut c_uint) -> c_int,
-            >(sym(c"nvmlDeviceGetPowerUsage")?),
-        })
+        let loaded = (|| {
+            Some(Nvml {
+                init: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(sym(
+                    c"nvmlInit_v2",
+                )?),
+                handle_by_index: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(c_uint, *mut Handle) -> c_int,
+                >(sym(c"nvmlDeviceGetHandleByIndex_v2")?),
+                utilization: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Handle, *mut Utilization) -> c_int,
+                >(sym(c"nvmlDeviceGetUtilizationRates")?),
+                temperature: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Handle, c_int, *mut c_uint) -> c_int,
+                >(sym(c"nvmlDeviceGetTemperature")?),
+                memory: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Handle, *mut MemoryInfo) -> c_int,
+                >(sym(c"nvmlDeviceGetMemoryInfo")?),
+                power: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Handle, *mut c_uint) -> c_int,
+                >(sym(c"nvmlDeviceGetPowerUsage")?),
+            })
+        })();
+        if loaded.is_none() {
+            libc::dlclose(lib);
+        }
+        loaded
     })
     .as_ref()
 }
 
+fn nvml_init(lib: &Nvml) -> bool {
+    static READY: Mutex<bool> = Mutex::new(false);
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if !*ready && unsafe { (lib.init)() } == 0 {
+        *ready = true;
+    }
+    *ready
+}
+
 const RETRY_DELAY: f64 = 10.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+    None,
+    Live(usize),
+    Sample,
+}
 
 struct State {
     history: VecDeque<f64>,
-    handle: Option<usize>, // the NVML device handle (a pointer), or a marker for sample data
-    nvml_ready: bool,
+    device: Device,
     next_init: f64,
     util: f64,
     temp: f64,
@@ -104,19 +125,23 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(opts: Opts, sample: bool) -> Result<Gpu, String> {
-        let index = opts.int("index", 0) as u32;
+        let index_raw = opts.int("index", 0);
+        if index_raw < 0 {
+            return Err("index must be a nonnegative integer".into());
+        }
+        let index = u32::try_from(index_raw).map_err(|_| "index is too large".to_string())?;
+        crate::theme::current().role(opts.str_or("color", "magenta"))?;
         let interval = interval(&opts, 1.0)?;
         let n = smooth(&opts, "smooth", interval, 2.0)?; // rolling means for the displayed numbers
         let g = smooth(&opts, "graph_smooth", interval, 2.0)
-            .map_err(|_| "smooth must be a finite number >= 0 seconds".to_string())?;
+            .map_err(|_| "graph_smooth must be a finite number >= 0 seconds".to_string())?;
         let gpu = Gpu {
             opts,
             interval,
             index,
             state: Mutex::new(State {
                 history: VecDeque::from(vec![0.0; 60]),
-                handle: None,
-                nvml_ready: false,
+                device: Device::None,
                 next_init: 0.0,
                 util: 0.0,
                 temp: 0.0,
@@ -140,23 +165,18 @@ impl Gpu {
         if mono() < s.next_init {
             return;
         }
-        unsafe {
-            if !s.nvml_ready {
-                if (lib.init)() != 0 {
-                    s.handle = None;
-                    s.next_init = mono() + RETRY_DELAY;
-                    return;
-                }
-                s.nvml_ready = true;
-            }
-            let mut h: Handle = std::ptr::null_mut();
-            if (lib.handle_by_index)(self.index, &mut h) != 0 {
-                s.handle = None;
-                s.next_init = mono() + RETRY_DELAY;
-                return;
-            }
-            s.handle = Some(h as usize);
+        if !nvml_init(lib) {
+            s.device = Device::None;
+            s.next_init = mono() + RETRY_DELAY;
+            return;
         }
+        let mut h: Handle = std::ptr::null_mut();
+        if unsafe { (lib.handle_by_index)(self.index, &mut h) } != 0 || h.is_null() {
+            s.device = Device::None;
+            s.next_init = mono() + RETRY_DELAY;
+            return;
+        }
+        s.device = Device::Live(h as usize);
     }
 
     fn draw_dense(&self, d: &mut D, w: f64, h: f64, s: &State) {
@@ -170,7 +190,7 @@ impl Gpu {
             &regular(28.0),
             muted,
         );
-        if s.handle.is_none() {
+        if s.device == Device::None {
             d.text_right(w - pad, 8.0, "n/a", &bold(27.0), muted);
             return;
         }
@@ -236,10 +256,10 @@ impl Widget for Gpu {
 
     fn update(&self) {
         let mut s = self.state.lock().unwrap();
-        if s.handle.is_none() {
+        if s.device == Device::None {
             self.connect(&mut s);
         }
-        let (Some(h), Some(lib)) = (s.handle, nvml()) else {
+        let (Device::Live(h), Some(lib)) = (s.device, nvml()) else {
             return;
         };
         let h = h as Handle;
@@ -251,8 +271,7 @@ impl Widget for Gpu {
                 || (lib.memory)(h, &mut mem) != 0
         };
         if failed {
-            s.handle = None;
-            s.nvml_ready = false;
+            s.device = Device::None;
             s.next_init = mono() + RETRY_DELAY;
             return;
         }
@@ -273,7 +292,7 @@ impl Widget for Gpu {
 
     fn sample(&self) {
         let mut s = self.state.lock().unwrap();
-        s.handle = Some(1);
+        s.device = Device::Sample;
         (s.util, s.temp, s.power) = (64.0, 61.0, Some(142.0));
         (s.mem_used, s.mem_total) = (8.0 * crate::sample::GIB, 12.0 * crate::sample::GIB);
         s.history = (0..60)
@@ -300,7 +319,7 @@ impl Widget for Gpu {
         }
         let size = o.num("size", 30.0);
         let label = o.str_or("label", "GPU");
-        if s.handle.is_none() {
+        if s.device == Device::None {
             let muted = d.t.muted;
             d.stat_line(wf, 6.0, label, &[("n/a".into(), muted)], 30.0, " ");
             return;

@@ -257,7 +257,7 @@ impl Shared {
     // Stamp snapshots in capture order. An agent revision alone cannot order two quota
     // readings with the same agents, and network completion order can differ.
     fn capture(&self) -> (Value, String, u64) {
-        let mut sample = self.sample.lock().unwrap();
+        let mut sample = self.sample.lock().unwrap_or_else(|e| e.into_inner());
         *sample += 1;
         let (epoch, rev) = {
             let state = self.wait.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,7 +388,7 @@ impl Companion {
                 _ => {}
             }
         }
-        *self.0.sources.lock().unwrap() = sources;
+        *self.0.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
     }
 
     pub(crate) fn set_away(&self, away: bool) {
@@ -417,7 +417,7 @@ impl Drop for Companion {
 }
 
 fn snapshot(sources: &Mutex<Sources>, epoch: &str, rev: u64) -> Value {
-    let sources = sources.lock().unwrap().clone();
+    let sources = sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut usage: Vec<Value> = Vec::new();
     for collector in sources
         .usage
@@ -458,7 +458,9 @@ fn snapshot(sources: &Mutex<Sources>, epoch: &str, rev: u64) -> Value {
 /// ignored, and no token or body is written.
 fn record_event(event: &str) {
     const MAX_BYTES: u64 = 1024 * 1024;
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
     let Some(dir) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
     else {
@@ -466,6 +468,7 @@ fn record_event(event: &str) {
     };
     let dir = dir.join("turzx");
     let path = dir.join("events.log");
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_BYTES) {
         let _ = fs::rename(&path, dir.join("events.1.log"));
     }
@@ -589,8 +592,15 @@ fn read_before(
 ) -> io::Result<usize> {
     let StreamOwned { conn, sock } = stream;
     loop {
-        while conn.wants_write() {
-            conn.write_tls(sock)?;
+        if conn.wants_write() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            sock.set_write_timeout(Some(remaining))?;
+            while conn.wants_write() {
+                conn.write_tls(sock)?;
+            }
         }
         match conn.reader().read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

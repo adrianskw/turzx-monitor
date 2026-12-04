@@ -26,6 +26,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(opts: Opts) -> Result<Memory, String> {
+        crate::theme::current().role(opts.str_or("color", "cyan"))?;
         let interval = interval(&opts, 2.0)?;
         let n = smooth(&opts, "smooth", interval, 2.0)?;
         Ok(Memory {

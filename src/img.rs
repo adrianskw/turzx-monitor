@@ -446,6 +446,9 @@ fn clip8(v: i32) -> u8 {
 
 /// Pillow ImagingResample (two passes: horizontal, then vertical).
 fn resample(src: &Image, w: i32, h: i32, filter: Filter) -> Image {
+    if w <= 0 || h <= 0 || src.w <= 0 || src.h <= 0 {
+        return Image::new(w.max(1), h.max(1), src.ch, &[0, 0, 0, 0]);
+    }
     if w == src.w && h == src.h {
         return src.clone();
     }

@@ -62,7 +62,13 @@ impl Cpu {
         let n = smooth(&opts, "smooth", interval, 2.0)?;
         // the graph is smoothed too (`graph_smooth` seconds, 0 = raw samples)
         let g = smooth(&opts, "graph_smooth", interval, 2.0)
-            .map_err(|_| "smooth must be a finite number >= 0 seconds".to_string())?;
+            .map_err(|_| "graph_smooth must be a finite number >= 0 seconds".to_string())?;
+        let active_theme = theme::current();
+        active_theme.role(opts.str_or("color", "accent"))?;
+        active_theme.role(opts.str_or("ram_color", "cyan"))?;
+        if matches!(opts.get("watt_digits"), Some(v) if !matches!(v, toml::Value::Integer(n) if (1..=6).contains(n))) {
+            return Err("watt_digits must be an integer between 1 and 6".into());
+        }
         // ram = "column": icon over a vertical RAM bar at the card's right edge;
         // ram = "bar": a full-width RAM bar under the core bars;
         // ram = "inline": a RAM bar in the headline, between the icon and the readings, with
@@ -99,6 +105,17 @@ impl Cpu {
         })
     }
 
+    fn rapl_max_range() -> Option<u64> {
+        static MAX_UJ: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *MAX_UJ.get_or_init(|| {
+            std::fs::read_to_string("/sys/class/powercap/intel-rapl:0/max_energy_range_uj")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        })
+    }
+
     /// Package power from RAPL energy counter deltas (works for AMD and Intel).
     fn read_power(s: &mut State) -> Option<f64> {
         let uj: u64 = std::fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj")
@@ -109,10 +126,16 @@ impl Cpu {
         let now = mono();
         let mut power = None;
         if let Some((t0, e0)) = s.energy
-            && uj >= e0 && now > t0 {
-                // skip counter wraparound and repeated timestamps
+            && now > t0
+        {
+            if uj >= e0 {
                 power = Some((uj - e0) as f64 / 1e6 / (now - t0));
+            } else if let Some(max) = Self::rapl_max_range()
+                && max > e0
+            {
+                power = Some(((max - e0) + uj) as f64 / 1e6 / (now - t0));
             }
+        }
         s.energy = Some((now, uj));
         power
     }
@@ -262,8 +285,9 @@ impl Widget for Cpu {
             s.ram_pct = Some(s.ram_avg.add(ram.percent));
         }
         if self.opts.truthy("power", true) {
-            let power = Self::read_power(&mut s);
-            s.power = power.map(|p| s.avg_power.add(p));
+            if let Some(power) = Self::read_power(&mut s) {
+                s.power = Some(s.avg_power.add(power));
+            }
         } else {
             s.power = None;
         }

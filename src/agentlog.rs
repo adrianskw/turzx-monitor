@@ -91,6 +91,7 @@ pub struct Session {
     subagent: bool,          // Codex: a thread spawned by another (e.g. a guardian review)
     agy_context: Option<(i64, Option<i64>)>,
     agy_model: Option<String>, // the newest generation's model, e.g. "Gemini 4 Neon (High)"
+    agy_orchestrator: bool,
 }
 
 impl Session {
@@ -303,7 +304,7 @@ fn codex_delta(
     match previous {
         Some(p) if values.0 >= p.0 && values.1 >= p.1 && values.2 >= p.2 => {
             let (inp, read, output) = (values.0 - p.0, values.1 - p.1, values.2 - p.2);
-            (inp - read + output, read, inp)
+            ((inp - read).max(0) + output, read, inp)
         }
         // The first visible report may follow a truncated log; use its per-update usage
         // instead of attributing the entire historical total to this event.
@@ -623,6 +624,40 @@ fn agy_database(lock: &Path) -> Option<PathBuf> {
     Some(store.join("conversations").join(name))
 }
 
+/// Live language_server processes can hold a top-level conversation DB open without keeping its
+/// presence lock open. Accept open `conversations/<id>.db` files only when an annotation file
+/// confirms the DB is a user-visible conversation rather than an internal subagent thread.
+fn agy_open_db(target: &Path) -> Option<PathBuf> {
+    if let Some(db) = agy_database(target) {
+        return Some(db);
+    }
+    if target.extension()? != "db" {
+        return None;
+    }
+    let conversations = target.parent()?;
+    let store = conversations.parent()?;
+    if conversations.file_name()? != "conversations"
+        || !matches!(
+            store.file_name()?.to_str()?,
+            "antigravity-cli" | "antigravity" | "antigravity-ide"
+        )
+    {
+        return None;
+    }
+    let mut note_name = target.file_stem()?.to_os_string();
+    note_name.push(".pbtxt");
+    store
+        .join("annotations")
+        .join(note_name)
+        .is_file()
+        .then(|| target.to_path_buf())
+}
+
+fn agy_plan_execute(note: &str) -> bool {
+    note.split_whitespace().any(|tok| tok == "plan_execute:true")
+        || note.contains("plan_execute: true")
+}
+
 /// App annotations can have more protobuf fields after the quoted title on the same line.
 fn agy_title(note: &str) -> Option<String> {
     let value = note.lines().find_map(|line| {
@@ -689,7 +724,7 @@ fn open_agy() -> Option<HashMap<PathBuf, Option<AgyLaunch>>> {
         }
         for target in fd_targets(&proc) {
             let lock = Path::new(&target);
-            let Some(db) = agy_database(lock) else {
+            let Some(db) = agy_open_db(lock) else {
                 continue;
             };
             let launch = found.entry(db).or_insert(None);
@@ -792,17 +827,18 @@ enum Pb<'a> {
 
 fn varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     let (mut v, mut shift) = (0u64, 0u32);
-    loop {
+    for _ in 0..10 {
         let byte = *buf.get(*i)?;
         *i += 1;
         if shift < 64 {
             v |= ((byte & 0x7F) as u64) << shift;
         }
-        shift += 7;
         if byte < 0x80 {
             return Some(v);
         }
+        shift += 7;
     }
+    None
 }
 
 /// (field number, value) of each field in one protobuf message; None if malformed.
@@ -811,10 +847,13 @@ fn pb_fields(buf: &[u8]) -> Option<Vec<(u64, Pb<'_>)>> {
     while i < n {
         let key = varint(buf, &mut i)?;
         let (number, wire) = (key >> 3, key & 7);
+        if number == 0 {
+            return None;
+        }
         let value = match wire {
             0 => Pb::Int(varint(buf, &mut i)?),
             2 => {
-                let size = varint(buf, &mut i)? as usize;
+                let size = usize::try_from(varint(buf, &mut i)?).ok()?;
                 let v = buf.get(i..i.checked_add(size)?)?;
                 i += size;
                 Pb::Bytes(v)
@@ -852,21 +891,38 @@ fn pb_get<'a>(buf: &'a [u8], path: &[u64]) -> Result<Option<Pb<'a>>, ()> {
     Ok(None)
 }
 
-/// (context tokens, context window) from a conversation's newest generation record, or
-/// None. In each gen_metadata row, field 1 is the generation, and its 9.10 the context: 1
-/// the tokens in use, 4 the window.
+/// True if any repeated field chain along `path` yields bytes equal to `needle`.
+fn pb_has_bytes(buf: &[u8], path: &[u64], needle: &[u8]) -> bool {
+    let Some((&head, tail)) = path.split_first() else {
+        return false;
+    };
+    let Some(fields) = pb_fields(buf) else {
+        return false;
+    };
+    fields
+        .into_iter()
+        .filter(|(f, _)| *f == head)
+        .any(|(_, val)| match (tail.is_empty(), val) {
+            (true, Pb::Bytes(b)) => b == needle,
+            (false, Pb::Bytes(b)) => pb_has_bytes(b, tail, needle),
+            _ => false,
+        })
+}
+
 /// What agy's newest generation records say: the context size and window (from the newest
-/// record) and the model in use. An orchestrator's workers write records too ("…-worker-…"
-/// ids), so the model comes from the newest record that isn't a worker's, or the newest worker's
-/// when the last few records are all theirs.
+/// record) and the model in use. Both legacy orchestrator workers (`"…-worker-…"`) and
+/// plan-execute execution turns (`executor_metadata` field `17.1.60.1`) are skipped so the
+/// orchestrator planner remains the displayed model.
 #[derive(Default)]
 struct AgyGeneration {
     context: Option<(i64, Option<i64>)>,
     model: Option<String>,
+    orchestrator: bool,
+    ok: bool,
 }
 
-fn agy_generation(db: &Path) -> AgyGeneration {
-    const LOOK_BACK: usize = 16;
+fn agy_generation(db: &Path, note_plan_execute: bool) -> AgyGeneration {
+    const LOOK_BACK: usize = 128;
     let mut found = AgyGeneration::default();
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -879,14 +935,29 @@ fn agy_generation(db: &Path) -> AgyGeneration {
     {
         return found;
     }
-    let Ok(mut query) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC") else {
+    let (mut em_plan_exec, mut em_exec_enum) = (false, None);
+    if let Ok(mut em_q) = conn.prepare("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1")
+        && let Ok(mut em_rows) = em_q.query([])
+        && let Ok(Some(em_row)) = em_rows.next()
+        && let Ok(em_data) = em_row.get_ref(0).and_then(|v| Ok(v.as_bytes()?.to_vec()))
+    {
+        em_plan_exec = pb_has_bytes(&em_data, &[17, 1, 46, 2, 2], b"plan_execute_protocol");
+        if let Ok(Some(Pb::Int(v))) = pb_get(&em_data, &[17, 1, 60, 1]) {
+            em_exec_enum = Some(v);
+        }
+    }
+    let plan_execute = note_plan_execute || em_plan_exec;
+    let skip_enum = plan_execute.then_some(em_exec_enum).flatten();
+    let Ok(mut query) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 128")
+    else {
         return found;
     };
     let Ok(mut rows) = query.query([]) else {
         return found;
     };
+    found.ok = true;
     let mut worker = None;
-    // Rows are read one at a time, so the usual case reads only the newest.
+    // Rows are read newest first, so non-orchestrator sessions stop on the first row.
     for newest in (0..LOOK_BACK).map(|i| i == 0) {
         let Ok(Some(row)) = rows.next() else { break };
         let Ok(data) = row.get_ref(0).and_then(|v| Ok(v.as_bytes()?.to_vec())) else {
@@ -908,14 +979,26 @@ fn agy_generation(db: &Path) -> AgyGeneration {
         };
         let id = text(19);
         let model = text(21).or_else(|| id.clone());
-        if id.as_deref().is_some_and(|id| id.contains("worker")) {
+        let f3 = match pb_get(generation, &[3]) {
+            Ok(Some(Pb::Int(v))) => Some(v),
+            _ => None,
+        };
+        let is_worker = id.as_deref().is_some_and(|id| id.contains("worker"))
+            || skip_enum.is_some_and(|e| f3 == Some(e));
+        if is_worker {
             worker = worker.or(model);
         } else if model.is_some() {
             found.model = model;
+            found.orchestrator = plan_execute;
             break;
         }
     }
-    found.model = found.model.or(worker);
+    if found.model.is_none() {
+        found.model = worker;
+        if found.model.is_some() {
+            found.orchestrator = plan_execute;
+        }
+    }
     found
 }
 
@@ -927,12 +1010,13 @@ fn agy_context(generation: &[u8]) -> Option<(i64, Option<i64>)> {
     let Ok(Some(Pb::Int(used))) = pb_get(ctx, &[1]) else {
         return None;
     };
+    let used = i64::try_from(used).ok()?;
     let window = match pb_get(ctx, &[4]) {
-        Ok(Some(Pb::Int(w))) if w > 0 => Some(w as i64),
+        Ok(Some(Pb::Int(w))) => i64::try_from(w).ok().filter(|&v| v > 0),
         Ok(_) => None,
         Err(()) => return None,
     };
-    Some((used as i64, window))
+    Some((used, window))
 }
 
 // ---- the tracker ----
@@ -1253,15 +1337,23 @@ impl Inner {
                 .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))));
             let Some(written) = written else { continue };
             let i = self.session("agy", &path);
+            let note_path = store
+                .join("annotations")
+                .join(format!("{}.pbtxt", self.sessions[i].stem()));
+            let note_text = std::fs::read_to_string(note_path).ok();
+            let note_pe = note_text.as_deref().is_some_and(agy_plan_execute);
             let s = &mut self.sessions[i];
             if written > s.mtime {
-                if written - s.mtime > QUIET_SECONDS {
-                    s.turn_start = written;
+                let generation = agy_generation(&path, note_pe);
+                if generation.ok {
+                    if written - s.mtime > QUIET_SECONDS {
+                        s.turn_start = written;
+                    }
+                    (s.mtime, s.file_mtime, s.activity) = (written, written, written);
+                    s.agy_context = generation.context.or(s.agy_context);
+                    s.agy_model = generation.model.or(s.agy_model.take());
+                    s.agy_orchestrator = generation.orchestrator;
                 }
-                (s.mtime, s.file_mtime, s.activity) = (written, written, written);
-                let generation = agy_generation(&path);
-                s.agy_context = generation.context;
-                s.agy_model = generation.model.or(s.agy_model.take());
             }
             if let Some((context, window)) = s.agy_context {
                 (s.context, s.window) = (context, window);
@@ -1273,21 +1365,22 @@ impl Inner {
             let launch_effort = launch.as_ref().and_then(|l| flag(&l.args, "--effort"));
             if let Some(name) = &s.agy_model {
                 (s.model, s.effort, s.orchestrator) = agy_model(name);
+                s.orchestrator |= s.agy_orchestrator;
                 if s.effort.is_empty() {
                     s.effort = launch_effort.unwrap_or_default();
                 }
             } else if let Some(launch) = &launch {
                 let model = flag(&launch.args, "--model");
                 (s.model, s.effort, s.orchestrator) = agy_model(model.as_deref().unwrap_or(&default));
+                s.orchestrator |= note_pe;
                 s.effort = launch_effort.unwrap_or(std::mem::take(&mut s.effort));
             }
             if let Some(launch) = launch {
                 s.cwd = launch.cwd;
             }
-            let note = store.join("annotations").join(format!("{}.pbtxt", s.stem()));
-            s.title = std::fs::read_to_string(note)
-                .ok()
-                .and_then(|note| agy_title(&note))
+            s.title = note_text
+                .as_deref()
+                .and_then(agy_title)
                 .unwrap_or_default();
         }
     }
@@ -1531,5 +1624,192 @@ mod tests {
         }
         assert_eq!(agy_database(Path::new("other/presence/session.lock")), None);
         assert_eq!(agy_database(Path::new("antigravity/presence/session.db")), None);
+    }
+
+    fn pb_encode_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn pb_int(field: u64, v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_encode_varint(&mut out, field << 3);
+        pb_encode_varint(&mut out, v);
+        out
+    }
+
+    fn pb_bytes(field: u64, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_encode_varint(&mut out, (field << 3) | 2);
+        pb_encode_varint(&mut out, data.len() as u64);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn agy_gen_row(f3: u64, f19: &str, f21: &str) -> Vec<u8> {
+        let mut msg = Vec::new();
+        msg.extend(pb_int(3, f3));
+        msg.extend(pb_bytes(19, f19.as_bytes()));
+        msg.extend(pb_bytes(21, f21.as_bytes()));
+        pb_bytes(1, &msg)
+    }
+
+    fn agy_exec_row(exec_enum: u64, plan_execute: bool) -> Vec<u8> {
+        let mut f17_1 = Vec::new();
+        if plan_execute {
+            let f46 = pb_bytes(2, &pb_bytes(2, b"plan_execute_protocol"));
+            f17_1.extend(pb_bytes(46, &f46));
+        }
+        f17_1.extend(pb_bytes(60, &pb_int(1, exec_enum)));
+        pb_bytes(17, &pb_bytes(1, &f17_1))
+    }
+
+    fn test_db_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("turzx_test_{tag}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn agy_plan_execute_orchestrator_skips_hydrogen_execution_turns() {
+        let db = test_db_path("pe_orch").with_extension("db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        // Planning turns followed by 25 execution turns recorded as Gemini 4 Hydrogen (1525).
+        for idx in 0..5 {
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+                rusqlite::params![idx, agy_gen_row(1535, "gemini-4-neon", "Gemini 4 Neon (XHigh)")],
+            )
+            .unwrap();
+        }
+        for idx in 5..30 {
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+                rusqlite::params![idx, agy_gen_row(1525, "gemini-4-hydrogen", "Gemini 4 Hydrogen (High)")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO executor_metadata (idx, data) VALUES (0, ?1)",
+            rusqlite::params![agy_exec_row(1525, true)],
+        )
+        .unwrap();
+        drop(conn);
+
+        let g = agy_generation(&db, true);
+        let _ = std::fs::remove_file(&db);
+        assert!(g.ok);
+        assert!(g.orchestrator);
+        assert_eq!(g.model.as_deref(), Some("Gemini 4 Neon (XHigh)"));
+        let (model, effort, mut orch) = agy_model(g.model.as_deref().unwrap());
+        orch |= g.orchestrator;
+        assert_eq!((model.as_str(), effort.as_str(), orch), ("gemini-4-neon", "xhigh", true));
+    }
+
+    #[test]
+    fn agy_legacy_orchestrator_handles_more_than_16_workers() {
+        let db = test_db_path("legacy_orch").with_extension("db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            rusqlite::params![agy_gen_row(1537, "gemini-pro-orchestrator-neon", "Orchestrator (Neon)")],
+        )
+        .unwrap();
+        for idx in 1..=20 {
+            conn.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+                rusqlite::params![idx, agy_gen_row(1669, "gemini-flash-worker-agy", "Gemini 4 Hydrogen (Orchestrator)")],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let g = agy_generation(&db, false);
+        let _ = std::fs::remove_file(&db);
+        assert!(g.ok);
+        assert_eq!(g.model.as_deref(), Some("Orchestrator (Neon)"));
+        assert_eq!(agy_model(g.model.as_deref().unwrap()), ("gemini-4-neon".into(), String::new(), true));
+    }
+
+    #[test]
+    fn agy_standalone_hydrogen_is_not_treated_as_orchestrator() {
+        let db = test_db_path("standalone_h2").with_extension("db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            rusqlite::params![agy_gen_row(1525, "gemini-4-hydrogen", "Gemini 4 Hydrogen (High)")],
+        )
+        .unwrap();
+        drop(conn);
+
+        let g = agy_generation(&db, false);
+        let _ = std::fs::remove_file(&db);
+        assert!(g.ok);
+        assert!(!g.orchestrator);
+        assert_eq!(g.model.as_deref(), Some("Gemini 4 Hydrogen (High)"));
+    }
+
+    #[test]
+    fn agy_open_db_accepts_annotated_conversation_db_and_rejects_subagent_db() {
+        let root = test_db_path("open_db");
+        let store = root.join(".gemini/antigravity");
+        std::fs::create_dir_all(store.join("conversations")).unwrap();
+        std::fs::create_dir_all(store.join("annotations")).unwrap();
+        let main_db = store.join("conversations/main-1.db");
+        let sub_db = store.join("conversations/sub-1.db");
+        std::fs::write(&main_db, b"").unwrap();
+        std::fs::write(&sub_db, b"").unwrap();
+        std::fs::write(store.join("annotations/main-1.pbtxt"), b"plan_execute:true\n").unwrap();
+
+        assert_eq!(agy_open_db(&main_db), Some(main_db.clone()));
+        assert_eq!(agy_open_db(&sub_db), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_delta_clamps_negative_fresh_tokens() {
+        let mut s = Session::new("codex", PathBuf::from("/tmp/c.jsonl"));
+        let make = |inp: i64, cached: i64, out: i64| -> Value {
+            serde_json::json!({
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": inp,
+                            "cached_input_tokens": cached,
+                            "output_tokens": out
+                        }
+                    }
+                }
+            })
+        };
+        let u1 = make(100, 50, 10);
+        let u2 = make(120, 90, 15); // inp delta = 20, cached delta = 40, out delta = 5
+        let _ = codex_delta(&mut s, u1.as_object().unwrap(), (0, 0, 0));
+        let (fresh, read, inp) = codex_delta(&mut s, u2.as_object().unwrap(), (0, 0, 0));
+        assert_eq!((fresh, read, inp), (5, 40, 20));
     }
 }

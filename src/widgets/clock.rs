@@ -143,7 +143,13 @@ impl ClockWeather {
             }
         }
         let interval = interval(&opts, 1.0)?;
-        let weather = Arc::new(WeatherSource::new(&opts, 600.0)?);
+        let mut weather_opts = opts.clone();
+        if let Some(wi) = weather_opts.0.remove("weather_interval") {
+            weather_opts.0.insert("interval".into(), wi);
+        } else {
+            weather_opts.0.remove("interval");
+        }
+        let weather = Arc::new(WeatherSource::new(&weather_opts, 600.0)?);
         Ok(ClockWeather {
             opts,
             interval,
@@ -1038,17 +1044,27 @@ impl Widget for ClockWeather {
             return;
         }
         // weather is slow (HTTP): fetch it off to the side so the clock never stalls
-        if !self.fetching.load(Ordering::SeqCst) && mono() >= *self.weather_due.lock().unwrap() {
-            self.fetching.store(true, Ordering::SeqCst);
+        if mono() >= *self.weather_due.lock().unwrap()
+            && self
+                .fetching
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
             let (weather, due, fetching) = (
                 self.weather.clone(),
                 self.weather_due.clone(),
                 self.fetching.clone(),
             );
             std::thread::spawn(move || {
+                let _reset = Reset(fetching);
                 weather.update();
                 *due.lock().unwrap() = mono() + weather.next_delay();
-                fetching.store(false, Ordering::SeqCst);
             });
         }
     }
