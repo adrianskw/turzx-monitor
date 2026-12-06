@@ -207,9 +207,11 @@ These come from iterating on the real panel. Keep them when adding widgets.
   cheaper than running `nvidia-smi` and requires no NVIDIA headers at build time.
 - **ai_usage.** Codex: `codex app-server` (the CLI's JSON-RPC mode) answers
   `account/rateLimits/read` with both windows and the saved resets, under the CLI's
-  own login. Claude: Claude Code passes `rate_limits` to its status line command, and
-  `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`;
-  a window whose reset time has passed reads as unused. Claude's saved resets: Anthropic's API
+  own login. The 45-second subprocess deadline covers the request write and reply read.
+  Claude: Claude Code passes `rate_limits` to its status line command, and
+  `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`.
+  A window reads as unused when its reset has passed or Claude reports it as null
+  alongside a valid reading for the other window. Claude's saved resets: Anthropic's API
   shows them only to a known app, so `scripts/claude_resets.py` asks claude.ai's usage page
   (`/api/organizations/<org>/usage?cedar_ember=1`) with the browser's cookies, decrypted with
   the browser's keyring key; it returns only counts and expiry times. (These replaced the
@@ -217,19 +219,19 @@ These come from iterating on the real panel. Keep them when adding widgets.
   elapsed, derived from the reset countdown. A percentage more than 5 points
   ahead of pace turns yellow, and ≥ 80 % turns red. In the stacked layout,
   Claude and Codex show one green tick per saved reset in the header's right
-  column. A compact `5h`/`2d` countdown to the nearest credit expiry sits to their
-  left, amber within a day. Up to three ticks and a three-character expiry share
-  the timer column at the same 17 px font size as the countdowns below; tick slots
-  stay fixed as the count changes. Expired credits disappear between inventory polls.
-  Each minute's reading carries the count; each saved reset's expiry is a separate
-  backend lookup, asked for every five minutes. A stale inventory hides the expiry and
-  keeps the count. Claude's helper runs every five minutes (20-second deadline); a failed
-  poll keeps the last inventory until it is ten minutes old.
+  column. The nearest credit expiry (`59m`, `5h`, or `2d`) appears to their
+  left and turns amber within one day. The column reserves room for three ticks and
+  a two-digit expiry at 18 px. The bar timers align with the right edge, with a
+  10 px gap between the reserved column and the weekly percentage.
+  Codex refreshes its count each minute and asks for individual expiries every five minutes.
+  Claude's helper runs every five minutes with a 20-second deadline. Expired credits
+  disappear between polls. A failed refresh retains the last reset data for up to ten
+  minutes. If the expiry details age out first, a recent Codex count can still appear.
   In the stacked layout, Antigravity uses the same header and full-width bar
   alignment as Claude and Codex, showing three bars when both pools are present:
   Gemini `5h`, Gemini `7d`, and a sky-blue Argon `7d` bar (with Argon's 7d %
   right-aligned in the header's right column and each bar's reset timer
-  right-aligned beside it). Both pools come from the same five-minute
+  right-aligned beside it). Both pools come from the same one-minute
   Antigravity fetch; Gemini Web has a separate quota. Failed fetches retain the
   last readings with a stale marker.
 - **weather.** Open-Meteo, no key, one request for current, daily high/low and
@@ -248,9 +250,10 @@ These come from iterating on the real panel. Keep them when adding widgets.
   own thread so a slow HTTP call never delays the clock tick. The hourly list
   has no divider line; spacing separates it.
 
-- **agents.** Reads Claude Code and Codex session logs incrementally (and discovers Antigravity
-  sessions via open store locks), only new bytes each time (about 15 MB/day on the first read),
-  every 5 s. "Burn" counts fresh tokens: input + output + cache writes, with Codex input minus
+- **agents.** Reads only new bytes from Claude Code and Codex session logs every 5 s
+  (about 15 MB/day on the first read). The same Antigravity process scan discovers sessions
+  and checks which still have an open store lock or annotated conversation database.
+  "Burn" counts fresh tokens: input + output + cache writes, with Codex input minus
   its cached input. Cache reads are excluded because they are over 95 % of raw
   input and cheap. A session is active if its log changed in the last 30 min,
   and working if it changed in the last 60 s. A long tool call can therefore

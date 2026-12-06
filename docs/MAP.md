@@ -47,7 +47,7 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 | To change… | Edit | Verify with |
 |---|---|---|
 | Desktop layout / spacing | `layouts/{compact5,default,dense-vertical}.toml` | `python3 scripts/preview.py --show` (live service hot-reloads TOML) |
-| Desktop widget / helper / credits | `src/widgets/<name>.rs`, `src/widgets/mod.rs`, `src/theme.rs`, `src/agentlog.rs`, `scripts/claude_statusline.py`, `scripts/claude_resets.py` | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_claude_resets.py` + `scripts/preview.py` |
+| Desktop widget / helper / credits | `src/widgets/<name>.rs`, `src/widgets/mod.rs`, `src/theme.rs`, `src/agentlog.rs`, `scripts/claude_statusline.py`, `scripts/claude_resets.py` | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest discover tests` + `scripts/preview.py` |
 | USB protocol / wake / session follow | `src/driver.rs`, `src/session.rs`, `src/app.rs`, `70-turzx.rules` | `cargo build --release && systemctl --user restart turzx` + `journalctl --user -u turzx` |
 | Desktop feed / push protocol | `src/companion.rs`, `android/common/.../{UsageSnapshot,RefreshCadence,WatchLink}.java`, `android/app/.../{DesktopData,LiveWidgetRefresh,WidgetRefresh}.java` | `cargo test --release`, Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug`, `scripts/device_log.py` |
 | Phone UI / home-screen widget | `android/app/.../{MainActivity,UsagePanel,UsageWidget}.java`, `android/app/src/main/res/`, `android/common/.../ResetCredits.java` | Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug` + `turzx-phone` AVD/device |
@@ -56,7 +56,7 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 | Standalone watch apps / tiles | `pixel-watch/apps/{health,weather}/src/main/java/com/adrianskw/watch/...` | `watch install apps/<name>`, `watch tile apps/<name> <Service>`, `watch shot <name>` |
 | Shared weather / alarm icons | `pixel-watch/design/icons/{weather_icons.py,still_icons.py}` | Regenerate `--face` / `--app` assets + face/app screenshot |
 | Timing / push / Doze delays | `scripts/device_log.py [--since 1d] [--grep ...]` | Inspect merged hop latencies & gaps |
-| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest tests/test_claude_resets.py`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` (about 30 s warm) |
+| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest discover tests`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` (about 30 s warm) |
 
 ## Module index (~21.3k LOC across 71 source, script, and test files)
 
@@ -65,13 +65,13 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
   - Widgets (`src/widgets/`): `mod.rs` (11 kinds), `agents.rs` (~1.6k), `ai_usage.rs` (~1.4k), `clock.rs` (~1.1k: `Clock`, `ClockWeather`), `weather.rs` (`Weather`, `Forecast`), `cpu.rs`, `gpu.rs` (NVML `dlopen`), `memory.rs` (`Memory`, `Network`), `burn.rs`.
   - Config & assets: `layouts/` (`compact5` active, `default`, `dense-vertical`), `assets/` (embedded PNGs), `contrib/turzx.service`, `70-turzx.rules`.
 - **Android companion (`android/`, 25 Java files, ~4.0k LOC + 3 JVM test files; built in `pixel-watch/` as `:android:{common,app,wear}`):**
-  - `android/common` (5 files, 549 LOC): `UsageSnapshot`, `ResetCredits`, `RefreshCadence`, `EventLog`, `WatchLink`, shared `res/` (`dev.turzx.usage.common.R`). JVM tests in `src/test` (JUnit 4 + `org.json`, since Android's is a stub off the device): `UsageSnapshotTest` (feed-shaped fixture), `RefreshCadenceTest`, `ResetCreditsTest`.
+  - `android/common` (5 files, 549 LOC): `UsageSnapshot`, `ResetCredits`, `RefreshCadence`, `EventLog`, `WatchLink`, shared `res/` (`dev.turzx.usage.common.R`). JVM tests in `src/test` (JUnit 4 + `org.json`, since Android's is a stub off the device): `UsageSnapshotTest` (feed-shaped fixture; also the phone's watch-push change checks), `RefreshCadenceTest` (also the push timing, clock set back), `ResetCreditsTest`.
   - `android/app` (8 files, ~2.1k LOC): `DesktopData` (TLS pin/session reuse, backoff, cache, watch sync), `LiveWidgetRefresh` (FGS `/v1/wait` loop & exact-alarm poll fallback), `UsagePanel`, `MainActivity`, `WidgetRefresh` (JobScheduler), `UsageWidget`, `WatchSync`, `WatchRequests`.
   - `android/wear` (12 files, ~1.3k LOC): `WatchTileLayout` (shared Usage/Agents grid), `TurzxTile` (`UsageTile`, `AgentsTile`), `AgentComplication` (`AgentsComplication`, `WaitingComplication`), `WatchStore`, `WatchSnapshotListener`, `WatchText`, `RefreshReceiver`, `WatchActivity` (disabled in manifest).
 - **Pixel Watch standalone (`pixel-watch/`, 12 Kotlin files, ~1.3k LOC + WFF XML):**
   - `watchfaces/still/` (only active face, WFF v4, 450×450 canvas; see [still/README.md](../pixel-watch/watchfaces/still/README.md)).
-  - `apps/health/` (5 files, 541 LOC: `HealthTileService`, `Recorder`, `HealthLog`, `MainActivity`, `Permissions`).
-  - `apps/weather/` (4 files, 559 LOC: `Forecast`, `WeatherTileService`, `MainActivity`, `Format`).
+  - `apps/health/` (5 files, 541 LOC: `HealthTileService`, `Recorder`, `HealthLog`, `MainActivity`, `Permissions`; JVM test `HealthLogTest`: local-clock buckets on DST days, the 40-step moving rule).
+  - `apps/weather/` (4 files, 559 LOC: `Forecast`, `WeatherTileService`, `MainActivity`, `Format`; JVM test `ForecastTest`: past hours/days drop off, stale-forecast high/low, every weather code has an icon).
   - `apps/launcher/` (3 files, 215 LOC: `Favorites`, `FavoritesTileService`, `MainActivity` — installed, unused).
   - Build & helpers: `settings.gradle.kts` (auto-discovers `watchfaces/*`, `apps/*`, `../android`), `gradle/libs.versions.toml`, `scripts/watch`, `scripts/bootstrap.sh`, `design/icons/`, `.claude/skills/{watch,watchface,wear-app}`.
 - **Scripts & tests (`scripts/`, `tests/`, 6 Python files, 870 LOC):**

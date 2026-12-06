@@ -6,11 +6,15 @@ Start with `docs/STATUS.md` (what runs, what's open, what's unchecked) and `docs
 right-alignment, exact-width bars). When you finish something, rewrite the affected lines of
 `docs/STATUS.md` and add a line to `docs/LOG.md`.
 
+Add new automated tests for every bug fix and new feature. Regression tests should reproduce
+the bug and pass with the fix. Feature tests should exercise the new behavior through its
+normal entry point. Run the relevant suite before handing off the change.
+
 ## Desktop dashboard (`src/`, Rust)
 
 - Build `cargo build --release`; check `cargo clippy --all-targets -- -D warnings` (keep at
   **0 warnings**); test `cargo test --release` and
-  `/usr/bin/python3 -m unittest tests/test_claude_resets.py`.
+  `/usr/bin/python3 -m unittest discover tests`.
 - The `turzx` systemd user service drives the screen. Apply changes with
   `cargo build --release && systemctl --user restart turzx`; logs in `journalctl --user -u turzx`.
 - Previews: `python3 scripts/preview.py --show` (the user watches an `imv` window on
@@ -39,7 +43,8 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
   app and watch companion) as `:android:app`, `:android:common`, `:android:wear`:
   `cd pixel-watch && mise exec -- ./gradlew :android:wear:assembleDebug`, or
   `scripts/watch install android/wear`. Check everything with `./gradlew lint test
-  assembleDebug` (lint has no errors; `:android:common` has JVM tests in `src/test`).
+  assembleDebug` (lint has no errors). JVM tests live in `:android:common`, `:android:wear`,
+  `apps/health` and `apps/weather`.
 - Shared Android resources are in `android/common`; R classes are non-transitive, so code
   names `dev.turzx.usage.common.R` for them.
 - `scripts/device_log.py` merges the desktop, phone and watch event logs into one timeline.

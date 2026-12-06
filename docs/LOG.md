@@ -3,7 +3,42 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-06
+
+- Added regression tests for compact reset spacing, Codex refresh failures and reply framing,
+  Antigravity liveness, worker shutdown, Claude cache recovery, and phone/watch usage
+  updates. Fake ADB tests caught three issues. The watch helper now reconnects offline
+  entries and accepts the saved IP endpoint, and the preview script refuses an emulator
+  owned by a different AVD. Verified 53 Rust, 14 Python, and 29 JVM tests, plus Clippy
+  and the desktop and Android debug builds.
+
+- Tests for the recent fixes: Claude Code status-line script (`tests/test_claude_statusline.py`),
+  RAPL counter wrap (`cpu.rs`, math moved to `energy_used`), the clock's tick never becoming the
+  weather poll (`clock.rs`), bad widget options rejected at load (`app.rs` fixtures), the phone's
+  watch-push rules (moved into `RefreshCadence.republishDue` and `UsageSnapshot.agentsDiffer`/
+  `usageDiffers`), and first JVM tests in `apps/health` (DST buckets, moving rule; bucket math
+  moved to `bucketOf`/`Day.addSteps`) and `apps/weather` (`parse` takes a clock; stale-forecast
+  high/low, icon coverage). Dropped `saved_reset_expiry_updates_between_fetches`, which the Claude
+  and Codex reset tests already cover. Python tests now run with `unittest discover tests`.
+- Claude's 5h showed a dash (phone, watch) or "n/a" (desktop) whenever no 5-hour window was
+  running: Claude Code sends `five_hour: null` until the first message after a reset, and the
+  2026-12-04 cleanup had turned a missing window into "unavailable". It reads as not started
+  again (0 %, 5h00m), like Codex and Antigravity.
+
 ## 2026-12-04
+
+- Set the Pixel Watch 5 up again after a factory reset: re-paired ADB, installed today's Still,
+  Health, Weather and companion builds (so the audit fixes are on the watch), granted Health's
+  activity/heart-rate/background and Weather's location permissions, started Health recording,
+  set Still and added tiles Health, Weather, Usage, Agents. Face and all four tiles checked on the
+  watch (Usage shows Claude's and Codex's saved resets). `watch connect` now only connects to the
+  saved watch, never the phone that also advertises wireless debugging.
+- Desktop reset spacing and collector cleanup: reserved a wider column for three credit ticks
+  and a two-digit expiry, verified with the compact layout's `59m` fixture. Codex now bounds
+  the full CLI exchange and keeps recent reset data across refresh failures. The Claude
+  status-line helper recovers from malformed cache timestamps, while the agent collector
+  shares Antigravity discovery and liveness checks. Release build, 46 Rust tests, 3 Python
+  tests, and Clippy passed.
 
 - Usage pane off `waybar-ai-usage` (uninstalled with ~30 Python dependencies), with no new
   packages: Codex reads `codex app-server` (limits, saved resets and expiries under the CLI's own

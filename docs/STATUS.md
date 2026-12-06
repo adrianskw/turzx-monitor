@@ -2,7 +2,7 @@
 
 The live picture: what runs today, what's open, what hasn't been checked. Rewrite entries in
 place as things change (this is not a history; that's [LOG.md](LOG.md)). See [MAP.md](MAP.md)
-for the system map and task router. Last updated 2026-12-04 (usage pane off waybar-ai-usage; audit fixes built; desktop restarted).
+for the system map and task router. Last updated 2026-12-06.
 
 ## Running now
 
@@ -10,11 +10,19 @@ for the system map and task router. Last updated 2026-12-04 (usage pane off wayb
 |---|---|
 | **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout. Serves the phone feed; logs each request to `$XDG_STATE_HOME/turzx/events.log`. Restarted 2026-12-04 with the 2026-12-02/04 audit fixes (`4 Neon Orchestrator` plan-execute / `open_agy()` DB tracking, `WorkerPool` shutdown join, GPU `Device`/NVML hardening, `ClockWeather` `weather_interval`/`Drop` guard, `codex_delta` & widget bounds). Usage sources since 2026-12-04: Codex from `codex app-server` (with saved resets), Claude's limits from Claude Code's status line and its saved resets from claude.ai with the browser's login, Antigravity from `agy`. |
 | **Phone app** (`android/app`, 0.5.2) | Paired with the desktop. Device runs the 2026-12-01 build (`19:13`) with Desktop push on; polling every 60 s with exact alarms is the fallback. Checkout adds `receipt` WakeLock, `NetworkCallback`/`UNSUPPORTED`/backoff, `updatingSettings` & dialog/socket fixes (built & linted; pending phone reinstall). |
-| **Watch companion** (`android/wear`, 0.5.2) | Usage and Agents tiles; "waiting agent" complication on Still. Pixel Watch 5 runs the 2026-12-03 checkout build; newer `RefreshReceiver` `goAsync`, `WatchStore` lock/release, `TurzxTile` guard, and `AgentComplication` `TimeRange`/title/hydrate fixes are built in checkout (pending watch reinstall). |
-| **Still face** (`pixel-watch/watchfaces/still`) | The only face. Top to bottom: next alarm (a waiting agent covers it), date, weather, time, next event; the bottom stays empty for the system's activity chip. Checkout fixes `slot_alarm` fallback from `NEXT_EVENT` to `EMPTY` (pending watch reinstall). Notes: [still/README.md](../pixel-watch/watchfaces/still/README.md). |
-| **Watch tiles** (`pixel-watch/apps`) | Health (tile 1), Weather (tile 2), then Usage and Agents; set up on the new watch 2026-12-03. Checkout adds Health `lastMove`/bucket-0/`BootReceiver` `goAsync` and Weather off-main-thread/cancel/`Forecast` fixes (built & linted; pending watch reinstall). Favorites/launcher isn't installed. |
+| **Watch companion** (`android/wear`, 0.5.2) | Usage and Agents tiles; "waiting agent" complication on Still. Pixel Watch 5 runs the 2026-12-04 checkout build (with the audit's `RefreshReceiver` `goAsync`, `WatchStore` lock/release, `TurzxTile` guard and `AgentComplication` fixes), reinstalled after the watch's reset. |
+| **Still face** (`pixel-watch/watchfaces/still`) | The only face. Top to bottom: next alarm (a waiting agent covers it), date, weather, time, next event; the bottom stays empty for the system's activity chip. `slot_alarm` falls back to `EMPTY` (installed 2026-12-04). Notes: [still/README.md](../pixel-watch/watchfaces/still/README.md). |
+| **Watch tiles** (`pixel-watch/apps`) | Health (tile 1), Weather (tile 2), then Usage and Agents; set up again 2026-12-04 after the watch's reset, with the audit's Health `lastMove`/bucket-0/`BootReceiver` `goAsync` and Weather off-main-thread/cancel/`Forecast` fixes. Favorites/launcher isn't installed. |
 
 Antigravity project memory is shared through the root `GEMINI.md`. The running collector tracks Antigravity sessions via both `presence/*.lock` and annotated open `conversations/*.db` files, and skips plan-execute `4 Hydrogen` execution turns so `4 Neon Orchestrator` renders as `4 Neon ⑂`.
+
+The checkout gives desktop reset countdowns and ticks more room, preserves recent Codex reset
+data across refresh failures, and reuses the Antigravity discovery scan for liveness checks.
+Applied in the desktop service restart at 4:25 p.m. PST on 2026-12-04.
+
+The 2026-12-06 checkout adds regression coverage for desktop rendering, quota refresh,
+watch updates, and ADB device selection. ADB selection and emulator ownership use
+fixtures. Real-device and Doze checks are tracked below.
 
 ## Open, most useful first
 
@@ -26,7 +34,7 @@ Antigravity project memory is shared through the root `GEMINI.md`. The running c
 1. **Face and tile weather disagree.** Still reads the system's weather; the Weather tile
    reads Open-Meteo (once 68° vs 62°). Fix: give `apps/weather` a complication source and
    point Still's weather row at it. Waiting on the user's choice.
-2. **Health recording after a day of wear.** Bucket-aggregated `lastMove` (`>= 40` steps + `USER_ACTIVITY_EXERCISE`/wake transitions), midnight bucket-0/`ZonedDateTime` fix, `"Collecting data…"` tint guard, `FITBIT_TODAY` error catch, and `BootReceiver` `goAsync()` are built in the checkout (pending watch reinstall). After installing, confirm `lastMove` fires on real walks (`HealthRecorder` tag), HR chart scale, and wake-up resets.
+2. **Health recording after a day of wear.** Bucket-aggregated `lastMove` (`>= 40` steps + `USER_ACTIVITY_EXERCISE`/wake transitions), midnight bucket-0/`ZonedDateTime` fix, `"Collecting data…"` tint guard, `FITBIT_TODAY` error catch, and `BootReceiver` `goAsync()` are on the watch since 2026-12-04. Confirm `lastMove` fires on real walks (`HealthRecorder` tag), HR chart scale, and wake-up resets.
 3. **Health detail screen.** Tapping the tile opens only setup; a screen with bigger HR and
    step charts would answer "plot over time".
 4. **Phone timers on the face.** Only the watch's own Clock timers reach it (as the system
