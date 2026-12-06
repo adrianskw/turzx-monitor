@@ -1,7 +1,7 @@
 //! 5-hour / 7-day usage limits for Claude, Codex and Antigravity (Gemini).
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use chrono::{Datelike, NaiveDateTime, TimeDelta, Timelike};
@@ -24,8 +24,13 @@ const WEEK: f64 = 7.0 * 86400.0;
 const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the span.
 /// Saved resets beyond this many draw no extra ticks (the column has room for three).
 const MAX_RESET_TICKS: u32 = 3;
+const RESET_TICK_WIDTH: f64 = 3.0;
+const RESET_TICK_STEP: f64 = 6.0;
+const RESET_CAPTION_GAP: f64 = 8.0;
+const RESET_COLUMN_GAP: f64 = 10.0;
 const DEFAULT_USAGE_INTERVAL: f64 = 60.0;
 const RESET_INVENTORY_INTERVAL: f64 = 300.0;
+const RESET_INVENTORY_MAX_AGE: f64 = 600.0;
 
 fn provider(p: &str) -> (&'static str, &'static str, &'static str, Rgb) {
     *PROVIDERS
@@ -305,10 +310,14 @@ impl ResetInventory {
     }
 
     fn status(&self, at: f64) -> Option<(u32, Option<f64>)> {
-        let age = at - self.observed_at;
-        if !age.is_finite() || !(-5.0..=600.0).contains(&age) {
-            return None;
+        if recent_reset_reading(at, self.observed_at) {
+            self.active_grants(at)
+        } else {
+            None
         }
+    }
+
+    fn active_grants(&self, at: f64) -> Option<(u32, Option<f64>)> {
         let (mut count, mut expiry): (u32, Option<f64>) = (0, None);
         for g in &self.grants {
             if g.count > 1000 || g.expires_at.is_some_and(|t| !t.is_finite()) {
@@ -327,6 +336,10 @@ impl ResetInventory {
     }
 }
 
+fn recent_reset_reading(at: f64, observed_at: f64) -> bool {
+    (-5.0..=RESET_INVENTORY_MAX_AGE).contains(&(at - observed_at))
+}
+
 struct State {
     agy_argon: Option<(i64, String)>,
     data: HashMap<String, Value>,
@@ -335,7 +348,7 @@ struct State {
     reset_tried: HashMap<String, f64>,
     fetched: HashMap<String, f64>,
     updated_at: HashMap<String, f64>,
-    errors: HashMap<String, String>,
+    errors: HashSet<String>,
     preview_now: Option<f64>,
     preview_elapsed: Option<f64>,
 }
@@ -410,11 +423,10 @@ fn fetch_codex(cmd: &str, details: bool) -> Result<CodexReading, String> {
         return Err("FileNotFoundError".into());
     }
     let reply = crate::util::run_session(cmd, &["app-server"], &input, 45.0, |line| {
-        serde_json::from_str::<serde_json::Value>(line)
-            .is_ok_and(|m| m.get("id").and_then(|id| id.as_u64()) == Some(2))
+        let reply: serde_json::Value = serde_json::from_str(line).ok()?;
+        (reply.get("id").and_then(|id| id.as_u64()) == Some(2)).then_some(reply)
     })
     .ok_or_else(|| "TimeoutExpired".to_string())?;
-    let reply: serde_json::Value = serde_json::from_str(&reply).map_err(json_err)?;
     if reply.get("error").is_some() {
         return Err("RpcError".into());
     }
@@ -516,6 +528,7 @@ fn fetch_claude_resets() -> Option<ResetInventory> {
 fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, String> {
     let window = |name: &str| -> Result<(i64, String), String> {
         let w = match data.get(name) {
+            // Claude Code sends no window until the first message after a reset starts one
             None | Some(serde_json::Value::Null) => return Ok((0, "not started".into())),
             Some(w) => w,
         };
@@ -757,7 +770,7 @@ impl AiUsage {
                 reset_tried: HashMap::new(),
                 fetched: HashMap::new(),
                 updated_at: HashMap::new(),
-                errors: HashMap::new(),
+                errors: HashSet::new(),
                 preview_now: None,
                 preview_elapsed: None,
             }),
@@ -773,7 +786,7 @@ impl AiUsage {
         let updated = *s.updated_at.get(p)?;
         let now = s.preview_now.unwrap_or_else(now);
         let age = (now - updated).max(0.0);
-        if s.errors.contains_key(p) || age >= 2.0 * self.interval {
+        if s.errors.contains(p) || age >= 2.0 * self.interval {
             return Some(format!("updated {} ago", theme::duration_text(age)));
         }
         None
@@ -796,20 +809,25 @@ impl AiUsage {
     }
 
     fn resets(&self, s: &State, provider: &str) -> Option<(u32, Option<f64>)> {
-        let status = s
-            .reset_inventory
-            .get(provider)
-            .and_then(|v| v.status(s.preview_now.unwrap_or_else(now)));
+        let at = s.preview_now.unwrap_or_else(now);
+        let inventory = s.reset_inventory.get(provider);
+        let status = inventory.and_then(|v| v.status(at));
         if provider == "codex"
             && let Some(count) = s.reset_credits
+            && let Some(&seen) = s.updated_at.get(provider)
+            && recent_reset_reading(at, seen)
         {
-            let raw_count: u64 = s
-                .reset_inventory
-                .get(provider)
-                .map_or(0, |v| v.grants.iter().map(|g| g.count as u64).sum());
-            if status.is_none_or(|v| v.0 != count && raw_count != count as u64) {
-                return Some((count, None));
+            if status.is_some_and(|(remaining, _)| remaining == count) {
+                return status;
             }
+            // Reconcile local expiries against the time the count was observed.
+            // Even when the expiry label ages out, an expired credit stays expired.
+            if let Some(inv) = inventory
+                && inv.active_grants(seen).is_some_and(|(then, _)| then == count)
+            {
+                return status.or_else(|| inv.active_grants(at).map(|(remaining, _)| (remaining, None)));
+            }
+            return Some((count, None));
         }
         status
     }
@@ -921,7 +939,16 @@ impl AiUsage {
         let pad = d.t.pad as f64;
         let (text, muted, card) = (d.t.text, d.t.muted, d.t.card);
         let right = w - pad;
-        let bar_right = right - small.length("6d23h") - 8.0;
+        let timer_w = small.length("6d23h").max(small.length("4h59m"));
+        let mut reset_w = timer_w;
+        if self.providers.iter().any(|p| matches!(p.as_str(), "claude" | "codex")) {
+            let caption_w = small.length("99m")
+                .max(small.length("99d"))
+                .max(small.length("99h"));
+            let ticks_w = RESET_TICK_WIDTH + f64::from(MAX_RESET_TICKS - 1) * RESET_TICK_STEP;
+            reset_w = reset_w.max(ticks_w + RESET_CAPTION_GAP + caption_w);
+        }
+        let bar_right = right - reset_w - RESET_COLUMN_GAP;
         let (_, y0, _, y1) = bold(25.0).bbox("0%"); // the header's height, before its size is fitted
         let (_, sy0, _, sy1) = small.bbox("0");
         let n = self.providers.len();
@@ -937,7 +964,8 @@ impl AiUsage {
         let head_h = y1 - y0;
         let bar5_h = bar5_px.max(sy1 - sy0);
         let bar7_h = bar7_px.max(sy1 - sy0);
-        let rows = if d.t.margin.is_some() {
+        // Line centres per provider: header, 5h bar, 7d bar(s).
+        let centres: Vec<Vec<f64>> = if d.t.margin.is_some() {
             let groups: Vec<Vec<f64>> = self
                 .providers
                 .iter()
@@ -951,25 +979,17 @@ impl AiUsage {
                 .collect();
             let inside = if any_three_bars { 5.0 } else { 6.0 };
             let tops = theme::spread(pad, h - pad, &groups, Some(inside), 2.0, None);
-            Some(
-                tops.iter()
-                    .zip(&groups)
-                    .map(|(g, hs)| {
-                        g.iter()
-                            .zip(hs)
-                            .map(|(top, hh)| *top as f64 + hh / 2.0)
-                            .collect::<Vec<f64>>()
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            tops.iter()
+                .zip(&groups)
+                .map(|(g, hs)| {
+                    g.iter()
+                        .zip(hs)
+                        .map(|(top, hh)| *top as f64 + hh / 2.0)
+                        .collect()
+                })
+                .collect()
         } else {
-            None
-        };
-        // line centres per provider: header, 5h bar, 7d bar(s)
-        let centres: Vec<Vec<f64>> = match &rows {
-            Some(r) => r.clone(),
-            None => self
-                .providers
+            self.providers
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
@@ -981,7 +1001,7 @@ impl AiUsage {
                     };
                     at.iter().map(|k| top + block * k).collect()
                 })
-                .collect(),
+                .collect()
         };
         let span = |c: &[f64], last: usize| (c[0] - head_h / 2.0, c[last] + bar7_px / 2.0);
         // one logo size for all: a little under the height of a header and its two bars
@@ -1071,51 +1091,40 @@ impl AiUsage {
                     ARGON_COLOR,
                 );
             }
-            if let Some((count, expiry)) = self.resets(s, p) {
+            if let Some((count, expiry)) = self.resets(s, p)
+                && count > 0
+            {
                 let seconds = expiry.map(|t| (t - s.preview_now.unwrap_or_else(now)).max(0.0));
-                let caption = if count > 0 {
-                    seconds.map(|r| {
-                        let (unit, span) = if r >= 86400.0 {
-                            ("d", 86400.0)
-                        } else if r >= 3600.0 {
-                            ("h", 3600.0)
-                        } else {
-                            ("m", 60.0)
-                        };
-                        format!("{}{unit}", (r / span).ceil().clamp(1.0, 99.0) as u64)
-                    })
-                } else {
-                    None
-                };
-                // Up to three ticks and a three-character expiry share the
-                // five-character timer column, at the same font size, right-aligned
-                // as one group: the expiry sits a fixed gap left of the leftmost
-                // tick, however many show. More than three saved resets still show
-                // three. (The phone and watch show a count on the logo instead.)
-                let counter_font = small.clone();
+                // The group stays right-aligned as the number of ticks changes.
                 let shown = count.min(MAX_RESET_TICKS);
                 let tick_height = px(sy1 - sy0).max(1) as f64;
-                let tick_x = |j: u32| px(right - 3.0 - j as f64 * 5.0) as f64;
+                let tick_top = px(head - tick_height / 2.0) as f64;
+                let tick_x = |j| px(right - RESET_TICK_WIDTH - f64::from(j) * RESET_TICK_STEP) as f64;
                 for j in 0..shown {
                     let tx = tick_x(j);
-                    let top = px(head - tick_height / 2.0) as f64;
-                    d.rectangle(tx, top, tx + 2.0, top + tick_height - 1.0, d.t.green);
+                    d.rectangle(
+                        tx,
+                        tick_top,
+                        tx + RESET_TICK_WIDTH - 1.0,
+                        tick_top + tick_height - 1.0,
+                        d.t.green,
+                    );
                 }
-                if shown > 0
-                    && let Some(caption) = caption
-                {
-                    let (_, cy0, _, cy1) = counter_font.bbox("0");
-                    let c = if seconds.is_some_and(|r| r <= 86400.0) {
-                        d.t.yellow
+                if let Some(r) = seconds {
+                    let (unit, span) = if r >= 86400.0 {
+                        ("d", 86400.0)
+                    } else if r >= 3600.0 {
+                        ("h", 3600.0)
                     } else {
-                        muted
+                        ("m", 60.0)
                     };
+                    let caption = format!("{}{unit}", (r / span).ceil().clamp(1.0, 99.0) as u64);
                     d.text_right(
-                        tick_x(shown - 1) - 5.0,
-                        head - (cy0 + cy1) / 2.0,
+                        tick_x(shown - 1) - RESET_CAPTION_GAP,
+                        head - (sy0 + sy1) / 2.0,
                         &caption,
-                        &counter_font,
-                        c,
+                        &small,
+                        if r <= 86400.0 { d.t.yellow } else { muted },
                     );
                 }
             }
@@ -1193,13 +1202,15 @@ impl AiUsage {
                     || self.opts.str_or("resets", "always") != "soon"
                     || Self::show_reset(reset, win)
                 {
-                    d.text_right(
-                        right,
-                        cy - (sy0 + sy1) / 2.0,
-                        &shown_reset(reset, win),
-                        &small,
-                        muted,
-                    );
+                    let countdown = shown_reset(reset, win);
+                    let width = small.length(&countdown);
+                    let text_y = cy - (sy0 + sy1) / 2.0;
+                    if width <= reset_w {
+                        d.text(right - width, text_y, &countdown, &small, muted);
+                    } else {
+                        let fitted = theme::fit_text(&countdown, &small, reset_w);
+                        d.text_right(right, text_y, &fitted, &small, muted);
+                    }
                 }
             }
             if self.freshness_text(s, p).is_some() {
@@ -1253,62 +1264,36 @@ impl AiUsage {
             d.text(82.0, h - 17.0, &age, &regular(11.0), yellow);
         }
     }
-}
-
-impl Widget for AiUsage {
-    fn kind(&self) -> &'static str {
-        "ai_usage"
-    }
-
-    fn interval(&self) -> f64 {
-        self.interval
-    }
-
-    fn update(&self) {
+    fn refresh(&self, read_codex: impl Fn(&str, bool) -> Result<CodexReading, String>) {
         for p in &self.providers {
             let cmd = provider(p).2;
             let mut agy_argon = None;
             let mut codex = None;
             let mut claude_resets = None;
+            // Expiry details can cost a separate backend call, so poll them less often.
+            let details_due = if matches!(p.as_str(), "claude" | "codex") {
+                let m = mono();
+                let mut s = self.state.lock().unwrap();
+                let due = s.reset_tried.get(p).is_none_or(|t| m - t >= RESET_INVENTORY_INTERVAL);
+                if due {
+                    s.reset_tried.insert(p.clone(), m);
+                }
+                due
+            } else {
+                false
+            };
             let result = match p.as_str() {
                 "agy" => fetch_agy(cmd).map(|(usage, argon)| {
                     agy_argon = Some(argon);
                     usage
                 }),
-                "codex" => {
-                    // each saved reset's expiry is a separate lookup: every few minutes
-                    let details = {
-                        let mut s = self.state.lock().unwrap();
-                        let due = s
-                            .reset_tried
-                            .get(p)
-                            .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
-                        if due {
-                            s.reset_tried.insert(p.clone(), mono());
-                        }
-                        due
-                    };
-                    fetch_codex(cmd, details).map(|reading| {
-                        codex = Some((reading.credits, reading.inventory));
-                        reading.usage
-                    })
-                }
+                "codex" => read_codex(cmd, details_due).map(|reading| {
+                    codex = Some((reading.credits, reading.inventory));
+                    reading.usage
+                }),
                 _ => {
-                    // saved resets come from claude.ai with the browser's login, every few
-                    // minutes; a failed poll keeps the last one until it ages out (600 s)
-                    let due = {
-                        let mut s = self.state.lock().unwrap();
-                        let due = s
-                            .reset_tried
-                            .get(p)
-                            .is_none_or(|t| mono() - t >= RESET_INVENTORY_INTERVAL);
-                        if due {
-                            s.reset_tried.insert(p.clone(), mono());
-                        }
-                        due
-                    };
-                    if due && let Some(inventory) = fetch_claude_resets() {
-                        claude_resets = Some(inventory);
+                    if details_due {
+                        claude_resets = fetch_claude_resets();
                     }
                     fetch_claude()
                 }
@@ -1320,18 +1305,12 @@ impl Widget for AiUsage {
             if let Some(inventory) = claude_resets {
                 s.reset_inventory.insert(p.clone(), inventory);
             }
-            if p == "codex" {
-                match codex.take() {
-                    Some((credits, inventory)) => {
-                        s.reset_credits = credits;
-                        if let Some(inventory) = inventory {
-                            s.reset_inventory.insert(p.clone(), inventory);
-                        }
-                    }
-                    None => {
-                        s.reset_credits = None;
-                        s.reset_inventory.remove(p);
-                    }
+            if let Some((credits, inventory)) = codex {
+                s.reset_credits = credits;
+                if let Some(inventory) = inventory {
+                    s.reset_inventory.insert(p.clone(), inventory);
+                } else if credits.is_none() {
+                    s.reset_inventory.remove(p);
                 }
             }
             match result {
@@ -1346,10 +1325,24 @@ impl Widget for AiUsage {
                     if !matches!(s.data.get(p), Some(Value::Usage(..))) {
                         s.data.insert(p.clone(), Value::Text(format!("error: {e}")));
                     }
-                    s.errors.insert(p.clone(), e);
+                    s.errors.insert(p.clone());
                 }
             }
         }
+    }
+}
+
+impl Widget for AiUsage {
+    fn kind(&self) -> &'static str {
+        "ai_usage"
+    }
+
+    fn interval(&self) -> f64 {
+        self.interval
+    }
+
+    fn update(&self) {
+        self.refresh(fetch_codex);
     }
 
     fn sample(&self) {
@@ -1376,7 +1369,7 @@ impl Widget for AiUsage {
         s.reset_inventory.insert(
             "codex".into(),
             ResetInventory {
-                grants: [18000.0, 2073600.0, 2160000.0]
+                grants: [3540.0, 2073600.0, 2160000.0]
                     .into_iter()
                     .map(|seconds| ResetGrant {
                         count: 1,
@@ -1569,18 +1562,165 @@ mod tests {
     }
 
     #[test]
-    fn saved_reset_expiry_updates_between_fetches() {
-        let grant = |count, end| ResetGrant {
-            count,
-            expires_at: Some(end),
+    fn codex_refresh_preserves_expiries_until_a_successful_read_removes_credits() {
+        let usage = AiUsage::new(Opts("providers = ['codex']".parse().unwrap())).unwrap();
+        let expiry = now() + 3600.0;
+        let quota = || Value::Usage(12, 34, "1h17m".into(), "2d12h".into());
+        let inventory = || ResetInventory {
+            observed_at: now(),
+            grants: vec![ResetGrant {
+                count: 1,
+                expires_at: Some(expiry),
+            }],
         };
-        let inventory = ResetInventory {
-            grants: vec![grant(1, 150.0), grant(2, 300.0)],
-            observed_at: 100.0,
+        let snapshot = || usage.phone_usage().remove(0);
+        let saved = serde_json::json!({"available": 1, "next_expiry_at": expiry});
+
+        usage.refresh(|_, details| {
+            assert!(details);
+            Ok(CodexReading {
+                usage: quota(),
+                credits: Some(1),
+                inventory: Some(inventory()),
+            })
+        });
+        assert_eq!(snapshot()["saved_resets"], saved);
+        assert_eq!(snapshot()["stale"], false);
+
+        usage.refresh(|_, details| {
+            assert!(!details);
+            Err("RpcError".into())
+        });
+        let stale = snapshot();
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["short"]["used_percent"], 12);
+        assert_eq!(stale["saved_resets"], saved);
+
+        usage.refresh(|_, details| {
+            assert!(!details);
+            Ok(CodexReading {
+                usage: quota(),
+                credits: Some(1),
+                inventory: None,
+            })
+        });
+        assert_eq!(snapshot()["stale"], false);
+        assert_eq!(snapshot()["saved_resets"], saved);
+
+        usage.refresh(|_, _| {
+            Ok(CodexReading {
+                usage: quota(),
+                credits: None,
+                inventory: None,
+            })
+        });
+        assert!(snapshot()["saved_resets"].is_null());
+    }
+
+    #[test]
+    fn compact_reset_expiry_and_three_ticks_clear_the_weekly_label() {
+        let _font = theme::TEST_FONT_LOCK.lock().unwrap();
+        let opts = Opts("arrangement = 'stacked'".parse().unwrap());
+        let usage = AiUsage::new(opts).unwrap();
+        usage.sample();
+        {
+            let state = usage.state.lock().unwrap();
+            let (count, expiry) = usage.resets(&state, "codex").unwrap();
+            assert_eq!(count, 3);
+            assert_eq!(expiry.unwrap() - state.preview_now.unwrap(), 59.0 * 60.0);
+        }
+        let mut palette = theme::current();
+        palette.pad = 14;
+        palette.margin = Some(14);
+        palette.green = [0, 255, 0];
+        let render = || {
+            let mut im = crate::img::Image::rgb(315, 260, palette.bg);
+            usage.draw(
+                &mut D {
+                    im: &mut im,
+                    t: palette.clone(),
+                    frameless: false,
+                },
+                315,
+                260,
+            );
+            im
         };
-        assert_eq!(inventory.status(149.0), Some((3, Some(150.0))));
-        assert_eq!(inventory.status(150.0), Some((2, Some(300.0))));
-        assert_eq!(inventory.status(701.0), None);
+        let with_resets = render();
+        {
+            let mut state = usage.state.lock().unwrap();
+            state.reset_inventory.remove("codex");
+            state.reset_credits = None;
+        }
+        let without_resets = render();
+        let (left, top, right, bottom) = with_resets.diff_bbox(&without_resets).unwrap();
+        let tick_columns: Vec<_> = (left..right)
+            .filter(|&x| {
+                (top..bottom).any(|y| {
+                    let i = with_resets.idx(x, y);
+                    with_resets.data[i..i + 3] == palette.green
+                })
+            })
+            .collect();
+        assert_eq!(tick_columns.len(), 9, "three 3 px ticks");
+        for pair in [
+            (tick_columns[2], tick_columns[3]),
+            (tick_columns[5], tick_columns[6]),
+        ] {
+            assert!(pair.1 - pair.0 >= 4, "at least 3 px between ticks");
+        }
+        let caption_right = (left..tick_columns[0])
+            .rfind(|&x| {
+                (top..bottom).any(|y| {
+                    let i = with_resets.idx(x, y);
+                    with_resets.data[i..i + 3] != without_resets.data[i..i + 3]
+                })
+            })
+            .expect("the 59m expiry is visible");
+        let caption_gap = tick_columns[0] - caption_right - 1;
+        assert!(caption_gap >= 7, "expiry-to-tick gap was {caption_gap} px");
+
+        let weekly_right = (palette.pad..left)
+            .rfind(|&x| {
+                (top..bottom).any(|y| {
+                    let i = without_resets.idx(x, y);
+                    without_resets.data[i..i + 3] != palette.card
+                })
+            })
+            .expect("the weekly percentage is visible");
+        let weekly_gap = left - weekly_right - 1;
+        assert!(weekly_gap >= 8, "expiry-to-percentage gap was {weekly_gap} px");
+        assert!(right <= 315 - palette.pad, "the badge stays in the card");
+    }
+
+    #[test]
+    fn codex_resets_use_recent_details_then_fall_back_to_a_recent_count() {
+        let usage = AiUsage::new(Opts::default()).unwrap();
+        let mut state = usage.state.lock().unwrap();
+        state.errors.insert("codex".into());
+        state.reset_credits = Some(2);
+        state.updated_at.insert("codex".into(), 200.0);
+        state.reset_inventory.insert(
+            "codex".into(),
+            ResetInventory {
+                observed_at: 100.0,
+                grants: vec![
+                    ResetGrant { count: 1, expires_at: Some(250.0) },
+                    ResetGrant { count: 1, expires_at: Some(900.0) },
+                ],
+            },
+        );
+        for (at, expected) in [
+            (249.0, Some((2, Some(250.0)))),
+            (250.0, Some((1, Some(900.0)))),
+            (701.0, Some((1, None))),
+            (801.0, None),
+        ] {
+            state.preview_now = Some(at);
+            assert_eq!(usage.resets(&state, "codex"), expected, "at {at}");
+        }
+        state.updated_at.insert("codex".into(), 800.0);
+        assert_eq!(usage.resets(&state, "codex"), Some((2, None)));
     }
 
     /// `account/rateLimits/read` from `codex app-server`, trimmed to what is read.
@@ -1637,7 +1777,7 @@ mod tests {
             {"count": 1, "expires_at": 1100.0}]});
         let inventory = ResetInventory::parse(&data).unwrap();
         assert_eq!(inventory.status(1050.0), Some((4, Some(1100.0))));
-        assert_eq!(inventory.status(1200.0), Some((3, Some(5000.0))));
+        assert_eq!(inventory.status(1100.0), Some((3, Some(5000.0))), "gone at its expiry");
         assert_eq!(inventory.status(1700.0), None); // older than ten minutes
         assert!(ResetInventory::parse(&serde_json::json!({"grants": []})).is_none());
     }
@@ -1654,6 +1794,12 @@ mod tests {
         };
         assert_eq!((five, r5.as_str()), (13, "3600s"));
         assert_eq!((seven, r7.as_str()), (0, "not started"), "reset since the reading");
+        let mut partial = data;
+        partial["seven_day"] = serde_json::Value::Null;
+        let Ok(Value::Usage(_, _, _, r7)) = parse_claude_limits(&partial, 1000.0) else {
+            panic!("partial usage expected");
+        };
+        assert_eq!(r7, "not started", "no window yet: unused, not unavailable");
         assert!(parse_claude_limits(&serde_json::json!({"observed_at": 1.0}), 1000.0).is_err());
         let bad = serde_json::json!({"five_hour": {"used_percentage": "x", "resets_at": 2000.0}});
         assert!(parse_claude_limits(&bad, 1000.0).is_err());

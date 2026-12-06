@@ -128,13 +128,8 @@ impl Cpu {
         if let Some((t0, e0)) = s.energy
             && now > t0
         {
-            if uj >= e0 {
-                power = Some((uj - e0) as f64 / 1e6 / (now - t0));
-            } else if let Some(max) = Self::rapl_max_range()
-                && max > e0
-            {
-                power = Some(((max - e0) + uj) as f64 / 1e6 / (now - t0));
-            }
+            let max = if uj < e0 { Self::rapl_max_range() } else { None };
+            power = energy_used(e0, uj, max).map(|j| j / (now - t0));
         }
         s.energy = Some((now, uj));
         power
@@ -454,5 +449,31 @@ impl Widget for Cpu {
                 1.0,
             );
         }
+    }
+}
+
+/// Joules between two readings of a RAPL energy counter (microjoules). The counter wraps at
+/// `max` (`max_energy_range_uj`) every few minutes at full load; a wrap without a known range
+/// gives nothing rather than a negative or huge reading.
+fn energy_used(before: u64, after: u64, max: Option<u64>) -> Option<f64> {
+    let uj = if after >= before {
+        after - before
+    } else {
+        max.filter(|&m| m > before)? - before + after
+    };
+    Some(uj as f64 / 1e6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::energy_used;
+
+    #[test]
+    fn package_energy_survives_the_counter_wrapping() {
+        assert_eq!(energy_used(1_000_000, 31_000_000, None), Some(30.0));
+        let max = 262_143_328_850; // a Zen 4's range, about 262 kJ
+        assert_eq!(energy_used(max - 5_000_000, 20_000_000, Some(max)), Some(25.0));
+        assert_eq!(energy_used(max - 5_000_000, 20_000_000, None), None, "range unknown");
+        assert_eq!(energy_used(9_000_000, 1_000_000, Some(5_000_000)), None, "range below the reading");
     }
 }

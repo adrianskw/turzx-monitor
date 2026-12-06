@@ -157,32 +157,23 @@ pub fn run(
         }
     };
     if result.is_none() {
-        if let Ok(group) = libc::pid_t::try_from(child.id())
-            && group > 0
-        {
-            // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate(&mut child);
     }
     result
 }
 
-/// Runs a line-based server (JSON-RPC over stdio): writes `input`, keeps stdin open, and reads
-/// stdout until a line satisfies `done`, which is returned. The process group is killed then,
-/// or at `timeout`, or when the output passes 4 MiB; None if no line matched.
-pub fn run_session(
+/// Run a line-based server over stdio and return the first response selected by `parse`.
+/// The same deadline covers writing the request and reading the response. Stdin stays
+/// open until the exchange ends. On return, the group is stopped and the child is reaped.
+pub fn run_session<T>(
     cmd: &str,
     args: &[&str],
     input: &str,
     timeout: f64,
-    done: impl Fn(&str) -> bool,
-) -> Option<String> {
-    use std::io::{BufRead, BufReader, Read, Write};
+    parse: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
     if !timeout.is_finite() || timeout <= 0.0 {
         return None;
     }
@@ -194,52 +185,101 @@ pub fn run_session(
         .process_group(0)
         .spawn()
         .ok()?;
-    let group = libc::pid_t::try_from(child.id()).ok().filter(|g| *g > 0);
-    let kill = |child: &mut std::process::Child| {
-        if let Some(group) = group {
-            // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout.min(86_400.0));
+    let found = match (child.stdin.take(), child.stdout.take()) {
+        (Some(stdin), Some(stdout)) => {
+            exchange_lines(stdin, stdout, input.as_bytes(), deadline, parse)
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        _ => None,
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        kill(&mut child);
-        return None;
-    };
-    if stdin.write_all(input.as_bytes()).and_then(|_| stdin.flush()).is_err() {
-        kill(&mut child);
-        return None;
-    }
-    // The reader thread ends when the pipe closes, which killing the group guarantees.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut lines = BufReader::new(stdout.take(MAX_OUTPUT));
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match lines.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send(line.clone()).is_err() {
-                        break;
+    terminate(&mut child);
+    found
+}
+
+fn exchange_lines<T>(
+    mut stdin: std::process::ChildStdin,
+    mut stdout: std::process::ChildStdout,
+    mut input: &[u8],
+    deadline: Instant,
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
+
+    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    let mut line = Vec::new();
+    let mut bytes_left = MAX_OUTPUT;
+    let mut buffer = [0; 8192];
+    while bytes_left > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if input.is_empty() { -1 } else { stdin.as_raw_fd() },
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+        // SAFETY: the array and its two pipe descriptors are valid for the duration of poll.
+        let wait_ms = left.as_millis().max(1) as i32;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait_ms) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if ready <= 0 {
+            return None;
+        }
+        if fds[0].revents != 0 {
+            let size = buffer.len().min(bytes_left);
+            let n = match stdout.read(&mut buffer[..size]) {
+                Ok(0) if !line.is_empty() => return parse(std::str::from_utf8(&line).ok()?),
+                Ok(0) => return None,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            bytes_left -= n;
+            for part in buffer[..n].split_inclusive(|&b| b == b'\n') {
+                line.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if let Ok(text) = std::str::from_utf8(&line)
+                        && let Some(found) = parse(text)
+                    {
+                        return Some(found);
                     }
+                    line.clear();
                 }
             }
         }
-    });
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout.min(86_400.0));
-    let found = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(line) if done(&line) => break Some(line),
-            Ok(_) => continue,
-            Err(_) => break None, // timed out, or the server closed its output
+        if fds[1].revents != 0 {
+            // After POLLOUT, a write of at most PIPE_BUF fits without blocking. We are
+            // the only writer to this freshly created pipe.
+            match stdin.write(&input[..input.len().min(libc::PIPE_BUF)]) {
+                Ok(n) if n > 0 => input = &input[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                _ => return None,
+            }
         }
-    };
-    drop(stdin);
-    kill(&mut child);
-    found
+    }
+    None
+}
+
+fn terminate(child: &mut std::process::Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && group > 0
+    {
+        // SAFETY: plain kill(2) on the group the child leads; no memory is involved.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The path of an executable on $PATH, like shutil.which().
@@ -267,11 +307,40 @@ mod tests {
         // the server answers only after reading its input, then would idle for 30 s
         let started = Instant::now();
         let script = "read a; read b; echo \"noise\"; echo \"$a$b\"; sleep 30";
-        let line = run_session("/bin/sh", &["-c", script], "x\ny\n", 5.0, |l| l.contains("xy"));
+        let line = run_session("/bin/sh", &["-c", script], "x\ny\n", 5.0, |l| {
+            l.contains("xy").then(|| l.to_owned())
+        });
         assert_eq!(line.as_deref(), Some("xy\n"));
         assert!(started.elapsed().as_secs_f64() < 4.0);
-        let none = run_session("/bin/sh", &["-c", "sleep 30"], "", 0.3, |_| true);
+        let none = run_session("/bin/sh", &["-c", "sleep 30"], "", 0.3, |_| Some(()));
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_session_deadline_covers_a_blocked_request_write() {
+        let start = Instant::now();
+        let input = "x".repeat(1024 * 1024);
+        let result = run_session("/bin/sh", &["-c", "sleep 30"], &input, 0.1, |_| Some(()));
+        assert_eq!(result, None);
+        assert!(start.elapsed().as_secs_f64() < 1.0);
+    }
+
+    #[test]
+    fn session_returns_a_whole_line_across_pipe_reads() {
+        let command = "head -c 20000 /dev/zero | tr '\\000' x; printf '\\n'";
+        let length = run_session("/bin/sh", &["-c", command], "", 2.0, |line| {
+            Some(line.len())
+        });
+        assert_eq!(length, Some(20_001));
+    }
+
+    #[test]
+    fn session_output_limit_does_not_deliver_a_truncated_reply() {
+        let command = "printf 'reply:'; head -c 4194304 /dev/zero; printf '\\n'";
+        let response = run_session("/bin/sh", &["-c", command], "", 2.0, |line| {
+            line.starts_with("reply:").then_some(())
+        });
+        assert_eq!(response, None);
     }
 
     #[test]

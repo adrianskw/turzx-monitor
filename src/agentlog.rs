@@ -1029,6 +1029,7 @@ struct Inner {
     refreshed: f64,
     codex_names: HashMap<String, String>,
     codex_index: Option<(i128, u64)>, // (mtime_ns, size) of the index when last read
+    agy_open: Option<HashSet<PathBuf>>,
 }
 
 pub struct TokenLog {
@@ -1315,7 +1316,9 @@ impl Inner {
     /// conversation file's last write (the database or its write-ahead log); a write after a
     /// quiet spell starts a new job.
     fn scan_agy(&mut self) {
-        let Some(agy) = open_agy().filter(|a| !a.is_empty()) else {
+        let agy = open_agy();
+        self.agy_open = agy.as_ref().map(|a| a.keys().cloned().collect());
+        let Some(agy) = agy.filter(|a| !a.is_empty()) else {
             return;
         };
         let settings = std::fs::read_to_string(agy_dir().join("settings.json"))
@@ -1430,6 +1433,7 @@ impl TokenLog {
                 refreshed: 0.0,
                 codex_names: HashMap::new(),
                 codex_index: None,
+                agy_open: None,
             }),
         }
     }
@@ -1520,53 +1524,53 @@ impl TokenLog {
     /// process has exited, Codex subagent threads, and a Claude log that a /clear replaced
     /// (its last write is the /clear itself, in the same project folder).
     pub fn active(&self, minutes: f64) -> Vec<Session> {
-        let cutoff = now() - minutes * 60.0;
-        let live: Vec<Session> = {
+        let now = now();
+        let cutoff = now - minutes * 60.0;
+        let mut live: Vec<Session> = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.sessions
                 .iter()
                 .filter(|s| s.mtime >= cutoff && !s.subagent)
+                .filter(|s| {
+                    s.tool != "agy"
+                        || now - s.mtime < LIVE_GRACE
+                        || g.agy_open.as_ref().is_none_or(|a| a.contains(&s.path))
+                })
                 .cloned()
                 .collect()
         };
         // Sessions whose process has exited drop out (after a short grace), not after `minutes`.
-        let (claude, codex, now) = (live_claude(), open_codex(), now());
-        let agy = if live.iter().any(|s| s.tool == "agy" && now - s.mtime >= LIVE_GRACE) {
-            open_agy()
-        } else {
-            None
-        };
-        let path_s = |s: &Session| s.path.to_string_lossy().to_string();
-        let live: Vec<Session> = live
-            .into_iter()
-            .filter(|s| {
-                now - s.mtime < LIVE_GRACE
-                    || match s.tool.as_str() {
-                        "claude" => claude.as_ref().is_none_or(|c| c.contains(&s.stem())),
-                        "agy" => agy.as_ref().is_none_or(|a| a.contains_key(&s.path)),
-                        _ => codex.as_ref().is_none_or(|c| c.contains(&path_s(s))),
-                    }
-            })
-            .collect();
-        let clears: Vec<&Session> = live.iter().filter(|c| c.cleared_at.is_some()).collect();
-        let mut keep: Vec<Session> = live
+        let needs_check = |tool| live.iter().any(|s| s.tool == tool && now - s.mtime >= LIVE_GRACE);
+        let claude = needs_check("claude").then(live_claude).flatten();
+        let codex = needs_check("codex").then(open_codex).flatten();
+        live.retain(|s| {
+            now - s.mtime < LIVE_GRACE
+                || match s.tool.as_str() {
+                    "claude" => claude.as_ref().is_none_or(|c| c.contains(&s.stem())),
+                    "codex" => codex
+                        .as_ref()
+                        .is_none_or(|c| c.contains(s.path.to_string_lossy().as_ref())),
+                    _ => true,
+                }
+        });
+        let clears: Vec<_> = live
             .iter()
-            .filter(|s| {
-                !(s.tool == "claude"
-                    && clears.iter().any(|c| {
-                        c.path != s.path
-                            && c.path.parent() == s.path.parent()
-                            && (s.file_mtime - c.cleared_at.unwrap()).abs() <= CLEAR_SLACK
-                    }))
-            })
-            .cloned()
+            .filter_map(|s| s.cleared_at.map(|at| (s.path.clone(), at)))
             .collect();
-        keep.sort_by(|a, b| {
+        live.retain(|s| {
+            s.tool != "claude"
+                || !clears.iter().any(|(path, at)| {
+                    *path != s.path
+                        && path.parent() == s.path.parent()
+                        && (s.file_mtime - at).abs() <= CLEAR_SLACK
+                })
+        });
+        live.sort_by(|a, b| {
             b.mtime
                 .partial_cmp(&a.mtime)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        keep
+        live
     }
 }
 
@@ -1787,6 +1791,36 @@ mod tests {
         assert_eq!(agy_open_db(&main_db), Some(main_db.clone()));
         assert_eq!(agy_open_db(&sub_db), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_liveness_uses_the_discovery_snapshot_and_recent_write_grace() {
+        let log = TokenLog::new();
+        let at = now();
+        let open = PathBuf::from("open.db");
+        let recent = PathBuf::from("recent.db");
+        let closed = PathBuf::from("closed.db");
+        {
+            let mut inner = log.inner.lock().unwrap();
+            for (path, age) in [(&closed, 120.0), (&open, 90.0), (&recent, 10.0)] {
+                let index = inner.session("agy", path);
+                inner.sessions[index].mtime = at - age;
+            }
+            inner.agy_open = Some(HashSet::from([open.clone()]));
+        }
+        let active_paths = || {
+            log.active(5.0)
+                .into_iter()
+                .map(|s| s.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(active_paths(), [recent.clone(), open.clone()]);
+
+        log.inner.lock().unwrap().agy_open = Some(HashSet::new());
+        assert_eq!(active_paths(), std::slice::from_ref(&recent));
+
+        log.inner.lock().unwrap().agy_open = None;
+        assert_eq!(active_paths(), [recent, open, closed]);
     }
 
     #[test]

@@ -18,36 +18,42 @@ import math
 import os
 import sys
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
 REWRITE_AFTER = 60  # seconds: an unchanged reading is rewritten at most this often
 
 
+def finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def epoch(value):
     """Seconds since the epoch from a number or an ISO 8601 string."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(value) else None
     if isinstance(value, str):
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             return None
-    return None
+    return finite_number(value)
 
 
 def window(limits, name):
     w = limits.get(name)
     if not isinstance(w, dict):
         return None
-    used, end = w.get("used_percentage"), epoch(w.get("resets_at"))
-    if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used):
+    used = finite_number(w.get("used_percentage"))
+    end = epoch(w.get("resets_at"))
+    if used is None or end is None:
         return None
-    if end is None:
-        return None
-    return {"used_percentage": float(used), "resets_at": end}
+    return {"used_percentage": used, "resets_at": end}
 
 
 def main():
@@ -63,21 +69,24 @@ def main():
         return
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "turzx"
     path = cache / "claude-limits.json"
+    now = time.time()
     try:
         old = json.loads(path.read_text())
-        if (all(old.get(k) == v for k, v in reading.items())
-                and time.time() - old.get("observed_at", 0) < REWRITE_AFTER):
+        observed_at = finite_number(old.get("observed_at")) if isinstance(old, dict) else None
+        if (observed_at is not None and 0 <= now - observed_at < REWRITE_AFTER
+                and all(old.get(k) == v for k, v in reading.items())):
             return
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError):
         pass
-    reading["observed_at"] = time.time()
+    reading["observed_at"] = now
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(reading))
         os.replace(tmp, path)
     except OSError:
-        pass
+        with suppress(OSError):
+            tmp.unlink()
 
 
 if __name__ == "__main__":

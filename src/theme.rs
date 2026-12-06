@@ -262,6 +262,10 @@ const REFERENCE_ADVANCE: f64 = 0.6;
 
 pub const WEIGHTS: [&str; 2] = ["regular", "bold"];
 
+// Keep rendered assertions from racing with tests that switch the process-wide font.
+#[cfg(test)]
+pub(crate) static TEST_FONT_LOCK: Mutex<()> = Mutex::new(());
+
 struct Fonts {
     paths: [String; 2],
     scale: f64,

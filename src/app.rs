@@ -1323,6 +1323,11 @@ mod tests {
             "[[widget]]\ntype = \"clock\"\nbox = [0, 0, 100, 100]\nframe = false\n",
             "widget = \"clock\"\n",
             "[[widget]]\ntype = \"unknown\"\nbox = [0, 0, 100, 100]\n",
+            // options that used to divide by zero, loop forever or panic while drawing
+            "[[widget]]\ntype = \"agents\"\nbox = [0, 0, 100, 100]\nrow_height = 0\n",
+            "[[widget]]\ntype = \"agents\"\nbox = [0, 0, 100, 100]\nmax_rows = -1\n",
+            "[[widget]]\ntype = \"cpu\"\nbox = [0, 0, 100, 100]\nwatt_digits = 0\n",
+            "[[widget]]\ntype = \"gpu\"\nbox = [0, 0, 100, 100]\ncolor = \"chartreuse\"\n",
         ] {
             assert!(load_config_str(bad, true).is_err(), "expected error for: {bad}");
         }
@@ -1336,7 +1341,44 @@ mod tests {
     }
 
     #[test]
+    fn worker_shutdown_waits_for_running_jobs_and_discards_queued_jobs() {
+        let pool = WorkerPool::new(1);
+        let shared = pool.state.clone();
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (queued, ran_queued) = mpsc::channel();
+        let (dropped, drop_done) = mpsc::channel();
+        let deadline = Duration::from_secs(2);
+
+        pool.spawn(Box::new(move || {
+            started.send(()).unwrap();
+            released.recv_timeout(deadline).unwrap();
+        }));
+        start.recv_timeout(deadline).unwrap();
+        pool.spawn(Box::new(move || queued.send(()).unwrap()));
+        let shutdown = std::thread::spawn(move || {
+            drop(pool);
+            dropped.send(()).unwrap();
+        });
+
+        let (lock, changed) = &*shared;
+        let (state, _) = changed
+            .wait_timeout_while(lock.lock().unwrap(), deadline, |state| !state.closed)
+            .unwrap();
+        let closed = state.closed;
+        drop(state);
+        let returned_early = drop_done.recv_timeout(Duration::from_millis(30)).is_ok();
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+
+        assert!(closed, "shutdown never closed the work queue");
+        assert!(!returned_early, "shutdown returned while a job was running");
+        assert!(ran_queued.try_recv().is_err(), "shutdown ran a queued job");
+    }
+
+    #[test]
     fn all_committed_layouts_render_sample_data_and_keep_memory_flat() {
+        let _font = theme::TEST_FONT_LOCK.lock().unwrap();
         let mut layouts: Vec<PathBuf> = std::fs::read_dir(LAYOUTS)
             .unwrap()
             .flatten()

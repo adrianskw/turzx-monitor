@@ -1119,3 +1119,25 @@ impl Widget for ClockWeather {
         self.draw_hourly(d, mid + 10.0, wf - d.t.pad as f64, hf, snap.as_deref());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clocks_tick_never_becomes_the_weather_polls() {
+        // The clock ticks every second; Open-Meteo must not be asked that often.
+        let opts = |extra: &[(&str, i64)]| {
+            let mut t = toml::Table::new();
+            t.insert("interval".into(), 1.into());
+            for (k, v) in extra {
+                t.insert((*k).into(), (*v).into());
+            }
+            Opts(t)
+        };
+        let cw = ClockWeather::new(opts(&[]), None).unwrap();
+        assert_eq!((cw.interval, cw.weather.interval), (1.0, 600.0));
+        let cw = ClockWeather::new(opts(&[("weather_interval", 900)]), None).unwrap();
+        assert_eq!((cw.interval, cw.weather.interval), (1.0, 900.0));
+    }
+}
