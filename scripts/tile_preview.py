@@ -132,6 +132,8 @@ def mise(*args, **kw):
 
 def ensure_emulator():
     if EMU in run("adb", "devices").stdout:
+        if not ours():
+            sys.exit(f"{EMU} is running a different AVD; the preview needs {AVD}.")
         return
     env = dict(os.environ, ANDROID_AVD_HOME=str(AVD_HOME))
     log = open(OUT / "emulator.log", "w")
@@ -146,6 +148,8 @@ def ensure_emulator():
         time.sleep(3)
     else:
         sys.exit("emulator didn't boot; see " + str(OUT / "emulator.log"))
+    if not ours():
+        sys.exit(f"{EMU} is running a different AVD; the preview needs {AVD}.")
     adb("shell", "wm", "size", "480x480")
     adb("shell", "wm", "density", "320")
     adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
@@ -161,21 +165,21 @@ def ours():
 def watch_idle(minutes):
     """Shut the preview emulator down once no run has touched LAST_RUN for `minutes`."""
     import fcntl
-    lock = open(WATCHER_LOCK, "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return  # another watcher is already on it
-    while EMU in run("adb", "devices").stdout and ours():
-        try:  # the latest run's --idle wins over the one this watcher started with
-            minutes = float(LAST_RUN.read_text() or minutes)
-            idle = time.time() - LAST_RUN.stat().st_mtime
-        except (OSError, ValueError):
-            idle = math.inf
-        if idle >= minutes * 60:
-            adb("emu", "kill", check=False)
-            return
-        time.sleep(60)
+    with WATCHER_LOCK.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # another watcher is already on it
+        while EMU in run("adb", "devices").stdout and ours():
+            try:  # the latest run's --idle wins over the one this watcher started with
+                minutes = float(LAST_RUN.read_text() or minutes)
+                idle = time.time() - LAST_RUN.stat().st_mtime
+            except (OSError, ValueError):
+                idle = math.inf
+            if idle >= minutes * 60:
+                adb("emu", "kill", check=False)
+                return
+            time.sleep(60)
 
 
 def start_idle_watcher(minutes):
@@ -325,7 +329,8 @@ def main():
         print(f"    clear space {top:.1f} dp above, {bottom:.1f} dp below{flag}")
     LAST_RUN.write_text(str(args.idle))
     if args.stop or args.idle <= 0:
-        adb("emu", "kill", check=False)
+        if ours():
+            adb("emu", "kill", check=False)
     else:
         start_idle_watcher(args.idle)
 
