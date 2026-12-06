@@ -43,6 +43,9 @@ dependencies {
     implementation(libs.wear.protolayout.material3)
     implementation(libs.concurrent.futures)
 
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
+
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.wear.compose.ui.tooling)
     debugImplementation(libs.wear.tiles.tooling.preview)

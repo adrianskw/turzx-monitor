@@ -216,6 +216,20 @@ final class UsageSnapshot {
         return !agentsStale && agentCounts.waiting() > 0;
     }
 
+    /** Whether the watch's agent list differs between two readings (null: none). */
+    static boolean agentsDiffer(UsageSnapshot before, UsageSnapshot after) {
+        return !(before == null ? "" : before.watchAgentsSignature())
+                .equals(after == null ? "" : after.watchAgentsSignature());
+    }
+
+    /** Whether the usage shown differs between two readings (null: none; none twice is none). */
+    static boolean usageDiffers(UsageSnapshot before, UsageSnapshot after, long nowSec) {
+        if (before == null || after == null) {
+            return before != after;
+        }
+        return after.usageChangedFrom(before, nowSec);
+    }
+
     boolean usageChangedFrom(UsageSnapshot prev, long nowSec) {
         if (prev == null || providers.size() != prev.providers.size()) {
             return true;

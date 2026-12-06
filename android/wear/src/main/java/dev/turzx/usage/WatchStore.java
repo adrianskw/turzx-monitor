@@ -82,12 +82,14 @@ final class WatchStore {
                 .putLong(WatchLink.REVISION, rev)
                 .putBoolean(WatchLink.FAILED, failed)
                 .apply();
-        Reading next = read(context);
+        return changesBetween(prev, read(context), userAck, System.currentTimeMillis() / 1000);
+    }
+
+    static Change changesBetween(Reading prev, Reading next, boolean userAck, long nowSec) {
         boolean statusChanged = userAck
-                || !state.equals(prev.state())
+                || !next.state().equals(prev.state())
                 || prev.stale() != next.stale()
                 || (prev.snapshot() == null) != (next.snapshot() == null);
-        long nowSec = System.currentTimeMillis() / 1000;
         boolean usageChanged = statusChanged
                 || (next.snapshot() != null && next.snapshot().usageChangedFrom(prev.snapshot(), nowSec));
         boolean waitingRenewed = next.snapshot() != null

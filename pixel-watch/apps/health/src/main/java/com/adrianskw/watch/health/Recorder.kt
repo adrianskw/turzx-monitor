@@ -18,8 +18,6 @@ import java.time.Instant
 
 private const val TAG = "HealthRecorder"
 
-/** A 15-minute bucket counts as "moving" once it reaches >= 40 steps. */
-private const val MOVE_STEPS = 40
 
 /**
  * Health Services passive monitoring: the system batches heart rate and step data and
@@ -77,8 +75,7 @@ class PassiveDataService : PassiveListenerService() {
             for (p in steps) {
                 val end = p.getEndInstant(boot)
                 val b = bucketOf(end) ?: continue
-                this.steps[b] += p.value.toInt()
-                if (this.steps[b] >= MOVE_STEPS) lastMove = maxOf(lastMove, end.toEpochMilli())
+                addSteps(b, p.value.toInt(), end.toEpochMilli())
             }
         }
         // The updater binds to SysUI with the context it is given; this service is destroyed soon

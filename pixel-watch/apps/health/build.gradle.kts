@@ -44,6 +44,8 @@ dependencies {
     implementation(libs.concurrent.futures)
     implementation(libs.health.services)
 
+    testImplementation(libs.junit)
+
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.wear.compose.ui.tooling)
     debugImplementation(libs.wear.tiles.tooling.preview)

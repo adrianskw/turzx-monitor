@@ -495,26 +495,20 @@ final class DesktopData {
             boolean waitingChanged = (hadWaiting || hasWaiting) && !Objects.equals(
                     prevSnap == null ? null : prevSnap.waitingSignature(),
                     newSnap == null ? null : newSnap.waitingSignature());
-            boolean agentsChanged = (prevSnap != null || newSnap != null) && !Objects.equals(
-                    prevSnap == null ? "" : prevSnap.watchAgentsSignature(),
-                    newSnap == null ? "" : newSnap.watchAgentsSignature());
-            boolean usageChanged = (prevSnap != null || newSnap != null)
-                    && (prevSnap == null || newSnap == null || newSnap.usageChangedFrom(prevSnap, nowSec));
+            boolean agentsChanged = UsageSnapshot.agentsDiffer(prevSnap, newSnap);
+            boolean usageChanged = UsageSnapshot.usageDiffers(prevSnap, newSnap, nowSec);
             boolean livenessNeeded = WatchLink.CONNECTED.equals(state) && body != null
-                    && (fetchedAt < prevAt || fetchedAt - prevAt >= RefreshCadence.WATCH_LIVENESS_MILLIS);
+                    && RefreshCadence.republishDue(fetchedAt, prevAt, RefreshCadence.WATCH_LIVENESS_MILLIS);
 
             boolean waitingRenewal = hasWaiting && !failed
-                    && (fetchedAt < prevWaitingAt || fetchedAt - prevWaitingAt >= RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS);
+                    && RefreshCadence.republishDue(fetchedAt, prevWaitingAt, RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS);
             UsageSnapshot queued = pendingWatch == null ? null : pendingWatch.snapshot();
             boolean queuedHadWaiting = queued != null && queued.hasWaiting();
             boolean queuedWaitingChanged = queuedHadWaiting
                     && (!hasWaiting || !queued.waitingSignature().equals(newSnap.waitingSignature()));
-            boolean queuedAgentsChanged = pendingWatch != null && !Objects.equals(
-                    queued == null ? "" : queued.watchAgentsSignature(),
-                    newSnap == null ? "" : newSnap.watchAgentsSignature());
-            boolean queuedUsageChanged = pendingWatch != null
-                    && ((queued == null) != (newSnap == null)
-                    || (queued != null && newSnap != null && newSnap.usageChangedFrom(queued, nowSec)));
+            // a push still in flight carries its own snapshot: compare against that one too
+            boolean queuedAgentsChanged = pendingWatch != null && UsageSnapshot.agentsDiffer(queued, newSnap);
+            boolean queuedUsageChanged = pendingWatch != null && UsageSnapshot.usageDiffers(queued, newSnap, nowSec);
             boolean queuedStateChanged = pendingWatch != null
                     && (!state.equals(pendingWatch.state()) || failed != pendingWatch.failed());
             if (!force && !userRequested && !stateChanged && !waitingChanged && !agentsChanged

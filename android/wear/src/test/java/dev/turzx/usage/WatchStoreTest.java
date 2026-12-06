@@ -1,0 +1,47 @@
+package dev.turzx.usage;
+
+import static org.junit.Assert.assertEquals;
+
+import org.json.JSONException;
+import org.junit.Test;
+
+public class WatchStoreTest {
+    private static final long NOW = 1764600000L;
+    private static final long FETCHED = NOW * 1000;
+
+    private static UsageSnapshot snapshot(String status) throws JSONException {
+        return UsageSnapshot.parse("""
+                {"version":1,"usage":[],"agents":{"session_count":1,"sessions":[
+                  {"tool":"codex","status":"%s","topic":"Release notes","since":1764599900}
+                ]}}
+                """.formatted(status));
+    }
+
+    private static WatchStore.Reading reading(UsageSnapshot snapshot, long fetchedAt, boolean waitingStale) {
+        return new WatchStore.Reading(snapshot, WatchLink.CONNECTED, false, waitingStale, fetchedAt,
+                RefreshCadence.DEFAULT_STALE_MILLIS, RefreshCadence.WAITING_EXPIRE_MILLIS);
+    }
+
+    @Test
+    public void renewalRedrawsAWaitingAgentButLeavesUsageAndWorkingAgentsAlone() throws JSONException {
+        UsageSnapshot waiting = snapshot("possibly_waiting");
+        UsageSnapshot working = snapshot("working");
+        assertEquals(new WatchStore.Change(false, true, false),
+                WatchStore.changesBetween(reading(waiting, FETCHED, false),
+                        reading(waiting, FETCHED + 1_000, false), false, NOW));
+        assertEquals(new WatchStore.Change(false, false, false),
+                WatchStore.changesBetween(reading(working, FETCHED, false),
+                        reading(working, FETCHED + 1_000, false), false, NOW));
+    }
+
+    @Test
+    public void waitingExpiryRedrawsAgentsAndAnAcknowledgedRefreshRedrawsBoth() throws JSONException {
+        UsageSnapshot waiting = snapshot("possibly_waiting");
+        WatchStore.Reading fresh = reading(waiting, FETCHED, false);
+        WatchStore.Reading expired = reading(waiting, FETCHED, true);
+        assertEquals(new WatchStore.Change(false, true, false),
+                WatchStore.changesBetween(fresh, expired, false, NOW));
+        assertEquals(new WatchStore.Change(true, true, true),
+                WatchStore.changesBetween(fresh, fresh, true, NOW));
+    }
+}

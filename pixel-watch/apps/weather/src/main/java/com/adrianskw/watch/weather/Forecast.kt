@@ -97,13 +97,15 @@ object Weather {
         }
     }
 
-    private fun parse(text: String): Forecast {
+    /**
+     * The saved Open-Meteo answer as of [now]: past hours and days drop off. A forecast whose
+     * last day has passed keeps that day's high and low rather than showing 0°/0°.
+     */
+    internal fun parse(text: String, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): Forecast {
         val o = JSONObject(text)
         val cur = o.getJSONObject("current")
         val h = o.getJSONObject("hourly")
         val d = o.getJSONObject("daily")
-        val zone = ZoneId.systemDefault()
-        val now = Instant.now()
         val hours = (0 until h.getJSONArray("time").length()).map { i ->
             Hour(
                 time = Instant.ofEpochSecond(h.getJSONArray("time").getLong(i)),
@@ -122,7 +124,7 @@ object Weather {
                 rain = d.getJSONArray("precipitation_probability_max").optInt(i),
             )
         }
-        val days = allDays.filter { !it.date.isBefore(LocalDate.now(zone)) }
+        val days = allDays.filter { !it.date.isBefore(now.atZone(zone).toLocalDate()) }
         val summaryDay = days.firstOrNull() ?: allDays.lastOrNull()
         return Forecast(
             fetchedAt = Instant.ofEpochMilli(o.optLong("fetched_at")),

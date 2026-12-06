@@ -29,4 +29,6 @@ dependencies {
     implementation(libs.wear.protolayout)
     implementation(libs.concurrent.futures)
     implementation(libs.watchface.complications.data.source)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

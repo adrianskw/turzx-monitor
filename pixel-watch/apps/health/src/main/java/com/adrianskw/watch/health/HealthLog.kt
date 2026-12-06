@@ -15,6 +15,20 @@ const val BUCKETS = 96
 val WAKING_HOURS = 8 until 21
 const val ACTIVE_HOUR_STEPS = 250
 
+/** A 15-minute bucket counts as "moving" once it reaches this many steps. */
+const val MOVE_STEPS = 40
+
+/**
+ * The 15-minute bucket of [date] that [t] falls in, by the local clock, or null on another day.
+ * Local hours and minutes, not milliseconds since midnight: on a daylight-saving day the
+ * buckets still line up with the clock (the skipped hour stays empty, the repeated one shares).
+ */
+fun bucketOf(t: Instant, date: LocalDate, zone: ZoneId): Int? {
+    val zdt = t.atZone(zone)
+    if (zdt.toLocalDate() != date) return null
+    return (zdt.hour * 4 + zdt.minute / 15).takeIf { it in 0 until BUCKETS }
+}
+
 /** Today's heart rate and steps in 15-minute buckets, plus when you last moved. */
 data class Day(
     val date: LocalDate,
@@ -27,6 +41,12 @@ data class Day(
     var since: Long = 0, // first data today
     var asleep: Boolean = false,
 ) {
+    /** Adds a step batch ending at [end] (epoch ms) to bucket [b]; a full bucket is moving. */
+    fun addSteps(b: Int, n: Int, end: Long) {
+        steps[b] += n
+        if (steps[b] >= MOVE_STEPS) lastMove = maxOf(lastMove, end)
+    }
+
     fun hourSteps(h: Int) = (h * 4 until h * 4 + 4).sumOf { steps[it] }
     fun hourHr(h: Int): IntRange? {
         val idx = (h * 4 until h * 4 + 4).filter { hrN[it] > 0 }
@@ -59,11 +79,7 @@ object HealthLog {
     @Synchronized
     fun update(context: Context, block: Day.(bucketOf: (Instant) -> Int?) -> Unit) {
         val day = today(context)
-        val bucketOf = { t: Instant ->
-            val zdt = t.atZone(zone)
-            if (zdt.toLocalDate() == day.date) (zdt.hour * 4 + zdt.minute / 15).takeIf { it in 0 until BUCKETS } else null
-        }
-        day.block(bucketOf)
+        day.block { t -> bucketOf(t, day.date, zone) }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("day", encode(day).toString()) }
     }
 

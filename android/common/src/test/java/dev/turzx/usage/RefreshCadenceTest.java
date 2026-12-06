@@ -34,6 +34,18 @@ public class RefreshCadenceTest {
     }
 
     @Test
+    public void theWatchIsRepublishedOnScheduleOrWhenTheClockGoesBack() {
+        long every = RefreshCadence.WATCH_LIVENESS_MILLIS;
+        long last = 100 * MINUTE_MILLIS;
+        assertFalse(RefreshCadence.republishDue(last, last, every));
+        assertFalse(RefreshCadence.republishDue(last + every - 1, last, every));
+        assertTrue(RefreshCadence.republishDue(last + every, last, every));
+        // a clock set back would otherwise hold the next push for the whole gap
+        assertTrue(RefreshCadence.republishDue(last - 1, last, every));
+        assertTrue("never published", RefreshCadence.republishDue(every, 0, every));
+    }
+
+    @Test
     public void pushHoldsRenewBeforeTheyExpire() {
         assertTrue(RefreshCadence.WAIT_READ_TIMEOUT_MILLIS > RefreshCadence.WAIT_HOLD_SECONDS * 1000);
         assertTrue(RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS < RefreshCadence.WAITING_EXPIRE_MILLIS);

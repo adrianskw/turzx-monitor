@@ -1,0 +1,65 @@
+package com.adrianskw.watch.weather
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+
+class ForecastTest {
+    private val zone = ZoneId.of("America/Los_Angeles")
+    private fun midnight(date: String) = LocalDate.parse(date).atStartOfDay(zone).toEpochSecond()
+
+    /** Two days of Open-Meteo answer (unixtime), hourly at 18:00 and 19:00 of the first. */
+    private val answer = JSONObject()
+        .put("fetched_at", 1L)
+        .put("current", JSONObject().put("temperature_2m", 55.6).put("weather_code", 3).put("is_day", 0))
+        .put("hourly", JSONObject()
+            .put("time", JSONArray(listOf(midnight("2026-12-05") + 18 * 3600, midnight("2026-12-05") + 19 * 3600)))
+            .put("temperature_2m", JSONArray(listOf(54.0, 51.4)))
+            .put("weather_code", JSONArray(listOf(0, 61)))
+            .put("is_day", JSONArray(listOf(0, 0)))
+            .put("precipitation_probability", JSONArray(listOf(0, 40))))
+        .put("daily", JSONObject()
+            .put("time", JSONArray(listOf(midnight("2026-12-05"), midnight("2026-12-06"))))
+            .put("weather_code", JSONArray(listOf(2, 63)))
+            .put("temperature_2m_max", JSONArray(listOf(64.4, 59.0)))
+            .put("temperature_2m_min", JSONArray(listOf(47.0, 45.5)))
+            .put("precipitation_probability_max", JSONArray(listOf(10, 80))))
+        .toString()
+
+    private fun at(date: String, hour: Int) = Instant.ofEpochSecond(midnight(date) + hour * 3600L)
+
+    @Test
+    fun pastHoursAndDaysDropOffAndTodayGivesTheHighAndLow() {
+        val f = Weather.parse(answer, at("2026-12-05", 18), zone)
+        assertEquals(56, f.temp)
+        assertEquals("the hour that has started is gone", 1, f.hours.size)
+        assertEquals(51, f.hours[0].temp)
+        assertEquals(64 to 47, f.high to f.low)
+        assertEquals(2, f.days.size)
+
+        val tomorrow = Weather.parse(answer, at("2026-12-06", 8), zone)
+        assertEquals(listOf(LocalDate.parse("2026-12-06")), tomorrow.days.map { it.date })
+        assertEquals(59 to 46, tomorrow.high to tomorrow.low)
+    }
+
+    @Test
+    fun aForecastPastItsLastDayKeepsThatDaysHighAndLow() {
+        val stale = Weather.parse(answer, at("2026-12-08", 9), zone)
+        assertTrue(stale.days.isEmpty())
+        assertTrue(stale.hours.isEmpty())
+        assertEquals("not 0°/0°", 59 to 46, stale.high to stale.low)
+    }
+
+    @Test
+    fun everyWeatherCodeHasAnIconThatExists() {
+        // The app and tile look icons up with ICONS.getValue: a name missing there crashes them.
+        for (code in -1..100) for (day in listOf(true, false)) {
+            assertTrue("code $code", icon(code, day) in ICONS)
+        }
+    }
+}

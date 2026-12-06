@@ -20,6 +20,15 @@ final class RefreshCadence {
     static final long DEFAULT_STALE_MILLIS = staleAfter(DEFAULT_MILLIS);
 
     /** A reading is stale once a refresh is overdue by a margin: 3 min at 1 min, 25 min at 15 min. */
+    /**
+     * Whether a reading fetched at [fetchedAt] should be published again, the last one having
+     * gone out with a reading from [lastAt]. A reading older than the last one means the clock
+     * was set back: publish rather than wait out the gap.
+     */
+    static boolean republishDue(long fetchedAt, long lastAt, long every) {
+        return fetchedAt < lastAt || fetchedAt - lastAt >= every;
+    }
+
     static long staleAfter(long interval) {
         return interval + Math.max(2 * MINUTE_MILLIS, interval * 2 / 3);
     }

@@ -189,15 +189,66 @@ public class UsageSnapshotTest {
     public void smallClockDriftIsNotAChange() throws JSONException {
         long now = 1764600000L;
         UsageSnapshot before = UsageSnapshot.parse(FEED);
-        assertTrue(before.usageChangedFrom(null, now));
-        assertFalse(UsageSnapshot.parse(FEED).usageChangedFrom(before, now));
+        assertFalse(UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(FEED), now));
 
         JSONObject root = new JSONObject(FEED);
         JSONObject codexShort = root.getJSONArray("usage").getJSONObject(0).getJSONObject("short");
         codexShort.put("reset_at", 1764604620.0 + 120);
-        assertFalse("a reset two minutes later", UsageSnapshot.parse(root.toString()).usageChangedFrom(before, now));
+        assertFalse("a reset two minutes later", UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
         codexShort.put("used_percent", 27);
-        assertTrue("a percent", UsageSnapshot.parse(root.toString()).usageChangedFrom(before, now));
+        assertTrue("a percent", UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
+    }
+
+    @Test
+    public void watchUsageRepublishesAfterACreditIsSpentOrItsExpiryBecomesUnknown() throws JSONException {
+        long now = 1764600000L;
+        UsageSnapshot before = UsageSnapshot.parse(FEED);
+        JSONObject root = new JSONObject(FEED);
+        JSONObject resets = root.getJSONArray("usage").getJSONObject(0).getJSONObject("saved_resets");
+
+        long expiry = resets.getLong("next_expiry_at");
+        resets.put("next_expiry_at", expiry + 1800);
+        assertFalse(UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
+        resets.put("next_expiry_at", expiry + 1801);
+        assertTrue(UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
+        resets.put("next_expiry_at", JSONObject.NULL);
+        assertTrue(UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
+
+        resets.put("next_expiry_at", expiry);
+        resets.put("available", 2);
+        assertTrue(UsageSnapshot.usageDiffers(before, UsageSnapshot.parse(root.toString()), now));
+    }
+
+    @Test
+    public void claudesUnstartedWindowShowsTheFullFiveHoursOnThePhoneAndWatch() throws JSONException {
+        long now = 1764600000L;
+        UsageSnapshot before = UsageSnapshot.parse(FEED);
+        JSONObject root = new JSONObject(FEED);
+        JSONObject claude = root.getJSONArray("usage").getJSONObject(2);
+        claude.put("short", new JSONObject()
+                .put("used_percent", 0)
+                .put("reset_at", JSONObject.NULL)
+                .put("unstarted", true));
+        UsageSnapshot after = UsageSnapshot.parse(root.toString());
+        var window = after.providers.get(0).shortWindow();
+        assertEquals(0, window.usedPercent());
+        assertEquals(300, window.minutesUntilReset(now));
+        assertTrue(UsageSnapshot.usageDiffers(before, after, now));
+    }
+
+    @Test
+    public void aMissingReadingDiffersFromARealOneButNotFromAnotherMissingOne() throws JSONException {
+        // The phone compares against the last push and against one still in flight; either may
+        // have gone out with no reading (signed out, desktop down).
+        long now = 1764600000L;
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        assertTrue(UsageSnapshot.usageDiffers(null, s, now));
+        assertTrue(UsageSnapshot.usageDiffers(s, null, now));
+        assertFalse(UsageSnapshot.usageDiffers(null, null, now));
+        assertTrue(UsageSnapshot.agentsDiffer(null, s));
+        assertTrue(UsageSnapshot.agentsDiffer(s, null));
+        assertFalse(UsageSnapshot.agentsDiffer(null, null));
+        assertFalse(UsageSnapshot.agentsDiffer(s, UsageSnapshot.parse(FEED)));
     }
 
     @Test
