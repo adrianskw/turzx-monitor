@@ -12,11 +12,17 @@ ICONS = {
                           "M6.38 18.7L4 21", "M17.64 18.67L20 21"]),
 }
 
-root = pathlib.Path(__file__).resolve().parents[2]
-out = root / "watchfaces/still/src/main/res/drawable-nodpi"
-for name, (color, paths) in ICONS.items():
-    body = "".join(f'<path d="{d}"/>' for d in paths)
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" '
-           f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
-    subprocess.run(["rsvg-convert", "-w", "64", "-h", "64", "-o", out / f"ic_{name}.png"],
-                   input=svg.encode(), check=True)
+def main() -> None:
+    root = pathlib.Path(__file__).resolve().parents[2]
+    out = root / "watchfaces/still/src/main/res/drawable-nodpi"
+    out.mkdir(parents=True, exist_ok=True)
+    for name, (color, paths) in ICONS.items():
+        body = "".join(f'<path d="{d}"/>' for d in paths)
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+               f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
+        subprocess.run(["rsvg-convert", "-w", "64", "-h", "64", "-o", out / f"ic_{name}.png"],
+                       input=svg.encode(), check=True)
+
+
+if __name__ == "__main__":
+    main()

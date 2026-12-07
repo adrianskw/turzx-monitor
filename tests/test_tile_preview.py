@@ -51,3 +51,37 @@ class PreviewEmulator(unittest.TestCase):
                 tile_preview.ensure_emulator()
         self.assertEqual(adb.call_args_list, [call("emu", "avd", "name", check=False)] * 2)
         launch.assert_not_called()
+
+    def test_emulator_online_requires_exact_serial_and_install_checks_pm_path(self):
+        with patch.object(tile_preview, "run", return_value=SimpleNamespace(
+                stdout="List of devices attached\nemulator-55540\tdevice\nemulator-5554\toffline\n")):
+            self.assertFalse(tile_preview.emulator_online())
+        with patch.object(tile_preview, "run", return_value=SimpleNamespace(
+                stdout="List of devices attached\nemulator-5554\tdevice\n")):
+            self.assertTrue(tile_preview.emulator_online())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "wear.apk"
+            apk.write_bytes(b"apk-bytes")
+            out_dir = root / "out"
+            out_dir.mkdir()
+            with patch.object(tile_preview, "OUT", out_dir), \
+                    patch.object(tile_preview, "adb", side_effect=[
+                        SimpleNamespace(stdout=""),
+                        SimpleNamespace(stdout="Success\n"),
+                        SimpleNamespace(stdout="package:/data/app/wear.apk\n"),
+                    ]) as adb:
+                tile_preview.install(apk)
+                tile_preview.install(apk)
+            self.assertEqual(adb.call_args_list[1], call("install", "-r", str(apk)))
+            self.assertEqual(len(adb.call_args_list), 3)
+
+    def test_stop_without_scenarios_skips_gradle_and_rendering(self):
+        avd = SimpleNamespace(returncode=0, stdout="turzx-preview\nOK\n")
+        with patch.object(sys, "argv", ["tile_preview.py", "--stop"]), \
+                patch.object(tile_preview, "mise") as mise, \
+                patch.object(tile_preview, "adb", return_value=avd) as adb:
+            tile_preview.main()
+        mise.assert_not_called()
+        self.assertIn(call("emu", "kill", check=False), adb.call_args_list)

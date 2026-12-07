@@ -12,9 +12,8 @@ changes on disk, so every later render shows up in that same window.
 
 import argparse
 import os
-import shutil
+import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -42,7 +41,7 @@ def render(layout: Path, out: Path, live: float | None) -> None:
 def show(path: Path) -> None:
     """Open an imv window on path unless one is already open; imv reloads on change."""
     running = subprocess.run(
-        ["pgrep", "-f", f"imv.* {path}$"], capture_output=True, text=True
+        ["pgrep", "-f", f"imv.* {re.escape(str(path))}$"], capture_output=True, text=True
     ).stdout.strip()
     if running:
         return
@@ -87,24 +86,33 @@ def main() -> None:
 
     started = time.time()
     out = args.out.resolve()
-    # Render to a scratch file, then copy it over the output in one short write, so a
-    # watching imv never reloads a half-written PNG.
-    with tempfile.TemporaryDirectory() as tmp:
-        scratch = Path(tmp) / "render.png"
-        render(layout, scratch, args.live)
-        if args.crop or args.zoom > 1:
+    crop_box = None
+    if args.crop:
+        parts = [int(v) for v in args.crop.split(",")]
+        if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+            raise SystemExit("--crop needs X,Y,W,H with positive W and H")
+        x, y, w, h = parts
+        crop_box = (x, y, x + w, y + h)
+    # Render to a scratch file, then rename atomically into out so a watching
+    # imv never reloads a half-written PNG.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.parent / f".{out.name}.{os.getpid()}.tmp"
+    try:
+        render(layout, tmp_out, args.live)
+        if crop_box or args.zoom > 1:
             from PIL import Image
 
-            with Image.open(scratch) as img:
-                if args.crop:
-                    x, y, w, h = (int(v) for v in args.crop.split(","))
-                    img = img.crop((x, y, x + w, y + h))
+            with Image.open(tmp_out) as img:
+                if crop_box:
+                    img = img.crop(crop_box)
                 if args.zoom > 1:
                     img = img.resize(
                         (img.width * args.zoom, img.height * args.zoom), Image.NEAREST
                     )
-                img.save(scratch)
-        shutil.copyfile(scratch, out)
+                img.save(tmp_out, format="PNG")
+        os.replace(tmp_out, out)
+    finally:
+        tmp_out.unlink(missing_ok=True)
     if args.show:
         show(out)
     mode = f"live {args.live:g}s" if args.live is not None else "sample data"

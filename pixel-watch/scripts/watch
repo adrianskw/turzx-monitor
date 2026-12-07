@@ -12,8 +12,10 @@ connected() {
 
 serial() {
     if [[ -n "${WATCH_SERIAL:-}" ]]; then echo "$WATCH_SERIAL"; return; fi
-    if [[ -f .watch-serial ]] && adb devices | grep -q "^$(cat .watch-serial)\s*device$"; then
-        cat .watch-serial; return
+    if [[ -f .watch-serial ]]; then
+        saved="$(cat .watch-serial)"
+        connected "$saved" || { echo "Saved watch '$saved' is not connected." >&2; exit 1; }
+        echo "$saved"; return
     fi
     mapfile -t devs < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
     case ${#devs[@]} in
@@ -22,11 +24,18 @@ serial() {
         *) echo "Several devices: ${devs[*]}. Set WATCH_SERIAL or run 'watch use <serial>'." >&2; exit 1 ;;
     esac
 }
-a() { adb -s "$(serial)" "$@"; }
+a() {
+    local s
+    s="$(serial)"
+    adb -s "$s" "$@"
+}
 
 # module path like watchfaces/still -> gradle :watchfaces:still. The Turzx companion
 # modules live beside this folder: android/wear is ../android/wear, gradle :android:wear.
-gradle_path() { echo ":${1//\//:}"; }
+gradle_path() {
+    local p="${1%/}"
+    echo ":${p//\//:}"
+}
 mod_dir() { if [[ -d "$1" ]]; then echo "$1"; else echo "../$1"; fi; }
 apk_of() { ls -t "$(mod_dir "$1")"/build/outputs/apk/debug/*.apk 2>/dev/null | head -1; }
 app_id() { grep -oP 'applicationId\s*=\s*"\K[^"]+' "$(mod_dir "$1")/build.gradle.kts"; }
@@ -44,7 +53,9 @@ case "$cmd" in
         # its stable mDNS name as the serial. Or pass the IP:PORT from the
         # Wireless debugging screen (not the pairing port).
         if [[ -n "${1:-}" ]]; then
-            adb connect "$1"; echo "$1" > .watch-serial
+            adb connect "$1"
+            connected "$1" || { echo "Couldn't connect to $1." >&2; exit 1; }
+            echo "$1" > .watch-serial
         else
             # The phone may advertise too: use the saved watch; with none saved, the only device.
             mapfile -t found < <(adb mdns services | awk '$2=="_adb-tls-connect._tcp" {print $1, $3}')

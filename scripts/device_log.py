@@ -73,7 +73,7 @@ def device_lines(serial):
 
 
 def desktop_lines():
-    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "turzx"
+    state = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "turzx"
     lines = []
     for name in FILES:
         try:
@@ -157,7 +157,8 @@ def summary(events):
         late = [] if phone_waits else [(a, b) for a, b in zip(fetches, fetches[1:]) if b[0] - a[0] > 1.5 * interval]
         sources = {}
         for e in fetches:
-            key = e[3].get("source", "?").split(".")[0] + "." + e[3].get("source", "?").split(".")[-1]
+            src = e[3].get("source", "?")
+            key = f"{src.split('.')[0]}.{src.split('.')[-1]}" if "." in src else src
             sources[key] = sources.get(key, 0) + 1
         out.append(f"phone    {len(fetches)} desktop fetches, {len(fails)} failed; interval {interval // 1000}s")
         out.append(f"         gap between fetches: {spread(gaps)}")
@@ -185,7 +186,8 @@ def summary(events):
 
     received = by("watch", "snapshot")
     if received:
-        out.append(f"watch    {len(received)} readings received; phone fetch -> watch: {spread([num(e[3], 'fetch_age_ms') for e in received], signed=True)}")
+        ages = [v for e in received if (v := num(e[3], "fetch_age_ms")) not in (None, -1)]
+        out.append(f"watch    {len(received)} readings received; phone fetch -> watch: {spread(ages, signed=True)}")
         out.append("         (a negative fetch -> watch time is the watch clock running behind the phone's)")
         revision_times = {}
         for timestamp, _, _, fields in by("desktop", "bump", "release"):

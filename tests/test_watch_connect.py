@@ -70,3 +70,67 @@ esac
         result = self.connect()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.attempts.read_text().splitlines(), [WATCH_ENDPOINT])
+
+    def test_offline_saved_watch_blocks_falling_back_to_phone_and_failed_connect_preserves_serial(self):
+        self.serial.write_text("offline-watch:5555\n")
+        adb_cmds = self.root / "scripts/adb"
+        adb_cmds.write_text("""#!/bin/sh
+case "$1 $2" in
+    'devices ') printf 'List of devices attached\n'; cat devices ;;
+    'connect '*) printf '%s\n' "$2" >> attempts; exit 0 ;;
+    'shell getprop'*) exit 0 ;;
+    *) exit 0 ;;
+esac
+""")
+        adb_cmds.chmod(0o700)
+        res = subprocess.run(["bash", str(self.script), "info"], env=self.env,
+                             capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Saved watch", res.stderr)
+
+        res2 = subprocess.run(["bash", str(self.script), "connect", "192.0.2.99:9999"],
+                              env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(self.serial.read_text().strip(), "offline-watch:5555")
+
+    def test_gradle_path_validate_memory_and_tile_commands(self):
+        self.script.chmod(0o700)
+        fake_mise = self.root / "scripts/mise"
+        fake_mise.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> mise_calls\n")
+        fake_mise.chmod(0o700)
+        adb_cmds = self.root / "scripts/adb"
+        adb_cmds.write_text("""#!/bin/sh
+case "$*" in
+    'devices') printf 'List of devices attached\nwatch-1\tdevice\n' ;;
+    *) printf '%s\\n' "$*" >> adb_calls ;;
+esac
+""")
+        adb_cmds.chmod(0o700)
+        (self.root / ".watch-serial").write_text("watch-1\n")
+        wf_dir = self.root / "watchfaces/still/src/main/res/raw"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "watchface.xml").write_text("<WatchFace/>")
+        manifest_dir = self.root / "watchfaces/still/src/main"
+        (manifest_dir / "AndroidManifest.xml").write_text(
+            '<manifest><application><property android:name="com.google.wear.watchface.format.version" android:value="4"/></application></manifest>')
+        apk_dir = self.root / "watchfaces/still/build/outputs/apk/release"
+        apk_dir.mkdir(parents=True)
+        (apk_dir / "still.apk").write_bytes(b"apk")
+        app_dir = self.root / "apps/health/build/outputs/apk/debug"
+        app_dir.mkdir(parents=True)
+        (app_dir / "health.apk").write_bytes(b"apk")
+        (self.root / "apps/health/build.gradle.kts").write_text('applicationId = "dev.turzx.health"')
+        (self.root / "gradlew").write_text("#!/bin/sh\nexit 0\n")
+
+        env = dict(self.env, PATH=f"{self.root / 'scripts'}:{os.environ['PATH']}")
+        for args in (["validate", "watchfaces/still/"], ["memory", "watchfaces/still"],
+                     ["tile", "apps/health", "HealthTileService"]):
+            r = subprocess.run(["bash", str(self.script), *args], cwd=self.root,
+                               env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, f"{args}: {r.stderr}")
+        mise_log = (self.root / "mise_calls").read_text()
+        self.assertIn("wff-validator.jar 4", mise_log)
+        self.assertIn(":watchfaces:still:assembleRelease", mise_log)
+        self.assertIn(":apps:health:assembleDebug", mise_log)
+        adb_log = (self.root / "adb_calls").read_text()
+        self.assertIn("dev.turzx.health/dev.turzx.health.HealthTileService", adb_log)

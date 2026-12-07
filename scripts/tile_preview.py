@@ -82,10 +82,10 @@ SCENARIOS = {
         provider("codex", quota(88, 4 * H + 59 * 60), quota(88, 6 * D + 23 * H), 3, 23 * H - 60),
         provider("agy", quota(88, 4 * H + 59 * 60), quota(88, 6 * D + 23 * H)),
     ], []),
-    # A maxed-out window and a reset expiring within the hour.
+    # An exhausted window beside a genuine 99%, with a reset expiring within the hour.
     "maxed": ("UsageTile", [
         provider("claude", quota(100, 1 * H + 5 * 60), quota(100, 2 * D), 2, 30 * 60),
-        provider("codex", quota(100, 4 * H + 59 * 60), quota(97, 6 * D + 23 * H), 3, 59 * 60),
+        provider("codex", quota(100, 4 * H + 59 * 60), quota(99, 6 * D + 23 * H), 3, 59 * 60),
         provider("agy", quota(100, 4 * H + 59 * 60), quota(100, 6 * D + 23 * H)),
     ], []),
     # Without Antigravity.
@@ -130,20 +130,23 @@ def mise(*args, **kw):
     return subprocess.run(["mise", "exec", "--", *args], cwd=GRADLE_ROOT, check=True, **kw)
 
 
+def emulator_online():
+    return any(l.split()[:2] == [EMU, "device"] for l in run("adb", "devices").stdout.splitlines())
+
+
 def ensure_emulator():
-    if EMU in run("adb", "devices").stdout:
+    if emulator_online():
         if not ours():
             sys.exit(f"{EMU} is running a different AVD; the preview needs {AVD}.")
         return
     env = dict(os.environ, ANDROID_AVD_HOME=str(AVD_HOME))
-    log = open(OUT / "emulator.log", "w")
-    subprocess.Popen(["mise", "exec", "--", "emulator", "-avd", AVD, "-no-snapshot-save",
-                      "-no-window", "-no-audio"], cwd=GRADLE_ROOT, env=env, stdout=log,
-                     stderr=subprocess.STDOUT, start_new_session=True)
+    with (OUT / "emulator.log").open("w") as log:
+        subprocess.Popen(["mise", "exec", "--", "emulator", "-avd", AVD, "-no-snapshot-save",
+                          "-no-window", "-no-audio"], cwd=GRADLE_ROOT, env=env, stdout=log,
+                         stderr=subprocess.STDOUT, start_new_session=True)
     deadline = time.time() + 300
     while time.time() < deadline:
-        r = adb("shell", "getprop", "sys.boot_completed", check=False)
-        if r.stdout.strip() == "1":
+        if emulator_online() and adb("shell", "getprop", "sys.boot_completed", check=False).stdout.strip() == "1":
             break
         time.sleep(3)
     else:
@@ -206,9 +209,10 @@ def to_home():
 
 
 def install(apk):
+    installed = bool(adb("shell", "pm", "path", PACKAGE, check=False).stdout.strip())
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     stamp = OUT / ".installed"
-    if stamp.exists() and stamp.read_text() == digest:
+    if installed and stamp.exists() and stamp.read_text() == digest:
         return
     adb("install", "-r", str(apk))
     stamp.write_text(digest)
@@ -299,7 +303,7 @@ def analyze(png):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("scenarios", nargs="*", default=list(SCENARIOS))
+    ap.add_argument("scenarios", nargs="*", default=None)
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--stop", action="store_true", help="shut the emulator down afterwards")
     ap.add_argument("--idle", type=float, default=10, metavar="MIN",
@@ -309,6 +313,11 @@ def main():
     args = ap.parse_args()
     if args.watch_idle is not None:
         return watch_idle(args.watch_idle)
+    if args.stop and not args.scenarios:
+        if emulator_online() and ours():
+            adb("emu", "kill", check=False)
+        return
+    scenarios = args.scenarios or list(SCENARIOS)
     global VERBOSE
     VERBOSE = args.verbose
     OUT.mkdir(parents=True, exist_ok=True)
@@ -317,7 +326,7 @@ def main():
         mise("./gradlew", "-q", ":android:wear:assembleDebug")
     ensure_emulator()
     install(APK)
-    for name in args.scenarios:
+    for name in scenarios:
         LAST_RUN.touch()
         tile, usage, sessions = SCENARIOS[name]
         png = render(name, tile, usage, sessions)

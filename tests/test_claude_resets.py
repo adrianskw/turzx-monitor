@@ -1,11 +1,16 @@
 """Tests for scripts/claude_resets.py: /usr/bin/python3 -m unittest tests/test_claude_resets.py"""
 import hashlib
+import io
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import claude_resets  # noqa: E402
 from claude_resets import claude_grants, decrypt  # noqa: E402
 
 NOW = 2_000_000_000
@@ -49,6 +54,45 @@ class Cookies(unittest.TestCase):
         self.assertEqual(decrypt(new, keys, host, 24), "value-2")
         self.assertIsNone(decrypt(new, keys, "other.ai", 24))
         self.assertIsNone(decrypt(b"v10" + b"x" * 16, keys, host, 24))
+
+
+class Hardening(unittest.TestCase):
+    def test_curl_header_escaping_and_crlf_rejection(self):
+        captured = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["stdin"] = kw["stdin"].decode()
+            return mock.Mock(returncode=0, stdout=b'{"cedar_ember":{}}\n200')
+
+        with mock.patch.object(claude_resets, "run", side_effect=fake_run), \
+                mock.patch.object(claude_resets, "browser_version", return_value="140"):
+            res = claude_resets.get(
+                "https://claude.ai/api/x",
+                {"sessionKey": 'a"b\\c', "lastActiveOrg": "org-1"},
+                "Chrome",
+            )
+        self.assertEqual(res, {"cedar_ember": {}})
+        self.assertIn('header = "Cookie: sessionKey=a\\"b\\\\c; lastActiveOrg=org-1"', captured["stdin"])
+        with self.assertRaises(ValueError):
+            claude_resets.get("https://claude.ai/api/x", {"sessionKey": "ok\nheader = evil"}, "Chrome")
+
+    def test_corrupt_cookie_db_is_skipped_and_bad_org_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            profile = cfg / "google-chrome" / "Default"
+            profile.mkdir(parents=True)
+            db_file = profile / "Cookies"
+            db_file.write_bytes(b"not sqlite")
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(cfg)}):
+                with self.assertRaises(claude_resets.Unavailable):
+                    claude_resets.browser_cookies()
+
+        for bad_org in ("", "../etc", "org\u0661"):
+            with mock.patch.object(claude_resets, "browser_cookies",
+                                   return_value=({"sessionKey": "x", "lastActiveOrg": bad_org}, "Chrome")):
+                with self.assertRaises(ValueError):
+                    claude_resets.fetch()
 
 
 if __name__ == "__main__":

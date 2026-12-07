@@ -10,9 +10,10 @@ Set it in Claude Code's settings.json:
 
     "statusLine": {"type": "command", "command": "/usr/bin/python3 /path/to/scripts/claude_statusline.py"}
 
-Standard library only; it never reads or writes anything else.
+Standard library only. Concurrent status-line invocations share a lock in the same cache directory.
 """
 
+import fcntl
 import json
 import math
 import os
@@ -56,6 +57,34 @@ def window(limits, name):
     return {"used_percentage": used, "resets_at": end}
 
 
+def save_limits(path, reading):
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    if not isinstance(old, dict):
+        old = {}
+    now = time.time()
+    observed_at = finite_number(old.get("observed_at"))
+    for name, current in reading.items():
+        if current is None or current["resets_at"] <= now:
+            previous = window(old, name)
+            if previous is not None and previous["resets_at"] > now:
+                reading[name] = previous
+    if (observed_at is not None and 0 <= now - observed_at < REWRITE_AFTER
+            and all(old.get(k) == v for k, v in reading.items())):
+        return
+    reading["observed_at"] = now
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(reading))
+        os.replace(tmp, path)
+    except OSError:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def main():
     try:
         session = json.load(sys.stdin)
@@ -69,24 +98,14 @@ def main():
         return
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "turzx"
     path = cache / "claude-limits.json"
-    now = time.time()
-    try:
-        old = json.loads(path.read_text())
-        observed_at = finite_number(old.get("observed_at")) if isinstance(old, dict) else None
-        if (observed_at is not None and 0 <= now - observed_at < REWRITE_AFTER
-                and all(old.get(k) == v for k, v in reading.items())):
-            return
-    except (OSError, ValueError):
-        pass
-    reading["observed_at"] = now
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(reading))
-        os.replace(tmp, path)
+        # The cache is shared by all Claude Code sessions. Lock the read/merge/write as one update.
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            save_limits(path, reading)
     except OSError:
-        with suppress(OSError):
-            tmp.unlink()
+        pass
 
 
 if __name__ == "__main__":

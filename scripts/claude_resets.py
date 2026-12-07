@@ -111,16 +111,19 @@ def browser_cookies():
     for _, path, app, product in sorted(stores, reverse=True):
         with tempfile.TemporaryDirectory() as tmp:  # the browser keeps the store locked
             copy = Path(tmp) / "Cookies"
-            shutil.copyfile(path, copy)
-            db = sqlite3.connect(copy)
             try:
-                version = db.execute("select value from meta where key='version'").fetchone()
-                version = int(version[0]) if version else 0
-                rows = db.execute(
-                    "select host_key, name, value, encrypted_value from cookies"
-                    " where host_key = ? or host_key = ?", (DOMAIN, "." + DOMAIN)).fetchall()
-            finally:
-                db.close()
+                shutil.copyfile(path, copy)
+                db = sqlite3.connect(copy)
+                try:
+                    version = db.execute("select value from meta where key='version'").fetchone()
+                    version = int(version[0]) if version else 0
+                    rows = db.execute(
+                        "select host_key, name, value, encrypted_value from cookies"
+                        " where host_key = ? or host_key = ?", (DOMAIN, "." + DOMAIN)).fetchall()
+                finally:
+                    db.close()
+            except (OSError, sqlite3.Error, ValueError):
+                continue
         if not {name for _, name, _, _ in rows} >= set(NEEDED):
             continue
         keys = {b"v10": hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, 16)}
@@ -148,12 +151,18 @@ def browser_version(product):
     return "142"
 
 
+def _escape_curl_header(value):
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError("invalid header value")
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def get(url, jar, product):
     """GET a claude.ai JSON path as the browser would; cookies go to curl on stdin."""
     agent = (f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
              f"{product}/{browser_version(product)}.0.0.0 Safari/537.36")
     cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
-    config = "\n".join(f'header = "{h}"' for h in (
+    config = "\n".join(f'header = "{_escape_curl_header(h)}"' for h in (
         f"Cookie: {cookie}", f"User-Agent: {agent}", "Accept: application/json",
         f"Referer: https://{DOMAIN}/settings/usage", f"Origin: https://{DOMAIN}",
         "anthropic-client-platform: web_claude_ai"))
@@ -170,7 +179,7 @@ def get(url, jar, product):
 def fetch():
     jar, product = browser_cookies()
     org = jar["lastActiveOrg"]
-    if not all(c.isalnum() or c == "-" for c in org):
+    if not org or not all((c.isascii() and c.isalnum()) or c == "-" for c in org):
         raise ValueError("invalid organization")
     data = get(f"https://{DOMAIN}/api/organizations/{org}/usage?cedar_ember=1", jar, product)
     return {"observed_at": time.time(), "grants": claude_grants(data, time.time())}

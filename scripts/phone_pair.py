@@ -20,7 +20,10 @@ def main():
         default=Path(__file__).resolve().parents[1] / ".turzx-phone",
     )
     args = parser.parse_args()
-    address = ipaddress.IPv4Address(args.address)
+    try:
+        address = ipaddress.IPv4Address(args.address)
+    except ValueError:
+        parser.error("use a specific IPv4 address and valid port")
     if address.is_unspecified or address.is_multicast or not 0 < args.port <= 65535:
         parser.error("use a specific IPv4 address and valid port")
 
