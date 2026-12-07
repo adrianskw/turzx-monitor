@@ -27,6 +27,8 @@ import androidx.wear.protolayout.material3.text
 import androidx.wear.protolayout.modifiers.LayoutModifier
 import androidx.wear.protolayout.modifiers.background
 import androidx.wear.protolayout.modifiers.clip
+import java.time.Instant
+import java.time.ZoneId
 import androidx.wear.protolayout.types.LayoutColor
 import androidx.wear.protolayout.types.LayoutString
 import androidx.wear.protolayout.types.layoutString
@@ -186,15 +188,21 @@ private fun dot(color: LayoutColor) =
     spacer(width = dp(BAR_W), height = dp(BAR_W), modifier = LayoutModifier.background(color).clip(BAR_W / 2))
 
 /** "Still 42m · 6 of 9 hrs active" — amber after an hour without moving. */
-private fun MaterialScope.sedentary(day: Day): LayoutElement {
-    val now = LocalTime.now()
-    val first = day.firstHour()
-    val doneHours = WAKING_HOURS.filter { it in first until now.hour }
+internal data class SedentarySummary(val text: String, val warn: Boolean)
+
+internal fun sedentarySummary(
+    day: Day,
+    nowMillis: Long,
+    nowHour: Int,
+    zone: ZoneId = ZoneId.systemDefault(),
+): SedentarySummary {
+    val first = day.firstHour(zone)
+    val doneHours = WAKING_HOURS.filter { it in first until nowHour }
     val active = doneHours.count { day.hourSteps(it) >= ACTIVE_HOUR_STEPS }
     // Without a walk since recording began, the streak is "at least" since then.
     val from = if (day.lastMove > 0) day.lastMove else day.since
     val plus = if (day.lastMove > 0) "" else "+"
-    val stillMin = maxOf(0, ((System.currentTimeMillis() - from) / 60_000).toInt())
+    val stillMin = maxOf(0, ((nowMillis - from) / 60_000).toInt())
     val still = when {
         day.since == 0L -> "Collecting data…"
         day.asleep -> "Asleep"
@@ -203,8 +211,15 @@ private fun MaterialScope.sedentary(day: Day): LayoutElement {
         else -> "Still ${stillMin / 60}h ${stillMin % 60}m$plus"
     }
     val hours = if (doneHours.isEmpty()) "" else "  ·  $active of ${doneHours.size} hrs active"
-    val warn = day.since > 0L && stillMin >= 60 && !day.asleep && now.hour in WAKING_HOURS
-    return text("$still$hours".layoutString, typography = Typography.LABEL_SMALL, color = if (warn) WARN else MUTED)
+    val warn = day.since > 0L && stillMin >= 60 && !day.asleep && nowHour in WAKING_HOURS
+    return SedentarySummary("$still$hours", warn)
+}
+
+/** "Still 42m · 6 of 9 hrs active" — amber after an hour without moving. */
+private fun MaterialScope.sedentary(day: Day): LayoutElement {
+    val now = LocalTime.now()
+    val summary = sedentarySummary(day, System.currentTimeMillis(), now.hour)
+    return text(summary.text.layoutString, typography = Typography.LABEL_SMALL, color = if (summary.warn) WARN else MUTED)
 }
 
 private fun live(value: DynamicString, widest: String) =

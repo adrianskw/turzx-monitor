@@ -61,10 +61,10 @@ is in `src/main/res/raw/watchface.xml`.
   forecast, and a `Transform` + `Animation` inside complication content, each crashed it. If
   the weather goes missing, look in `adb logcat` for a `com.google.wear.watchface.runtime`
   FATAL EXCEPTION.
-- **Waiting expiry:** in the current checkout `AgentComplication` dropped the 60 s linger and
-  watch exact alarm; waiting data carries a bounded `TimeRange` validity window (25 min in
-  push mode, renewed roughly every 15 min) and clears when a fresh reading shows no waiting
-  agent or goes stale. (The 2026-11-30 watch install still runs the older `e79f500` 60 s linger;
-  verifying that Still drops expired `TimeRange` data is part of `docs/PLAN-push.md` step 2.)
+- **Waiting expiry:** `AgentComplication` dropped the old 60 s linger and watch exact alarm;
+  waiting data carries a bounded `TimeRange` validity window (25 min in push mode, renewed
+  roughly every 15 min) and clears when a fresh reading shows no waiting agent or goes stale.
+  (The companion APK on the watch is the 2026-12-04 build; verifying Still's
+  behavior at the 25 min `TimeRange` expiry during Doze is part of `docs/PLAN-push.md` step 2.)
 - `ic_alarm` comes from `design/icons/still_icons.py`; `InlineImage` isn't tinted, so its
   colour is baked in. `preview.png` is a real screenshot.

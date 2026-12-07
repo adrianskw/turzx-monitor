@@ -45,6 +45,7 @@ dependencies {
     implementation(libs.health.services)
 
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.wear.compose.ui.tooling)

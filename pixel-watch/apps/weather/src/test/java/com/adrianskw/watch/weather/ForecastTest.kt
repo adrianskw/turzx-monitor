@@ -61,5 +61,36 @@ class ForecastTest {
         for (code in -1..100) for (day in listOf(true, false)) {
             assertTrue("code $code", icon(code, day) in ICONS)
         }
+        assertEquals("wx_sun", icon(0, isDay = true))
+        assertEquals("wx_moon", icon(0, isDay = false))
+        assertEquals("wx_partly_day", icon(2, isDay = true))
+        assertEquals("wx_partly_night", icon(2, isDay = false))
+    }
+
+    @Test
+    fun nanTemperaturesAndEmptyDailyArraysDoNotCrashParse() {
+        val weird = JSONObject()
+            .put("fetched_at", 1234L)
+            .put("current", JSONObject().put("temperature_2m", -3.6).put("weather_code", 95).put("is_day", 1))
+            .put("hourly", JSONObject()
+                .put("time", JSONArray(listOf(midnight("2026-12-05") + 20 * 3600)))
+                .put("temperature_2m", JSONArray(listOf(JSONObject.NULL)))
+                .put("weather_code", JSONArray(listOf(95)))
+                .put("is_day", JSONArray(listOf(1)))
+                .put("precipitation_probability", JSONArray(listOf(75))))
+            .put("daily", JSONObject()
+                .put("time", JSONArray())
+                .put("weather_code", JSONArray())
+                .put("temperature_2m_max", JSONArray())
+                .put("temperature_2m_min", JSONArray())
+                .put("precipitation_probability_max", JSONArray()))
+            .toString()
+
+        val f = Weather.parse(weird, at("2026-12-05", 18), zone)
+        assertEquals(-4, f.temp)
+        assertEquals(0, f.high)
+        assertEquals(0, f.low)
+        assertEquals(listOf(0), f.hours.map { it.temp })
+        assertEquals("Thunderstorms", label(95))
     }
 }

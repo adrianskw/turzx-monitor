@@ -15,7 +15,7 @@ Watch faces are resource-only APKs in `watchfaces/<name>/`. No Kotlin. The face 
    `show-images` it to the user. Agree on the look before writing XML.
 2. **New face:** `cp -r watchfaces/still watchfaces/<name>`, delete its `build/`, then change
    `namespace` + `applicationId` in `build.gradle.kts` and `app_name` in `strings.xml`.
-3. **Write XML**, then `watch validate watchfaces/<name>`. Fix every error before going on.
+3. **Write XML**, then `watch validate watchfaces/<name>` (and `/usr/bin/python3 -m unittest tests/test_still_watchface.py` from repo root for Still). Fix every error before going on.
 4. **Deploy:** `watch face watchfaces/<name>` (builds, installs, sets it active).
 5. **Check:** `watch shot <name>`, Read the PNG, compare against the mock. Then
    `watch ambient on`, `watch shot <name>-aod`, `watch ambient off`. Show both to the user.

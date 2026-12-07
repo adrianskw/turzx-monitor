@@ -21,13 +21,12 @@ Settings auto-includes it. Gradle path is `:apps:<name>`.
   `androidx.compose.material3`.
 - Tiles: `androidx.wear.tiles` + `androidx.wear.protolayout.material3`
   (`materialScope { primaryLayout(...) }`). Futures via `CallbackToFutureAdapter`.
-- Complication providers: `androidx.wear.watchface:watchface-complications-data-source-ktx`
-  (`SuspendingComplicationDataSourceService`). Add to the version catalog when first needed.
+- Complication providers: `androidx.wear.watchface:watchface-complications-data-source` (`libs.watchface.complications.data.source` is in `gradle/libs.versions.toml`, used by `:android:wear`).
 - Check an API's current signature in the dependency jar or the docs before guessing.
 
 ## Loop
 
-1. `./gradlew :apps:<name>:assembleDebug` until it compiles cleanly.
+1. `./gradlew :apps:<name>:testDebugUnitTest :apps:<name>:assembleDebug` until tests and compilation pass (`./gradlew lint test assembleDebug` for everything).
 2. App: `watch run apps/<name>`. Tile: `watch tile apps/<name> <ServiceClass>`.
 3. `watch shot <name>`, Read it. Drive the UI with the `mobile` MCP (tap/swipe/list
    elements) when the flow needs interaction. Crashes: `watch log -d AndroidRuntime:E '*:S'`.
@@ -37,4 +36,4 @@ Settings auto-includes it. Gradle path is `:apps:<name>`.
 - The system app list on Wear OS 7 can't be replaced. What we control: our own drawer app
   (`apps/launcher`), a Favorites tile, and the order of tiles. Pin apps by editing
   `FAVORITES` in `Favorites.kt`; `watch apps` lists installed package/activity names.
-- Map a hardware button or gesture to the drawer on the watch itself if the settings allow it.
+- Note: `apps/health` and `apps/weather` are the active standalone tiles on the watch; `apps/launcher` stays in the repo as the minimal template reference.

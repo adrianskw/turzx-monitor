@@ -26,13 +26,31 @@ data class LauncherApp(
     val favorite: Boolean,
 )
 
+internal fun <T> orderApps(
+    items: Sequence<T>,
+    favorites: List<String>,
+    hidden: Set<String>,
+    pkg: (T) -> String,
+    key: (T) -> Any,
+    label: (T) -> String,
+): List<T> {
+    val rank = favorites.withIndex().associate { (i, p) -> p to i }
+    return items
+        .filter { pkg(it) !in hidden }
+        .distinctBy(key)
+        .sortedWith(
+            compareBy<T>({ rank[pkg(it)] ?: Int.MAX_VALUE })
+                .thenBy(String.CASE_INSENSITIVE_ORDER, label),
+        )
+        .toList()
+}
+
 fun loadApps(context: Context): List<LauncherApp> {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     val rank = FAVORITES.withIndex().associate { (i, pkg) -> pkg to i }
-    return pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+    val resolved = pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
         .asSequence()
-        .filter { it.activityInfo.packageName !in HIDDEN }
         .map {
             LauncherApp(
                 label = it.loadLabel(pm).toString(),
@@ -41,12 +59,7 @@ fun loadApps(context: Context): List<LauncherApp> {
                 favorite = it.activityInfo.packageName in rank,
             )
         }
-        .distinctBy { it.component }
-        .sortedWith(
-            compareBy<LauncherApp>({ rank[it.component.packageName] ?: Int.MAX_VALUE })
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label },
-        )
-        .toList()
+    return orderApps(resolved, FAVORITES, HIDDEN, { it.component.packageName }, { it.component }, { it.label })
 }
 
 fun Context.launch(component: ComponentName) {

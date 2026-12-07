@@ -32,7 +32,8 @@ Everything goes through `scripts/watch` (on PATH inside the repo via mise; else 
 
 ## Useful raw commands
 
+- **Saved watch safety:** `.watch-serial` refuses to fall back to the phone if the saved watch is offline; `watch connect IP:PORT` updates `.watch-serial` only after verifying the device connected.
 - Set watch face: `adb shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE --es operation set-watchface --es watchFaceId <applicationId>`
-- Tiles: same broadcast with `--es operation add-tile --ecn component <pkg>/<cls>`,
-  `show-tile --ei index N`, `remove-tile --ecn component …`.
+- Tiles: `watch tile apps/<name> <ServiceClass>` (re-adds via `remove-tile`/`add-tile` and swipes to it; `show-tile` isn't supported on Wear OS 7).
+- Watch face checks: `watch validate watchfaces/<name>` (WFF XSD), `watch memory watchfaces/<name>` (memory footprint).
 - Uninstall: `adb uninstall <applicationId>`.

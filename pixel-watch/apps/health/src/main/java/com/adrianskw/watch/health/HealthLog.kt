@@ -54,8 +54,8 @@ data class Day(
         return idx.minOf { hrMin[it] }..idx.maxOf { hrMax[it] }
     }
     /** First hour with recorded data; earlier hours are unknown, not idle. */
-    fun firstHour(): Int =
-        if (since == 0L) 24 else Instant.ofEpochMilli(since).atZone(ZoneId.systemDefault()).hour
+    fun firstHour(zone: ZoneId = ZoneId.systemDefault()): Int =
+        if (since == 0L) 24 else Instant.ofEpochMilli(since).atZone(zone).hour
 
     fun hrRange(): IntRange? {
         val idx = (0 until BUCKETS).filter { hrN[it] > 0 }
@@ -83,14 +83,14 @@ object HealthLog {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("day", encode(day).toString()) }
     }
 
-    private fun encode(d: Day) = JSONObject()
+    internal fun encode(d: Day) = JSONObject()
         .put("date", d.date.toString())
         .put("steps", JSONArray(d.steps.toList())).put("hrMin", JSONArray(d.hrMin.toList()))
         .put("hrMax", JSONArray(d.hrMax.toList())).put("hrSum", JSONArray(d.hrSum.toList()))
         .put("hrN", JSONArray(d.hrN.toList()))
         .put("lastMove", d.lastMove).put("since", d.since).put("asleep", d.asleep)
 
-    private fun decode(o: JSONObject): Day {
+    internal fun decode(o: JSONObject): Day {
         fun ints(key: String) = o.getJSONArray(key).let { a -> IntArray(BUCKETS) { a.optInt(it) } }
         return Day(
             date = LocalDate.parse(o.getString("date")),

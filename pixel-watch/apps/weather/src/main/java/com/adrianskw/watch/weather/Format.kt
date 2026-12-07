@@ -8,17 +8,24 @@ import java.time.ZoneId
 import java.time.format.TextStyle
 import java.util.Locale
 
-/** "7p" / "12a", or "19" on a 24-hour watch. */
-fun Context.hourLabel(t: Instant): String {
-    val hour = t.atZone(ZoneId.systemDefault()).hour
-    if (DateFormat.is24HourFormat(this)) return "%02d".format(hour)
+internal fun formatHour(hour: Int, is24Hour: Boolean): String {
+    if (is24Hour) return "%02d".format(hour)
     val h12 = if (hour % 12 == 0) 12 else hour % 12
     return "$h12${if (hour < 12) "a" else "p"}"
 }
 
-fun dayLabel(date: LocalDate, short: Boolean = true): String = when (date) {
-    LocalDate.now() -> "Today"
-    else -> date.dayOfWeek.getDisplayName(if (short) TextStyle.SHORT else TextStyle.FULL, Locale.getDefault())
+/** "7p" / "12a", or "19" on a 24-hour watch. */
+fun Context.hourLabel(t: Instant): String =
+    formatHour(t.atZone(ZoneId.systemDefault()).hour, DateFormat.is24HourFormat(this))
+
+fun dayLabel(
+    date: LocalDate,
+    short: Boolean = true,
+    today: LocalDate = LocalDate.now(),
+    locale: Locale = Locale.getDefault(),
+): String = when (date) {
+    today -> "Today"
+    else -> date.dayOfWeek.getDisplayName(if (short) TextStyle.SHORT else TextStyle.FULL, locale)
 }
 
 fun deg(t: Int) = "$t°"

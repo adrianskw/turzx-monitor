@@ -3,12 +3,15 @@ package com.adrianskw.watch.health
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+
+internal fun tilePermissionsForSdk(sdkInt: Int): List<String> = listOf(
+    "android.permission.ACTIVITY_RECOGNITION",
+    if (sdkInt >= 36) "android.permission.health.READ_HEART_RATE" else "android.permission.BODY_SENSORS",
+)
 
 /** Steps need activity recognition; heart rate needs READ_HEART_RATE (BODY_SENSORS before API 36). */
-val TILE_PERMISSIONS = listOf(
-    "android.permission.ACTIVITY_RECOGNITION",
-    "android.permission.health.READ_HEART_RATE",
-)
+val TILE_PERMISSIONS = tilePermissionsForSdk(Build.VERSION.SDK_INT)
 
 /** Lets Health Services deliver heart rate while the app is closed. Asked for separately, after the others. */
 const val BACKGROUND_PERMISSION = "android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
