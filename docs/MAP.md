@@ -2,20 +2,22 @@
 
 Concise architecture, routing, and progress-tracking guide for agents. Keep code rules in
 [CLAUDE.md](../CLAUDE.md) / [pixel-watch/CLAUDE.md](../pixel-watch/CLAUDE.md) and design
-rationale in [DESIGN.md](DESIGN.md); keep this file scannable.
+rationale in [DESIGN.md](DESIGN.md); see [docs/README.md](README.md) for the doc index.
 
 ## Doc roles and reading order
 
 | Read | Purpose | Update rule |
 |---|---|---|
+| [README.md](README.md) | Concise index of docs and preview PNGs in `docs/` | Update when adding/removing docs |
 | [STATUS.md](STATUS.md) | What runs on devices now, open work, unchecked items | Rewrite affected lines in place |
-| [MAP.md](MAP.md) | System map, task router, file inventory, audit tracker | Update when adding modules, scripts, or workflows |
+| [MAP.md](MAP.md) | System map, task router, module inventory, audit tracker | Update when adding modules, scripts, or workflows |
 | [CLAUDE.md](../CLAUDE.md) | Rust/Android build, preview, memory, safety rules | Update when toolchain/invariants change (`GEMINI.md` imports it) |
 | [pixel-watch/CLAUDE.md](../pixel-watch/CLAUDE.md) | Watch face, tiles, ADB `watch` helper, Wear gotchas | Update when watch workflow/skills change |
 | [DESIGN.md](DESIGN.md) | Rev C protocol quirks, render pipeline, visual rules | Update when hardware/visual contracts change |
-| [LOG.md](LOG.md) | Short dated history (newest first) | Append one-line entry on completed work |
+| [TESTING.md](TESTING.md) | Suite commands, behavior coverage, and device checks | Update when coverage or test setup changes |
+| [LOG.md](LOG.md) | Short dated history (newest first) | Append entry on completed work |
 | [PLAN-push.md](PLAN-push.md) | Rollout and measurement plan for desktop push | Check off / revise during device validation |
-| [AUDIT.md](AUDIT.md) | 2026-12-02 deep technical audit (issues + improvement roadmap) | Refresh or prune resolved items after major passes |
+| [AUDIT.md](AUDIT.md) | 2026-12-06 technical audit (fixed bugs, open findings, roadmap) | Refresh after major audit or remediation passes |
 
 ## System data flow
 
@@ -30,7 +32,7 @@ turzx Rust daemon (src/app.rs · fixed 4-thread WorkerPool · layouts/*.toml · 
            │
            ▼
         Phone app & home widget (android/app: DesktopData, LiveWidgetRefresh, UsagePanel, UsageWidget)
-           │  Wear Data Layer (/turzx/snapshot, /turzx/refresh)
+           │  Wear Data Layer (/turzx/watch/v1/snapshot, /turzx/watch/v1/refresh)
            ▼
         Watch companion (android/wear: UsageTile, AgentsTile, WaitingComplication, AgentsComplication)
            │  Short-text complication (slot 3)
@@ -49,33 +51,34 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 | Desktop layout / spacing | `layouts/{compact5,default,dense-vertical}.toml` | `python3 scripts/preview.py --show` (live service hot-reloads TOML) |
 | Desktop widget / helper / credits | `src/widgets/<name>.rs`, `src/widgets/mod.rs`, `src/theme.rs`, `src/agentlog.rs`, `scripts/claude_statusline.py`, `scripts/claude_resets.py` | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest discover tests` + `scripts/preview.py` |
 | USB protocol / wake / session follow | `src/driver.rs`, `src/session.rs`, `src/app.rs`, `70-turzx.rules` | `cargo build --release && systemctl --user restart turzx` + `journalctl --user -u turzx` |
-| Desktop feed / push protocol | `src/companion.rs`, `android/common/.../{UsageSnapshot,RefreshCadence,WatchLink}.java`, `android/app/.../{DesktopData,LiveWidgetRefresh,WidgetRefresh}.java` | `cargo test --release`, Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug`, `scripts/device_log.py` |
-| Phone UI / home-screen widget | `android/app/.../{MainActivity,UsagePanel,UsageWidget}.java`, `android/app/src/main/res/`, `android/common/.../ResetCredits.java` | Gradle `:android:common:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug` + `turzx-phone` AVD/device |
-| Watch companion tiles / complications | `android/wear/.../{WatchTileLayout,TurzxTile,AgentComplication,WatchStore,WatchSnapshotListener,WatchText}.java`, `android/common/.../ResetCredits.java` | `scripts/tile_preview.py` (ink ≤ 114 dp), Gradle `:android:wear:assembleDebug :android:wear:lintDebug`, `pixel-watch/scripts/watch install android/wear` |
-| Still watch face | `pixel-watch/watchfaces/still/src/main/res/raw/watchface.xml` | `watch validate watchfaces/still && watch face watchfaces/still && watch shot still` (+ AOD) |
-| Standalone watch apps / tiles | `pixel-watch/apps/{health,weather}/src/main/java/com/adrianskw/watch/...` | `watch install apps/<name>`, `watch tile apps/<name> <Service>`, `watch shot <name>` |
-| Shared weather / alarm icons | `pixel-watch/design/icons/{weather_icons.py,still_icons.py}` | Regenerate `--face` / `--app` assets + face/app screenshot |
+| Desktop feed / push protocol | `src/companion.rs`, `android/common/.../{UsageSnapshot,RefreshCadence,WatchLink}.java`, `android/app/.../{DesktopData,LiveWidgetRefresh,WidgetRefresh}.java` | `cargo test --release`, Gradle `:android:common:testDebugUnitTest :android:app:testDebugUnitTest :android:app:lintDebug`, `scripts/device_log.py` |
+| Phone UI / home-screen widget | `android/app/.../{MainActivity,UsagePanel,UsageWidget}.java`, `android/app/src/main/res/`, `android/common/.../ResetCredits.java` | Gradle `:android:common:testDebugUnitTest :android:app:testDebugUnitTest :android:app:assembleDebug :android:app:lintDebug` + `turzx-phone` AVD/device |
+| Watch companion tiles / complications | `android/wear/.../{WatchTileLayout,TurzxTile,AgentComplication,WatchStore,WatchSnapshotListener,WatchText}.java`, `android/common/.../ResetCredits.java` | `scripts/tile_preview.py` (ink ≤ 114 dp), Gradle `:android:wear:testDebugUnitTest :android:wear:assembleDebug :android:wear:lintDebug`, `pixel-watch/scripts/watch install android/wear` |
+| Still watch face | `pixel-watch/watchfaces/still/src/main/res/raw/watchface.xml` | `/usr/bin/python3 -m unittest tests/test_still_watchface.py`, `watch validate watchfaces/still && watch face watchfaces/still && watch shot still` (+ AOD) |
+| Standalone watch apps / tiles | `pixel-watch/apps/{health,weather,launcher}/src/main/java/com/adrianskw/watch/...` | Gradle `:apps:{health,weather,launcher}:testDebugUnitTest`, `watch install apps/<name>`, `watch tile apps/<name> <Service>`, `watch shot <name>` |
+| Shared weather / alarm icons | `pixel-watch/design/icons/{weather_icons.py,still_icons.py}` | `/usr/bin/python3 -m unittest tests/test_watch_icons.py` + regenerate `--face` / `--app` assets |
 | Timing / push / Doze delays | `scripts/device_log.py [--since 1d] [--grep ...]` | Inspect merged hop latencies & gaps |
-| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest discover tests`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` (about 30 s warm) |
+| Whole-repo check (audits) | — | `cargo clippy --all-targets -- -D warnings && cargo test --release && /usr/bin/python3 -m unittest discover tests -v`, then in `pixel-watch/`: `mise exec -- ./gradlew lint test assembleDebug` |
 
-## Module index (~21.3k LOC across 71 source, script, and test files)
+## Module index (98 files, 27,390 LOC across code, scripts, XML, and tests)
 
-- **Desktop Rust (`src/`, 25 files, ~14.8k LOC):**
-  - Core: `main.rs`, `app.rs` (~1.4k: loop, 4-thread `WorkerPool`, diffing, RSS watchdog), `driver.rs` (rev C USB + 5 s settle), `companion.rs` (~1.0k: HTTPS `/v1/snapshot` & `/v1/wait`, one accept thread with a 3 s read deadline, ≤ 8 waiter threads), `agentlog.rs` (~1.4k: incremental Claude/Codex/Antigravity session & token log), `session.rs` (Hyprland socket + `omarchy-shell`), `theme.rs` (~1.1k), `draw.rs` (~1.1k), `img.rs`, `text.rs`, `sys.rs`, `sun.rs`, `widget.rs`, `util.rs` (`run`: deadline, bounded output, process-group kill), `log.rs`, `sample.rs`.
-  - Widgets (`src/widgets/`): `mod.rs` (11 kinds), `agents.rs` (~1.6k), `ai_usage.rs` (~1.4k), `clock.rs` (~1.1k: `Clock`, `ClockWeather`), `weather.rs` (`Weather`, `Forecast`), `cpu.rs`, `gpu.rs` (NVML `dlopen`), `memory.rs` (`Memory`, `Network`), `burn.rs`.
+- **Desktop Rust (`src/`, 25 files, 17,980 LOC):**
+  - Core (16 modules, all unit-tested): `main.rs`, `app.rs` (loop, 4-thread `WorkerPool`, diffing, RSS watchdog), `driver.rs` (rev C USB + 5 s settle), `companion.rs` (HTTPS `/v1/snapshot` & `/v1/wait`, 3 s read/write deadlines, ≤ 8 waiter threads), `agentlog.rs` (incremental Claude/Codex/Antigravity session & token log), `session.rs` (Hyprland socket + `omarchy-shell`), `theme.rs`, `draw.rs`, `img.rs`, `text.rs`, `sys.rs`, `sun.rs`, `widget.rs`, `util.rs` (`run`: deadline, bounded output, process-group kill), `log.rs`, `sample.rs`.
+  - Widgets (`src/widgets/`, 9 files, all 11 kinds tested): `mod.rs`, `agents.rs`, `ai_usage.rs`, `clock.rs` (`Clock`, `ClockWeather`), `weather.rs` (`Weather`, `Forecast`), `cpu.rs`, `gpu.rs` (NVML `dlopen`), `memory.rs` (`Memory`, `Network`), `burn.rs`.
   - Config & assets: `layouts/` (`compact5` active, `default`, `dense-vertical`), `assets/` (embedded PNGs), `contrib/turzx.service`, `70-turzx.rules`.
-- **Android companion (`android/`, 25 Java files, ~4.0k LOC + 3 JVM test files; built in `pixel-watch/` as `:android:{common,app,wear}`):**
-  - `android/common` (5 files, 549 LOC): `UsageSnapshot`, `ResetCredits`, `RefreshCadence`, `EventLog`, `WatchLink`, shared `res/` (`dev.turzx.usage.common.R`). JVM tests in `src/test` (JUnit 4 + `org.json`, since Android's is a stub off the device): `UsageSnapshotTest` (feed-shaped fixture; also the phone's watch-push change checks), `RefreshCadenceTest` (also the push timing, clock set back), `ResetCreditsTest`.
-  - `android/app` (8 files, ~2.1k LOC): `DesktopData` (TLS pin/session reuse, backoff, cache, watch sync), `LiveWidgetRefresh` (FGS `/v1/wait` loop & exact-alarm poll fallback), `UsagePanel`, `MainActivity`, `WidgetRefresh` (JobScheduler), `UsageWidget`, `WatchSync`, `WatchRequests`.
-  - `android/wear` (12 files, ~1.3k LOC): `WatchTileLayout` (shared Usage/Agents grid), `TurzxTile` (`UsageTile`, `AgentsTile`), `AgentComplication` (`AgentsComplication`, `WaitingComplication`), `WatchStore`, `WatchSnapshotListener`, `WatchText`, `RefreshReceiver`, `WatchActivity` (disabled in manifest).
-- **Pixel Watch standalone (`pixel-watch/`, 12 Kotlin files, ~1.3k LOC + WFF XML):**
+- **Android companion (`android/`, 36 Java files main+test, 5,135 LOC; built in `pixel-watch/` as `:android:{common,app,wear}`):**
+  - `android/common` (10 files, 1,135 LOC): `UsageSnapshot`, `ResetCredits`, `RefreshCadence`, `EventLog`, `WatchLink`, shared `res/` (`dev.turzx.usage.common.R`); 30 JVM tests across 5 suites.
+  - `android/app` (10 files, 2,355 LOC): `DesktopData`, `LiveWidgetRefresh`, `UsagePanel`, `MainActivity`, `WidgetRefresh`, `UsageWidget`, `WatchSync`, `WatchRequests`; 4 JVM tests (`DesktopDataTest`, `UsagePanelLayoutTest`).
+  - `android/wear` (16 files, 1,645 LOC): `WatchTileLayout`, `TurzxTile` (`UsageTile`, `AgentsTile`), `AgentComplication` (`AgentsComplication`, `WaitingComplication`), `WatchStore`, `WatchSnapshotListener`, `WatchText`, `RefreshReceiver`, `WatchActivity` (disabled in manifest); 8 JVM tests across 4 suites.
+- **Pixel Watch standalone (`pixel-watch/`, 17 Kotlin files main+test 1,734 LOC + 349 LOC WFF XML + 4 scripts/icon files 311 LOC):**
   - `watchfaces/still/` (only active face, WFF v4, 450×450 canvas; see [still/README.md](../pixel-watch/watchfaces/still/README.md)).
-  - `apps/health/` (5 files, 541 LOC: `HealthTileService`, `Recorder`, `HealthLog`, `MainActivity`, `Permissions`; JVM test `HealthLogTest`: local-clock buckets on DST days, the 40-step moving rule).
-  - `apps/weather/` (4 files, 559 LOC: `Forecast`, `WeatherTileService`, `MainActivity`, `Format`; JVM test `ForecastTest`: past hours/days drop off, stale-forecast high/low, every weather code has an icon).
-  - `apps/launcher/` (3 files, 215 LOC: `Favorites`, `FavoritesTileService`, `MainActivity` — installed, unused).
-  - Build & helpers: `settings.gradle.kts` (auto-discovers `watchfaces/*`, `apps/*`, `../android`), `gradle/libs.versions.toml`, `scripts/watch`, `scripts/bootstrap.sh`, `design/icons/`, `.claude/skills/{watch,watchface,wear-app}`.
-- **Scripts & tests (`scripts/`, `tests/`, 6 Python files, 870 LOC):**
-  - `scripts/preview.py`, `scripts/tile_preview.py`, `scripts/device_log.py`, `scripts/phone_pair.py`, `scripts/claude_statusline.py`, `scripts/claude_resets.py`, `tests/test_claude_resets.py`.
+  - `apps/health/` (`HealthTileService`, `Recorder`, `HealthLog`, `MainActivity`, `Permissions`; 8 JVM tests across `HealthLogTest`, `HealthTileFormatTest`).
+  - `apps/weather/` (`Forecast`, `WeatherTileService`, `MainActivity`, `Format`; 7 JVM tests across `ForecastTest`, `FormatTest`).
+  - `apps/launcher/` (`Favorites`, `FavoritesTileService`, `MainActivity` — installed, unused; 2 JVM tests in `FavoritesTest`).
+  - Build & helpers: `settings.gradle.kts`, `gradle/libs.versions.toml`, `scripts/watch`, `scripts/bootstrap.sh`, `design/icons/`, `.claude/skills/{watch,watchface,wear-app}`.
+- **Scripts & tests (`scripts/` 6 files 1,098 LOC; `tests/` 9 files 783 LOC):**
+  - `scripts/preview.py`, `scripts/tile_preview.py`, `scripts/device_log.py`, `scripts/phone_pair.py`, `scripts/claude_statusline.py`, `scripts/claude_resets.py`.
+  - `tests/`: 9 test modules (35 tests) covering all 6 scripts plus `pixel-watch/scripts/watch`, `design/icons/`, and `watchfaces/still/`. See [TESTING.md](TESTING.md).
 
 ## Key invariants and gotchas
 
@@ -88,13 +91,9 @@ Cross-device event trace: desktop $XDG_STATE_HOME/turzx/events.log + phone/watch
 
 ## Audit and iterative improvement tracker
 
-- **Immediate device verification ([STATUS.md](STATUS.md), [PLAN-push.md](PLAN-push.md)):** install the updated phone/watch companion, Still, Health, and Weather APKs (including the 2026-12-04 audit fixes built in the checkout) onto the real phone & watch; run Doze + 24-hour comparison; verify Health `lastMove` after a walk; bump `versionCode`/`versionName` when cutting a release.
-- **Product backlog ([STATUS.md](STATUS.md)):** align Still vs Weather tile source (`apps/weather` complication), full-day `HealthRecorder` audit + detail screen, optional phone-timer relay and Health Connect bridge.
-- **Last audit ([AUDIT.md](AUDIT.md), verified 2026-12-04):** clippy 0 warnings, 41 Rust + 4 Python + 17 JVM tests pass, and `./gradlew lint test assembleDebug` passes cleanly (0 lint errors). Fixed all 13 P0 findings (Antigravity plan-execute `4 Neon Orchestrator` -> `4 Hydrogen` mislabeling & `open_agy()` DB locks, Health `lastMove` & midnight bucket-0 spillover, phone `receipt` WakeLock / `cancelActiveWait` / polling backoff / settings switches / pairing dialog, Watch `RefreshReceiver`/`WatchStore`/`TurzxTile`/`AgentComplication`, Watch Weather off-main-thread HTTP / `CancellationSignal` / stale fallback, Still `slot_alarm="EMPTY"`, desktop `WorkerPool` join & driver guards, GPU `Device` enum & `OnceLock` NVML, `ClockWeather` `weather_interval` & `Drop` guard, widget bounds, `codex_delta` & `scan_agy` mtime retry, `70-turzx.rules` `0525:a4a7`, `watch memory` `grep -zoP`). Remaining accepted lint warnings: `OldTargetApi` (`:android:app`), `NotShrinkingResources` (`apps/{health,weather,launcher}`), and `WearRecents` (`apps/health`, `apps/launcher`).
-- **Code & repo hygiene (small → medium):**
-  - *Deprecated Wear tile APIs*: `Image.Builder()` / `setResourceId(String)` (protolayout 1.4 prefers inline `ImageResource`s) in `WatchTileLayout`, and `TileService.onTileEnterEvent` (tiles 1.6: `onRecentInteractionEventsAsync`) in `TurzxTile`. Migrate with `tile_preview.py` renders, then a watch check; the tile-entry refresh timing must survive.
-  - *Phone target SDK*: `android/app` targets an older SDK than `compileSdk` 37 (lint `OldTargetApi`); raising it needs a pass over the new platform behaviours on the phone.
-  - *Feed residue*: a client that reconnects nonstop can still delay each phone request by up to the 3 s deadline (the accept thread serves one handshake at a time). Fine on a private address; a small handshake pool would remove it.
-  - *Retire or fix dormant watch code*: `android/wear/.../WatchActivity.java` (264 LOC, disabled due to black-tile bug) and `pixel-watch/apps/launcher` (215 LOC, unused).
-  - *Large Rust modules*: `widgets/agents.rs` (1.6k), `widgets/ai_usage.rs` (1.4k), `agentlog.rs` (1.4k), and `app.rs` (1.4k) make up ~40% of `src/` — extract focused helpers rather than growing them further.
-  - *Local cleanup*: `pixel-watch/shots/` (gitignored, 51 PNGs) holds old preview/face shots ready to prune anytime; external `pixel-watch` symlink/backup and retired faces on the watch are tracked in [STATUS.md](STATUS.md).
+- **Last audit ([AUDIT.md](AUDIT.md), verified 2026-12-06):** clippy 0 warnings, **119** Rust + **35** Python + **56** JVM tests (**210** total, 0 fail), and `./gradlew lint test assembleDebug` passes with 0 lint errors. Closed P0/P1 findings from the full-repo pass (byte-249 partial update delimiter, FreeType negative-pitch blit, `companion` 3 s write timeout, `theme` reload resets & digit cap, `img`/`draw`/`util`/`widget`/`app`/`cpu`/`memory`/`network`/`ai_usage`/`agents` guards, `claude_resets` curl quoting & DB resilience, `device_log` sentinel/XDG fixes, `preview` atomic replace, `tile_preview` online/`pm path`/`--stop`, `pixel-watch/scripts/watch` `a()` + offline `.watch-serial` + `connect` + `gradle_path`, `still_icons` `main()` guard, `EventLog` rotation delete, `DesktopData` JDK Base64, `UsagePanel` div-by-zero guard, `Health` API 33–35 `BODY_SENSORS` permission) and expanded automated tests across all modules.
+- **Immediate device verification ([STATUS.md](STATUS.md), [PLAN-push.md](PLAN-push.md)):** install the updated phone APK (including 2026-12-06 red-`99%` + audit fixes) onto the S26 Ultra; run Doze + 24-hour comparison; verify Still alarm/agent overlap & waiting `TimeRange` expiry; verify Health `lastMove` after a walk.
+- **Open architectural & product items (see [AUDIT.md](AUDIT.md#3-open--architectural-findings-unchanged-in-this-pass)):**
+  - *Wear/Android deprecation & Doze:* `LiveWidgetRefresh` `AlarmManager` Doze backoff + `STORE_LOCK` decoupling; `WatchTileLayout` inline `ImageResource` (`protolayout 1.4`) & `TurzxTile` `onRecentInteractionEventsAsync` (`tiles 1.6`); phone `targetSdk = 37` pass; delete vs fix dormant `WatchActivity` and `apps/launcher`.
+  - *Desktop cleanup:* `ClockWeather` `WorkerPool` fetch, parallel `ai_usage` polling & live cached countdowns, `agentlog.rs` read cap & modularization, `compact5.toml` inert option cleanup.
+  - *Pixel Watch apps/face:* Unified `apps/weather` complication for Still (`68°` vs `62°`), non-blocking `WeatherTileService`, `Health` HR accuracy filtering & compose detail screen.

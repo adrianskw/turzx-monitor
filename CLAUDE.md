@@ -9,6 +9,7 @@ right-alignment, exact-width bars). When you finish something, rewrite the affec
 Add new automated tests for every bug fix and new feature. Regression tests should reproduce
 the bug and pass with the fix. Feature tests should exercise the new behavior through its
 normal entry point. Run the relevant suite before handing off the change.
+See [docs/TESTING.md](docs/TESTING.md) for the coverage map and test commands.
 
 ## Desktop dashboard (`src/`, Rust)
 

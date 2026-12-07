@@ -100,5 +100,7 @@ callback cannot move the recorded baseline backward. Device receipt is measured 
 
 The checkout audit resolved the two handoff items concerning persistent waiting refresh and
 latency matching across restarts. It also addressed overlapping snapshot responses,
-cancellation across wait-loop restarts, and watch refresh replies when the scheduler rejects a
-job. Antigravity title parsing and CLI process-exit handling were checked separately.
+cancellation across wait-loop restarts, watch refresh replies when the scheduler rejects a
+job, and device-independent unit tests for `DesktopData.parse`, `WatchStore`, `AgentComplication`,
+and `EventLog` rotation (`device_log.py` `-1` `fetch_age_ms` filtering). Antigravity title
+parsing and CLI process-exit handling were checked separately.

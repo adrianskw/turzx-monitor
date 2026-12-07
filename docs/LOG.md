@@ -5,21 +5,59 @@ something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the f
 
 ## 2026-12-06
 
-- Added regression tests for compact reset spacing, Codex refresh failures and reply framing,
-  Antigravity liveness, worker shutdown, Claude cache recovery, and phone/watch usage
-  updates. Fake ADB tests caught three issues. The watch helper now reconnects offline
-  entries and accepts the saved IP endpoint, and the preview script refuses an emulator
-  owned by a different AVD. Verified 53 Rust, 14 Python, and 29 JVM tests, plus Clippy
-  and the desktop and Android debug builds.
+- Saved resets now survive one failed poll without blinking: a reading lasts 11 minutes (two
+  five-minute polls plus the slowest fetch) instead of 10, which the next poll could overrun.
+  Commented the Codex saved-reset reconciliation in
+  `resets()`. Merged the overlapping test entries below.
 
-- Tests for the recent fixes: Claude Code status-line script (`tests/test_claude_statusline.py`),
-  RAPL counter wrap (`cpu.rs`, math moved to `energy_used`), the clock's tick never becoming the
-  weather poll (`clock.rs`), bad widget options rejected at load (`app.rs` fixtures), the phone's
-  watch-push rules (moved into `RefreshCadence.republishDue` and `UsageSnapshot.agentsDiffer`/
-  `usageDiffers`), and first JVM tests in `apps/health` (DST buckets, moving rule; bucket math
-  moved to `bucketOf`/`Day.addSteps`) and `apps/weather` (`parse` takes a clock; stale-forecast
-  high/low, icon coverage). Dropped `saved_reset_expiry_updates_between_fetches`, which the Claude
-  and Codex reset tests already cover. Python tests now run with `unittest discover tests`.
+- Reviewed the audit pass below. Kept its partial-update framing (zeros counted after the
+  `EF 69` terminator): with it live since 16:59 the screen has dropped no partial updates,
+  against 700–1,150 a day before. Removed `WatchText.formatReset`/`formatElapsed` and
+  `WatchTileLayout.maxCornerRadiusDp`, copies used only by their own tests, and those tests
+  (210 tests now: 119 Rust, 35 Python, 56 JVM).
+
+- Full-repo audit, P0/P1 hardening, test expansion, and documentation refresh ([AUDIT.md](AUDIT.md),
+  [docs/README.md](README.md)). Fixed byte-249 partial-frame delimiter framing (`driver.rs`),
+  negative-pitch FreeType blits (`text.rs`), theme reload reset & 15-digit cap (`theme.rs`),
+  companion write timeout (`companion.rs`), virtual-interface filtering & `parse_duration` ms /
+  widget bounds (`ai_usage.rs`, `cpu.rs`, `memory.rs`, `agents.rs`), curl header escaping & DB error
+  handling (`claude_resets.py`), `-1` sentinel filtering (`device_log.py`), atomic `preview.py`
+  writes, `tile_preview.py` online/`pm path`/`--stop` checks, `pixel-watch/scripts/watch` `a()` &
+  offline `.watch-serial` safety, `still_icons.py` `main()` guard, `EventLog` rotation cleanup,
+  `DesktopData` standard-JVM Base64, `UsagePanel` zero-divisor guards, and `Health` API 33–35
+  `BODY_SENSORS` permission handling. Added/expanded tests across all 16 Rust core modules, all
+  11 widget kinds, 9 Python suites, and all 6 Gradle modules (**213** total: **119** Rust,
+  **35** Python, **59** JVM).
+
+- Matched desktop quota labels on the phone app, home-screen widget, and watch Usage
+  tile. Exhausted quotas display red `99%`. A shared regression test checks that a
+  transition from 99% to 100% changes the color and publishes an update to the watch.
+
+- Spaced the desktop's saved-reset ticks 4 px apart. The compact layout regression
+  checks three ticks beside a `59m` expiry and a two-digit weekly percentage.
+
+- Desktop quota labels keep the two-digit `99%` cap and turn red at exhaustion.
+  Tests cover the 100% boundary for each provider and check the rendered colors
+  across desktop layouts.
+
+- Fixed Claude's 5h bar dropping to 0% when a status-line callback reports only the
+  weekly window. Cache writes merge partial readings under a lock and keep each window
+  until its reset time or a fresh reading. Added tests for partial callbacks, expiry,
+  and a genuine 0% reading.
+
+- Audited the automated suites and documented coverage in [TESTING.md](TESTING.md).
+  Combined subprocess reply cases, removed duplicate layout validation fixtures and a
+  sample-only Android assertion, and added checks for JSONL rotation, the Codex handshake,
+  long-poll release, phone snapshot ordering, merged event logs, and Health heart-rate ranges.
+
+- First round of tests for the recent fixes: Claude status-line script, RAPL counter wrap
+  (`energy_used`), the clock's tick never becoming the weather poll, bad widget options, worker
+  shutdown, Codex refresh failures and reply framing, Antigravity liveness, compact reset spacing,
+  the phone's watch-push rules (`RefreshCadence.republishDue`, `UsageSnapshot.agentsDiffer`/
+  `usageDiffers`), and the first JVM tests in `apps/health` (DST buckets, moving rule) and
+  `apps/weather` (stale-forecast high/low, icon coverage). Fake-ADB tests caught three helper
+  bugs: `watch connect` now reconnects offline entries and accepts a saved IP endpoint, and
+  `tile_preview` refuses an emulator running another AVD.
 - Claude's 5h showed a dash (phone, watch) or "n/a" (desktop) whenever no 5-hour window was
   running: Claude Code sends `five_hour: null` until the first message after a reset, and the
   2026-12-04 cleanup had turned a missing window into "unavailable". It reads as not started
