@@ -14,7 +14,7 @@ something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the f
   `EF 69` terminator): with it live since 16:59 the screen has dropped no partial updates,
   against 700–1,150 a day before. Removed `WatchText.formatReset`/`formatElapsed` and
   `WatchTileLayout.maxCornerRadiusDp`, copies used only by their own tests, and those tests
-  (210 tests now: 119 Rust, 35 Python, 56 JVM).
+  (210 tests now: 119 Rust, 35 Python, 56 JVM). Installed on the desktop, phone and watch.
 
 - Full-repo audit, P0/P1 hardening, test expansion, and documentation refresh ([AUDIT.md](AUDIT.md),
   [docs/README.md](README.md)). Fixed byte-249 partial-frame delimiter framing (`driver.rs`),

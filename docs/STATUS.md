@@ -32,7 +32,8 @@ The desktop build restarted at 11:29 a.m. PST on 2026-12-06, with red quota
 labels for exhausted windows and 4 px between saved-reset ticks.
 
 The phone APK includes red `99%` labels in the app and widget, both verified with
-emulator data. Installation on the S26 Ultra is pending its ADB connection.
+emulator data. Installed on the S26 Ultra, and the watch companion on the watch, at 7:15 p.m.
+PST on 2026-12-06 (no crashes); the desktop service restarted with the same commit (`ed74580`).
 
 ## Open, most useful first
 
