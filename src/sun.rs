@@ -68,3 +68,39 @@ pub fn events(lat: f64, lon: f64, start: f64, end: f64) -> Vec<(f64, bool)> {
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn elevation_and_events_match_known_equinox_sunrise_sunset() {
+        let noon = Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap().timestamp() as f64;
+        let midnight = Utc.with_ymd_and_hms(2026, 3, 20, 0, 0, 0).unwrap().timestamp() as f64;
+        assert!(elevation(0.0, 0.0, noon) > 85.0);
+        assert!(elevation(0.0, 0.0, midnight) < -85.0);
+
+        let day_start = Utc.with_ymd_and_hms(2026, 3, 20, 0, 0, 0).unwrap().timestamp() as f64;
+        let day_end = day_start + 86400.0;
+        let evs = events(0.0, 0.0, day_start, day_end);
+        assert_eq!(evs.len(), 2);
+        assert!(evs[0].1);
+        assert!(!evs[1].1);
+        let rise_hour = (evs[0].0 - day_start) / 3600.0;
+        let set_hour = (evs[1].0 - day_start) / 3600.0;
+        assert!((rise_hour - 6.0).abs() < 0.3, "rise_hour={rise_hour}");
+        assert!((set_hour - 18.0).abs() < 0.3, "set_hour={set_hour}");
+    }
+
+    #[test]
+    fn level_interpolates_civil_twilight_and_clamps_day_and_night() {
+        let day_start = Utc.with_ymd_and_hms(2026, 3, 20, 0, 0, 0).unwrap().timestamp() as f64;
+        let sunrise = events(0.0, 0.0, day_start, day_start + 86400.0)[0].0;
+        assert_eq!(level(0.0, 0.0, day_start + 12.0 * 3600.0, 80, 10), 80);
+        assert_eq!(level(0.0, 0.0, day_start, 80, 10), 10);
+        let mid = level(0.0, 0.0, sunrise, 80, 10);
+        assert!(mid > 10 && mid < 80, "mid={mid}");
+        assert_eq!(level(0.0, 0.0, sunrise, 50, 50), 50);
+    }
+}

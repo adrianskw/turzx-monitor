@@ -188,25 +188,18 @@ fn hex(c: &toml::Value) -> Result<Rgb, String> {
     Ok(out)
 }
 
-/// Adopt the palette of an Omarchy theme, e.g. "tokyo-night" or "current". `lift` (kept
-/// for later reloads) brightens MUTED toward TEXT: the theme's dark foreground is dimmer
-/// on the panel than on a monitor.
-pub fn load(name: &str, lift: Option<f64>) -> Result<(), String> {
+fn load_from_str(text: &str, lift: Option<f64>) -> Result<Theme, String> {
     if let Some(lift) = lift
-        && !(0.0..=1.0).contains(&lift) {
-            return Err("muted_lift must be between 0 and 1".into());
-        }
-    let path = theme_path(name)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let colors: toml::Table = text
-        .parse()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    // parse every role before publishing any colors, so a broken edit leaves the
-    // previous palette intact while the theme file is being rewritten
-    let mut t = current();
-    if let Some(lift) = lift {
-        t.muted_lift = lift;
+        && !(0.0..=1.0).contains(&lift)
+    {
+        return Err("muted_lift must be between 0 and 1".into());
     }
+    let colors: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let cur = current();
+    let mut t = DEFAULT.clone();
+    t.pad = cur.pad;
+    t.margin = cur.margin;
+    t.muted_lift = lift.unwrap_or(cur.muted_lift);
     let mut muted = None;
     let roles: [(&str, &mut Rgb); 12] = [
         ("darker_background", &mut t.bg),
@@ -235,9 +228,26 @@ pub fn load(name: &str, lift: Option<f64>) -> Result<(), String> {
     for (slot, c) in parsed {
         *slot = c;
     }
-    if t.muted_lift != 0.0 && muted.is_some() {
+    if t.muted_lift != 0.0 && (muted.is_some() || t.muted_lift != DEFAULT.muted_lift) {
         t.muted = blend(t.muted, t.text, t.muted_lift);
     }
+    Ok(t)
+}
+
+/// Adopt the palette of an Omarchy theme, e.g. "tokyo-night" or "current". `lift` (kept
+/// for later reloads) brightens MUTED toward TEXT: the theme's dark foreground is dimmer
+/// on the panel than on a monitor.
+pub fn load(name: &str, lift: Option<f64>) -> Result<(), String> {
+    if let Some(lift) = lift
+        && !(0.0..=1.0).contains(&lift)
+    {
+        return Err("muted_lift must be between 0 and 1".into());
+    }
+    let path = theme_path(name)?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // parse every role before publishing any colors, so a broken edit leaves the
+    // previous palette intact while the theme file is being rewritten
+    let t = load_from_str(&text, lift).map_err(|e| format!("{}: {e}", path.display()))?;
     *THEME.write().unwrap_or_else(|e| e.into_inner()) = t;
     Ok(())
 }
@@ -284,7 +294,7 @@ fn fonts() -> &'static Mutex<Fonts> {
 }
 
 /// Font file for a family and style via fontconfig; error if it would fall back to another.
-fn fc_file(family: &str, style: &str) -> Result<String, String> {
+pub(crate) fn fc_file(family: &str, style: &str) -> Result<String, String> {
     let out = std::process::Command::new("fc-match")
         .args([
             "-f",
@@ -448,6 +458,7 @@ pub fn blend(a: Rgb, b: Rgb, k: f64) -> Rgb {
 
 /// A value capped to a digit budget and space-padded, so neighbours never shift.
 pub fn capped(v: f64, digits: u32) -> String {
+    let digits = digits.min(15);
     let top = 10f64.powi(digits as i32) - 1.0;
     let n = pyround(v).min(top).max(0.0) as i64;
     format!("{n:>width$}", width = digits as usize)
@@ -516,6 +527,11 @@ pub fn human_bytes(n: f64, suffix: &str, min_unit: &str) -> String {
 
 /// Compact age: '45s', '12m', '3h', '2d'.
 pub fn duration_text(seconds: f64) -> String {
+    let seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
     for (unit, size) in [("d", 86400.0), ("h", 3600.0), ("m", 60.0)] {
         if seconds >= size {
             return format!("{}{unit}", (seconds / size).floor() as i64);
@@ -684,6 +700,15 @@ pub struct D<'a> {
 }
 
 impl D<'_> {
+    #[cfg(test)]
+    pub(crate) fn on(im: &mut Image, frameless: bool) -> D<'_> {
+        D {
+            im,
+            t: current(),
+            frameless,
+        }
+    }
+
     /// A theme color by role name; layouts are validated, so an unknown one is a bug.
     pub fn role(&self, name: &str) -> Rgb {
         self.t.role(name).unwrap_or_else(|e| panic!("{e}"))
@@ -1105,5 +1130,94 @@ impl D<'_> {
     pub fn stale_mark(&mut self, x: f64, y: f64, size: f64) {
         let c = self.t.yellow;
         self.text(x, y, STALE, &regular(size), c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_and_unit_formatters_preserve_digit_caps_and_unit_promotions() {
+        assert_eq!(capped(99.6, 2), "99");
+        assert_eq!(capped(-4.0, 2), " 0");
+        assert_eq!(capped(1e30, 50), "999999999999999");
+        assert_eq!(pct_text(100.0), "99%");
+        assert_eq!(human_count(999.4), "999");
+        assert_eq!(human_count(999.6), "1.0K");
+        assert_eq!(human_count(999_600.0), "1.0M");
+        assert_eq!(human_bytes(0.0, "/s", "K"), "0.0K/s");
+        assert_eq!(human_bytes(1536.0, "", "B"), "1.5K");
+        assert_eq!(duration_text(-5.0), "0s");
+        assert_eq!(duration_text(45.0), "45s");
+        assert_eq!(duration_text(3600.0), "1h");
+        assert_eq!(duration_text(172_800.0), "2d");
+        assert!(!is_glyph("ab"));
+        assert!(is_glyph("\u{F015}"));
+    }
+
+    #[test]
+    fn rolling_and_spread_layout_math() {
+        let mut r = Rolling::new(2);
+        assert_eq!(r.current(), 0.0);
+        assert_eq!(r.add(10.0), 10.0);
+        assert_eq!(r.add(20.0), 15.0);
+        assert_eq!(r.add(30.0), 25.0);
+
+        assert!(spread(0.0, 100.0, &[], None, 0.5, None).is_empty());
+        let rows = spread(0.0, 100.0, &[vec![10.0, 10.0], vec![10.0]], None, 0.5, None);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0][0] < rows[0][1] && rows[0][1] < rows[1][0]);
+        let tight = spread(0.0, 20.0, &[vec![15.0], vec![15.0]], None, 0.5, None);
+        assert_eq!(tight[0][0], 0);
+        assert_eq!(tight[1][0], 15);
+    }
+
+    #[test]
+    fn theme_loader_applies_muted_lift_and_resets_omitted_keys_to_defaults() {
+        let _g = TEST_FONT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = current();
+        let full = load_from_str(
+            r##"
+            accent = "#010203"
+            dark_foreground = "#202020"
+            bright_foreground = "#E0E0E0"
+            "##,
+            Some(0.5),
+        )
+        .unwrap();
+        assert_eq!(full.accent, [1, 2, 3]);
+        assert_eq!(full.muted, blend([0x20, 0x20, 0x20], [0xE0, 0xE0, 0xE0], 0.5));
+        *THEME.write().unwrap_or_else(|e| e.into_inner()) = full;
+
+        let reset = load_from_str(r##"green = "#112233""##, Some(0.0)).unwrap();
+        assert_eq!(reset.accent, DEFAULT.accent);
+        assert_eq!(reset.green, [0x11, 0x22, 0x33]);
+        assert!(load_from_str(r##"accent = "nothex""##, None).is_err());
+        assert!(load_from_str("", Some(1.5)).is_err());
+
+        *THEME.write().unwrap_or_else(|e| e.into_inner()) = saved;
+    }
+
+    #[test]
+    fn drawing_primitives_bar_vbar_sparkline_ring_and_time_right() {
+        let _g = TEST_FONT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut im = Image::rgb(260, 120, [0, 0, 0]);
+        let mut d = D::on(&mut im, false);
+        d.bar(10.0, 10.0, 100.0, 10.0, 0.0, None, 1.0);
+        d.bar(10.0, 26.0, 100.0, 10.0, 1.0, None, 1.0);
+        d.bar(10.0, 42.0, 100.0, 10.0, 100.0, None, 1.0);
+        let (accent, green) = (d.t.accent, d.t.green);
+        d.vbar(120.0, 10.0, 10.0, 50.0, 50.0, accent, 1.0);
+        d.sparkline(10.0, 60.0, 100.0, 30.0, &[10.0, 50.0, 25.0, 80.0], 100.0, Some(accent), true);
+        d.ring(150.0, 30.0, 12.0, 3.0, Some(75.0), green);
+        let f = regular(24.0);
+        let fill = d.t.text;
+        d.time_right(250.0, 70.0, "10:08", &f, fill);
+        d.time_right(250.0, 95.0, "9:08", &f, fill);
+        // 1% fill at x=10 must differ from 0% track at x=10 (exact narrow fill rendered)
+        let row0 = &im.data[im.idx(10, 15)..im.idx(10, 15) + 3];
+        let row1 = &im.data[im.idx(10, 31)..im.idx(10, 31) + 3];
+        assert_ne!(row0, row1);
     }
 }

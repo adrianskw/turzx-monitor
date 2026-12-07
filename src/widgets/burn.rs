@@ -107,3 +107,39 @@ impl Widget for Burn {
         d.text(right - num_w - 32.0, y + 2.0, SIGMA, &icon_f, t.magenta);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::img::Image;
+
+    fn opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn burn_validates_rate_minutes_and_renders_with_and_without_cache_ring() {
+        for bad in [
+            "rate_minutes = 0",
+            "rate_minutes = -1",
+            "rate_minutes = 1441",
+            "rate_minutes = nan",
+            "rate_minutes = true",
+        ] {
+            assert!(Burn::new(opts(bad)).is_err(), "{bad}");
+        }
+        assert!(Burn::new(opts("rate_minutes = 1440")).is_ok());
+
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        let plain = Burn::new(opts("cache_ring = false")).unwrap();
+        let ringed = Burn::new(opts("cache_ring = true")).unwrap();
+        plain.sample();
+        ringed.sample();
+
+        let mut im_plain = Image::rgb(300, 60, [0, 0, 0]);
+        let mut im_ringed = Image::rgb(300, 60, [0, 0, 0]);
+        plain.draw(&mut D::on(&mut im_plain, false), 300, 60);
+        ringed.draw(&mut D::on(&mut im_ringed, false), 300, 60);
+        assert!(im_plain.diff_bbox(&im_ringed).is_some());
+    }
+}

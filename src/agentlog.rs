@@ -1824,6 +1824,44 @@ mod tests {
     }
 
     #[test]
+    fn session_log_tailing_commits_complete_records_and_replaces_rotated_totals() {
+        let path = test_db_path("tail").with_extension("jsonl");
+        let replacement = path.with_extension("new");
+        let log = TokenLog::new();
+        let mut inner = log.inner.lock().unwrap();
+        let index = inner.session("claude", &path);
+        let midnight = now() - 3600.0;
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let entry = |input| {
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": timestamp,
+                "message": {"usage": {"input_tokens": input, "output_tokens": 5}},
+            })
+        };
+        let first = entry(10);
+        let second = entry(20);
+        std::fs::write(&path, format!("{first}\n{second}")).unwrap();
+        assert!(inner.read_new(index, midnight));
+        assert_eq!((inner.sessions[index].today, inner.events.len()), (15, 1));
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write;
+        writeln!(file, "\ninvalid json\n{}", entry(30)).unwrap();
+        drop(file);
+        assert!(inner.read_new(index, midnight));
+        assert_eq!((inner.sessions[index].today, inner.events.len()), (75, 3));
+        assert!(inner.read_new(index, midnight));
+        assert_eq!((inner.sessions[index].today, inner.events.len()), (75, 3));
+
+        std::fs::write(&replacement, format!("{}\n", entry(40))).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(inner.read_new(index, midnight));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((inner.sessions[index].today, inner.events.len()), (45, 1));
+    }
+
+    #[test]
     fn codex_delta_clamps_negative_fresh_tokens() {
         let mut s = Session::new("codex", PathBuf::from("/tmp/c.jsonl"));
         let make = |inp: i64, cached: i64, out: i64| -> Value {
@@ -1845,5 +1883,81 @@ mod tests {
         let _ = codex_delta(&mut s, u1.as_object().unwrap(), (0, 0, 0));
         let (fresh, read, inp) = codex_delta(&mut s, u2.as_object().unwrap(), (0, 0, 0));
         assert_eq!((fresh, read, inp), (5, 40, 20));
+    }
+
+    #[test]
+    fn turn_tracking_handles_tool_calls_sidechains_and_interrupts() {
+        let mut s = Session::new("claude", PathBuf::from("/tmp/turn.jsonl"));
+        let prompt: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &prompt, true).is_ok());
+        assert!(s.turn_open && s.pending.is_empty());
+
+        let tool_use: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &tool_use, false).is_ok());
+        assert_eq!(s.pending, vec![("t1".into(), "Bash".into())]);
+
+        let sidechain: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &sidechain, false).is_ok());
+        assert_eq!(s.pending.len(), 1);
+
+        let result: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &result, false).is_ok());
+        assert!(s.pending.is_empty() && s.turn_open);
+
+        assert!(turn_update(&mut s, "claude", &tool_use, false).is_ok());
+        let interrupted: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"user","message":{"content":"[Request interrupted by user for tool use]"}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &interrupted, false).is_ok());
+        assert!(!s.turn_open && s.pending.is_empty());
+
+        let mut c = Session::new("codex", PathBuf::from("/tmp/codex_turn.jsonl"));
+        let start: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#,
+        )
+        .unwrap();
+        let call: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell"}}"#,
+        )
+        .unwrap();
+        let done: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut c, "codex", &start, true).is_ok());
+        assert!(turn_update(&mut c, "codex", &call, false).is_ok());
+        assert!(c.turn_open && c.pending.len() == 1);
+        assert!(turn_update(&mut c, "codex", &done, false).is_ok());
+        assert!(!c.turn_open && c.pending.is_empty());
+    }
+
+    #[test]
+    fn protobuf_decoder_rejects_truncated_records_field_zero_and_overlong_varints() {
+        assert_eq!(varint(&[0x80; 10], &mut 0), None);
+        assert_eq!(pb_fields(&[]).map(|v| v.len()), Some(0));
+        // field 0 is invalid and returns None
+        assert!(pb_fields(&[0x00, 0x01]).is_none());
+        // truncated length-delimited field
+        assert!(pb_fields(&[0x0A, 0x05, b'a', b'b']).is_none());
+        // wire type 3 (unsupported) stops cleanly
+        assert!(pb_fields(&[0x0B, 0x01]).is_none());
+
+        let too_big = pb_bytes(9, &pb_bytes(10, &pb_int(1, i64::MAX as u64 + 1)));
+        assert_eq!(agy_context(&too_big), None);
+        let valid = pb_bytes(9, &pb_bytes(10, &[pb_int(1, 12345), pb_int(4, 1_000_000)].concat()));
+        assert_eq!(agy_context(&valid), Some((12345, Some(1_000_000))));
     }
 }

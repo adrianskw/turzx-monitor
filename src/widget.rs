@@ -78,13 +78,13 @@ impl Opts {
 
 /// The `interval` option, validated, else the widget's default.
 pub fn interval(opts: &Opts, default: f64) -> Result<f64, String> {
-    let err = || "interval must be a positive finite number".to_string();
+    let err = || "interval must be a finite number >= 0.05 seconds".to_string();
     let v = match opts.get("interval") {
         None => default,
         Some(toml::Value::Boolean(_)) => return Err(err()),
         Some(_) => opts.try_num("interval", default).map_err(|_| err())?,
     };
-    if !v.is_finite() || v <= 0.0 {
+    if !v.is_finite() || v < 0.05 {
         return Err(err());
     }
     Ok(v)
@@ -138,7 +138,7 @@ pub trait Widget: Send + Sync + Any {
     /// Wall-clock time of the next animation redraw.
     fn next_frame(&self, now: f64) -> f64 {
         let fi = self.frame_interval().unwrap_or(1.0);
-        ((now / fi).floor() + 1.0) * fi
+        (((now / fi).floor() + 1.0) * fi).max(now + 0.01)
     }
 
     /// Fill with fixed sample data for reproducible previews.
@@ -150,4 +150,63 @@ pub trait Widget: Send + Sync + Any {
     }
 
     fn as_any(&self) -> &dyn Any;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn opts_coercion_and_truthiness_match_python_semantics() {
+        let o = table(
+            r#"
+            i = 3
+            neg_f = -2.9
+            s = " 2.5 "
+            b = true
+            empty_s = ""
+            zero_i = 0
+            zero_f = 0.0
+            arr = []
+            tbl = {}
+            "#,
+        );
+        assert_eq!(o.try_num("i", 1.0), Ok(3.0));
+        assert_eq!(o.try_num("s", 1.0), Ok(2.5));
+        assert!(o.try_num("b", 1.0).is_err());
+        assert_eq!(o.int("neg_f", 0), -2);
+        assert_eq!(o.int("b", 9), 9);
+        assert!(o.truthy("i", false));
+        assert!(o.truthy("b", false));
+        assert!(!o.truthy("empty_s", true));
+        assert!(!o.truthy("zero_i", true));
+        assert!(!o.truthy("zero_f", true));
+        assert!(!o.truthy("arr", true));
+        assert!(!o.truthy("tbl", true));
+        assert!(o.truthy("missing", true));
+    }
+
+    #[test]
+    fn interval_and_smooth_reject_booleans_nan_infinity_and_sub_ulp_intervals() {
+        for bad in [
+            "interval = false",
+            "interval = 0",
+            "interval = -1",
+            "interval = 1e-9",
+            "interval = nan",
+            "interval = inf",
+        ] {
+            assert!(interval(&table(bad), 1.0).is_err(), "{bad}");
+        }
+        assert_eq!(interval(&table("interval = 0.5"), 1.0), Ok(0.5));
+        assert_eq!(smooth(&table("smooth = 0.0"), "smooth", 1.0, 2.0), Ok(1));
+        assert_eq!(smooth(&table("smooth = 2.0"), "smooth", 0.5, 2.0), Ok(4));
+        for bad in ["smooth = -0.1", "smooth = true", "smooth = nan"] {
+            assert!(smooth(&table(bad), "smooth", 1.0, 2.0).is_err(), "{bad}");
+        }
+    }
 }

@@ -1140,4 +1140,72 @@ mod tests {
         let cw = ClockWeather::new(opts(&[("weather_interval", 900)]), None).unwrap();
         assert_eq!((cw.interval, cw.weather.interval), (1.0, 900.0));
     }
+
+    fn parse_opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn clock_renders_12h_24h_and_survives_invalid_strftime() {
+        use crate::img::Image;
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        for cfg in ["", "ampm = false\nformat = \"%H:%M\"", "format = \"%Q\""] {
+            let c = Clock::new(parse_opts(cfg)).unwrap();
+            c.sample();
+            let mut im = Image::rgb(320, 140, [0, 0, 0]);
+            c.draw(&mut D::on(&mut im, false), 320, 140);
+            assert!(im.data.iter().any(|&v| v > 0), "{cfg}");
+        }
+    }
+
+    #[test]
+    fn clock_weather_band_validates_integer_options() {
+        for bad in [
+            "style = \"band\"\nhours = -1",
+            "style = \"band\"\ngap = -1",
+            "style = \"band\"\ntime_size = 0",
+            "style = \"band\"\nhilo_size = \"18\"",
+        ] {
+            assert!(ClockWeather::new(parse_opts(bad), None).is_err(), "{bad}");
+        }
+        assert!(ClockWeather::new(parse_opts("style = \"band\"\nhours = 3\ntime_size = 48"), None).is_ok());
+    }
+
+    #[test]
+    fn clock_weather_align_time_matches_partner_baseline_and_size() {
+        use crate::img::Image;
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        let time_opts = parse_opts(
+            "arrangement = \"row\"\nshow = \"time\"\ndate_size = 28\ntime_size = 110\nampm_style = \"below\"",
+        );
+        let wx_opts = parse_opts(
+            "arrangement = \"row\"\nshow = \"weather\"\nalign = \"time\"\nicon_left = true\nhilo_style = \"below\"\ntemp_size = 40",
+        );
+        let time_card = ClockWeather::new(time_opts.clone(), None).unwrap();
+        let wx_card = ClockWeather::new(wx_opts, Some((time_opts, 315, 190))).unwrap();
+        time_card.sample();
+        wx_card.sample();
+        let g = ClockWeather::row_time_geometry(&time_card.opts, &theme::current(), 301.0, 190.0);
+        assert!(size_of(&g.time_f) > 50.0);
+        let mut im_t = Image::rgb(315, 190, [0, 0, 0]);
+        let mut im_w = Image::rgb(315, 190, [0, 0, 0]);
+        time_card.draw(&mut D::on(&mut im_t, false), 315, 190);
+        wx_card.draw(&mut D::on(&mut im_w, false), 315, 190);
+        assert!(im_t.data.iter().any(|&v| v > 0));
+        assert!(im_w.data.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn clock_weather_sun_times_handles_polar_day() {
+        let cw = ClockWeather::new(
+            parse_opts("latitude = 85.0\nlongitude = 0.0\nsun = true"),
+            None,
+        )
+        .unwrap();
+        *cw.now.lock().unwrap() = chrono::NaiveDate::from_ymd_opt(2026, 6, 21)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        assert_eq!(cw.sun_times(), None);
+    }
 }

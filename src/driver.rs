@@ -70,6 +70,9 @@ fn chunk_join_into(data: &[u8], out: &mut Vec<u8>) {
 
 fn pixels_into(image: &Image, bgra: bool, out: &mut Vec<u8>) {
     out.clear();
+    if image.ch < 3 || image.w <= 0 || image.h <= 0 {
+        return;
+    }
     let needed = (image.w * image.h) as usize * if bgra { 4 } else { 3 };
     if out.capacity() < needed {
         out.reserve(needed - out.capacity());
@@ -559,6 +562,9 @@ impl Display for TurzxDisplay {
 
     fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()> {
         let (w, h) = (image.w, image.h);
+        if w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > WIDTH || y + h > HEIGHT {
+            return Ok(());
+        }
         let rotated;
         let (image, x, y) = if self.flip {
             rotated = image.rotate180();
@@ -569,6 +575,9 @@ impl Display for TurzxDisplay {
         let bgra = self.rom > 88;
         pixels_into(image, bgra, &mut self.pixel_buf);
         let stride = w as usize * if bgra { 4 } else { 3 };
+        if self.pixel_buf.len() < h as usize * stride {
+            return Ok(());
+        }
         self.body_buf.clear();
         for row in 0..h {
             let at = ((y + row) * WIDTH + x) as u32;
@@ -577,16 +586,15 @@ impl Display for TurzxDisplay {
             self.body_buf
                 .extend_from_slice(&self.pixel_buf[row as usize * stride..(row as usize + 1) * stride]);
         }
+        self.body_buf.extend_from_slice(&[0xEF, 0x69]);
         let mut header = [0u8; 14];
         header[..4].copy_from_slice(UPDATE_BITMAP);
-        header[4..7].copy_from_slice(&((self.body_buf.len() + 2) as u32).to_be_bytes()[1..]);
+        header[4..7].copy_from_slice(&(self.body_buf.len() as u32).to_be_bytes()[1..]);
         header[10..14].copy_from_slice(&self.count.to_be_bytes());
-        let payload = if self.body_buf.len() > PACKET {
+        let payload = if self.body_buf.len() > 249 {
             chunk_join_into(&self.body_buf, &mut self.chunk_buf);
-            self.chunk_buf.extend_from_slice(&[0xEF, 0x69]);
             &self.chunk_buf
         } else {
-            self.body_buf.extend_from_slice(&[0xEF, 0x69]);
             &self.body_buf
         };
         Self::send_buf(&self.serial, &mut self.msg_buf, &[], &header, 0, None)?;
@@ -759,5 +767,137 @@ mod tests {
         result.unwrap();
         assert!(!display.needs_full());
         assert_eq!(display.count, 0);
+    }
+
+    #[test]
+    fn partial_update_inserts_zero_delimiter_at_every_250th_byte_boundary() {
+        // Test widths/heights whose raw pre-trailer body lengths land on 248, 249, 250, 496, 498.
+        // Per row: 5 bytes header + 3 * w bytes BGR -> body_len = h * (5 + 3*w).
+        for (w, h, raw_body_len) in [
+            (81, 1, 248), // 5 + 243 = 248 -> +2 trailer = 250 (> 249, needs delimiter)
+            (26, 3, 249), // 3*(5+78) = 249 -> +2 = 251
+            (40, 2, 250), // 2*(5+120) = 250 -> +2 = 252
+            (81, 2, 496), // 2*(5+243) = 496 -> +2 = 498
+            (81, 3, 744),
+        ] {
+            let (mut display, mut peer) = fake_display();
+            let image = Image::rgb(w, h, [10, 20, 30]);
+            let total_body = (raw_body_len + 2) as usize;
+            let expected_joined = total_body + (total_body - 1) / 249;
+            let expected_packets = expected_joined.div_ceil(PACKET);
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let responder = std::thread::spawn(move || {
+                let mut hdr = [0u8; PACKET];
+                peer.read_exact(&mut hdr).unwrap();
+                let mut payload = vec![0u8; expected_packets * PACKET];
+                peer.read_exact(&mut payload).unwrap();
+                let mut status = [0u8; PACKET];
+                peer.read_exact(&mut status).unwrap();
+                let mut ok = [0u8; 1024];
+                ok[..24].copy_from_slice(b"needReSend:0|renderCnt:1");
+                peer.write_all(&ok).unwrap();
+                let _ = tx.send((hdr, payload));
+                let _ = wait.recv();
+            });
+            let result = display.show_region(&image, 0, 0);
+            let (hdr, payload) = rx.recv().unwrap();
+            let _ = done.send(());
+            responder.join().unwrap();
+            result.unwrap();
+            let len = ((hdr[4] as usize) << 16) | ((hdr[5] as usize) << 8) | (hdr[6] as usize);
+            assert_eq!(len, total_body);
+            for p_idx in 0..expected_packets - 1 {
+                assert_eq!(
+                    payload[p_idx * PACKET + 249],
+                    0,
+                    "missing 0x00 delimiter at packet {p_idx} for raw_body_len={raw_body_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hello_parses_rom_version_and_aborts_immediately_on_echo() {
+        let (mut display, mut peer) = fake_display();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let echo_responder = std::thread::spawn(move || {
+            let mut pkt = [0u8; PACKET];
+            peer.read_exact(&mut pkt).unwrap();
+            let mut rsp = [0u8; 23];
+            rsp[..12].copy_from_slice(HELLO);
+            peer.write_all(&rsp).unwrap();
+            let _ = wait.recv();
+        });
+        assert!(display.hello().is_err());
+        let _ = done.send(());
+        echo_responder.join().unwrap();
+        *AWAKE_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let (mut display, mut peer) = fake_display();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let ok_responder = std::thread::spawn(move || {
+            let mut pkt = [0u8; PACKET];
+            peer.read_exact(&mut pkt).unwrap();
+            let mut rsp = [0u8; 23];
+            let id = b"chs_5inch.dev1_rom1.89\0";
+            rsp[..id.len()].copy_from_slice(id);
+            peer.write_all(&rsp).unwrap();
+            let _ = wait.recv();
+        });
+        display.hello().unwrap();
+        let _ = done.send(());
+        ok_responder.join().unwrap();
+        assert_eq!(display.rom, 89);
+    }
+
+    #[test]
+    fn flipped_partial_update_rotates_pixels_and_mirrors_coordinates() {
+        let (mut display, mut peer) = fake_display();
+        display.flip = true;
+        let mut im = Image::rgb(2, 2, [0, 0, 0]);
+        im.fill_rect(&[10, 20, 30], 0, 0, 1, 1);
+        im.fill_rect(&[40, 50, 60], 1, 1, 2, 2);
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            let mut hdr = [0u8; PACKET];
+            let mut body = [0u8; PACKET];
+            let mut status = [0u8; PACKET];
+            peer.read_exact(&mut hdr).unwrap();
+            peer.read_exact(&mut body).unwrap();
+            peer.read_exact(&mut status).unwrap();
+            let mut ok = [0u8; 1024];
+            ok[..24].copy_from_slice(b"needReSend:0|renderCnt:1");
+            peer.write_all(&ok).unwrap();
+            let _ = tx.send(body);
+            let _ = wait.recv();
+        });
+        display.show_region(&im, 10, 20).unwrap();
+        let body = rx.recv().unwrap();
+        let _ = done.send(());
+        responder.join().unwrap();
+        let expected_at = ((HEIGHT - 20 - 2) * WIDTH + (WIDTH - 10 - 2)) as u32;
+        assert_eq!(&body[..3], &expected_at.to_be_bytes()[1..]);
+        // Top-left pixel after rotate180 comes from original (1,1)=[40,50,60], in BGR order:
+        assert_eq!(&body[5..8], &[60, 50, 40]);
+    }
+
+    #[test]
+    fn preview_display_composes_full_and_regional_updates_to_png() {
+        let dir = std::env::temp_dir().join(format!("turzx_preview_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("preview.png");
+        let mut pd = PreviewDisplay::new(out.to_str().unwrap());
+        pd.set_brightness(50).unwrap();
+        pd.show_full(&Image::rgb(WIDTH, HEIGHT, [1, 2, 3])).unwrap();
+        pd.show_region(&Image::rgb(4, 3, [200, 100, 50]), 10, 20).unwrap();
+        let raw = std::fs::read(&out).unwrap();
+        let decoded = Image::from_png_bytes(&raw).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((decoded.w, decoded.h), (WIDTH, HEIGHT));
+        assert_eq!(&decoded.data[decoded.idx(10, 20)..decoded.idx(10, 20) + 3], &[200, 100, 50]);
+        assert_eq!(&decoded.data[0..3], &[1, 2, 3]);
     }
 }

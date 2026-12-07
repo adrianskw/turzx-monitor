@@ -58,3 +58,17 @@ pub fn bind_history(widget: &Arc<dyn Widget>, sources: &[(String, Arc<dyn Widget
         agents.bind_history_sources(sources);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_constructs_every_declared_kind_and_rejects_unknown() {
+        for kind in KINDS {
+            let w = make(kind, Opts::default(), None, Vec::new(), true).unwrap();
+            assert_eq!(w.kind(), kind);
+        }
+        assert!(make("nonexistent_widget", Opts::default(), None, Vec::new(), true).is_err());
+    }
+}

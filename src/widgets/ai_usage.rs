@@ -25,12 +25,15 @@ const NO_WINDOW: &str = "unavailable"; // This provider has no quota for the spa
 /// Saved resets beyond this many draw no extra ticks (the column has room for three).
 const MAX_RESET_TICKS: u32 = 3;
 const RESET_TICK_WIDTH: f64 = 3.0;
-const RESET_TICK_STEP: f64 = 6.0;
+const RESET_TICK_STEP: f64 = RESET_TICK_WIDTH + 4.0;
 const RESET_CAPTION_GAP: f64 = 8.0;
-const RESET_COLUMN_GAP: f64 = 10.0;
+const RESET_TIMER_COLUMN_GAP: f64 = 10.0;
+const RESET_BADGE_COLUMN_GAP: f64 = 8.0;
 const DEFAULT_USAGE_INTERVAL: f64 = 60.0;
 const RESET_INVENTORY_INTERVAL: f64 = 300.0;
-const RESET_INVENTORY_MAX_AGE: f64 = 600.0;
+/// A saved-reset reading outlives one failed poll and the slowest fetch that replaces it
+/// (Codex's 45 s deadline), so the ticks don't blink while the next poll runs.
+const RESET_INVENTORY_MAX_AGE: f64 = 2.0 * RESET_INVENTORY_INTERVAL + 60.0;
 
 fn provider(p: &str) -> (&'static str, &'static str, &'static str, Rgb) {
     *PROVIDERS
@@ -49,6 +52,12 @@ fn window_secs(window: &str) -> f64 {
     if window == "5h" { 5.0 * 3600.0 } else { WEEK }
 }
 
+/// Round for display without promoting a nearly full quota to exhausted.
+fn quota_percent(used: f64) -> i64 {
+    let limit = if used < 100.0 { 99.0 } else { 1000.0 };
+    pyround(used).clamp(0.0, limit) as i64
+}
+
 /// '4h36m' / '6d04h' / '12m' -> seconds.
 pub fn parse_duration(text: &str) -> Option<f64> {
     let b = text.as_bytes();
@@ -65,7 +74,7 @@ pub fn parse_duration(text: &str) -> Option<f64> {
         let unit = match b.get(j) {
             Some(b'd') => 86400.0,
             Some(b'h') => 3600.0,
-            Some(b'm') => 60.0,
+            Some(b'm') if b.get(j + 1) != Some(&b's') => 60.0,
             Some(b's') => 1.0,
             _ => {
                 i = j;
@@ -448,7 +457,7 @@ fn parse_codex_limits(
         if !used.is_finite() {
             return Err("ValueError".into());
         }
-        let used = pyround(used.clamp(0.0, 1000.0)) as i64;
+        let used = quota_percent(used);
         let reset = match w.get("resetsAt").and_then(|r| r.as_f64()) {
             Some(end) if end.is_finite() => {
                 let left = end - at;
@@ -541,7 +550,7 @@ fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, Strin
             return Ok((0, "not started".into())); // reset since: unused until the next reply
         }
         Ok((
-            pyround(used.clamp(0.0, 1000.0)) as i64,
+            quota_percent(used),
             format!("{}s", (end - at) as i64),
         ))
     };
@@ -639,7 +648,7 @@ fn parse_agy_group(group: &serde_json::Value) -> Result<Value, String> {
             let ends = ends.timestamp() as f64 + ends.timestamp_subsec_micros() as f64 / 1e6;
             format!("{}s", ((ends - now()) as i64).max(0))
         };
-        found.insert(win, (pyround(100.0 * (1.0 - left)) as i64, reset));
+        found.insert(win, (quota_percent(100.0 * (1.0 - left)), reset));
     }
     // A missing bucket is different from an unused bucket whose timer has not started.
     if found.is_empty() {
@@ -808,39 +817,48 @@ impl AiUsage {
         pace_pct(reset, win, elapsed)
     }
 
+    /// Saved resets for the header: how many, and when the nearest one expires.
+    ///
+    /// Claude's come from the inventory alone. Codex has two sources: each minute's reading
+    /// carries the count, and a slower lookup every five minutes lists each reset with its
+    /// expiry. The count is fresher, so the list is used only while it accounts for it.
     fn resets(&self, s: &State, provider: &str) -> Option<(u32, Option<f64>)> {
         let at = s.preview_now.unwrap_or_else(now);
         let inventory = s.reset_inventory.get(provider);
         let status = inventory.and_then(|v| v.status(at));
-        if provider == "codex"
-            && let Some(count) = s.reset_credits
-            && let Some(&seen) = s.updated_at.get(provider)
-            && recent_reset_reading(at, seen)
-        {
-            if status.is_some_and(|(remaining, _)| remaining == count) {
-                return status;
-            }
-            // Reconcile local expiries against the time the count was observed.
-            // Even when the expiry label ages out, an expired credit stays expired.
-            if let Some(inv) = inventory
-                && inv.active_grants(seen).is_some_and(|(then, _)| then == count)
-            {
-                return status.or_else(|| inv.active_grants(at).map(|(remaining, _)| (remaining, None)));
-            }
-            return Some((count, None));
+        let (Some(count), Some(&seen)) = (s.reset_credits, s.updated_at.get(provider)) else {
+            return status;
+        };
+        if provider != "codex" || !recent_reset_reading(at, seen) {
+            return status;
         }
-        status
+        // The list agrees with the count: show both.
+        if status.is_some_and(|(remaining, _)| remaining == count) {
+            return status;
+        }
+        // The list agreed when the count was read, and resets have expired since: the list
+        // is the newer truth. If the list has aged out, keep counting its expiries down but
+        // hide the expiry time, which is no longer confirmed.
+        if let Some(inv) = inventory
+            && inv.active_grants(seen).is_some_and(|(then, _)| then == count)
+        {
+            return status.or_else(|| inv.active_grants(at).map(|(remaining, _)| (remaining, None)));
+        }
+        // A reset was used or granted after the list was read: the count, without an expiry.
+        Some((count, None))
+    }
+
+    fn limit_color(d: &D, pct: i64, available: Rgb) -> Rgb {
+        if pct >= 100 {
+            d.t.red
+        } else {
+            available
+        }
     }
 
     fn pct_color(d: &D, pct: i64, pace: Option<f64>) -> Rgb {
-        let ahead = pace.is_some_and(|p| pct as f64 > p + 5.0);
-        if pct >= 80 {
-            d.t.red
-        } else if ahead {
-            d.t.yellow
-        } else {
-            d.t.text
-        }
+        let warning = pct >= 80 || pace.is_some_and(|p| pct as f64 > p + 5.0);
+        Self::limit_color(d, pct, if warning { d.t.yellow } else { d.t.text })
     }
 
     /// No "5h"/"7d" text: the 5-hour row is a thick bar with large type, the 7-day row a
@@ -948,7 +966,8 @@ impl AiUsage {
             let ticks_w = RESET_TICK_WIDTH + f64::from(MAX_RESET_TICKS - 1) * RESET_TICK_STEP;
             reset_w = reset_w.max(ticks_w + RESET_CAPTION_GAP + caption_w);
         }
-        let bar_right = right - reset_w - RESET_COLUMN_GAP;
+        let column_w = (timer_w + RESET_TIMER_COLUMN_GAP).max(reset_w + RESET_BADGE_COLUMN_GAP);
+        let bar_right = right - column_w;
         let (_, y0, _, y1) = bold(25.0).bbox("0%"); // the header's height, before its size is fitted
         let (_, sy0, _, sy1) = small.bbox("0");
         let n = self.providers.len();
@@ -1052,7 +1071,7 @@ impl AiUsage {
             let (pace5, pace7) = (self.pace(s, p, r5, "5h"), self.pace(s, p, r7, "7d"));
             // "5h 43%   7d 31%" over the bars: the 5h group after the logo, the 7d group
             // ending where the bars end; percents right-aligned in 2-digit slots so nothing
-            // moves, in plain text: the bars and their pace ticks show how usage is tracking.
+            // moves. Red marks exhausted quotas; the pace ticks show how usage is tracking.
             let (space, pct_w) = (f.length(" ") * 0.5, f.length("99%"));
             let ty = head - (y0 + y1) / 2.0;
             let end5 = label(d, x, head, "5h", muted) + space + pct_w;
@@ -1066,7 +1085,11 @@ impl AiUsage {
                 ty,
                 &five_text,
                 &f,
-                if r5 == NO_WINDOW { muted } else { text },
+                if r5 == NO_WINDOW {
+                    muted
+                } else {
+                    Self::limit_color(d, *five, text)
+                },
             );
             let end7 = x + bw;
             label(d, end7 - pct_w - space - lf.length("7d"), head, "7d", muted);
@@ -1080,7 +1103,11 @@ impl AiUsage {
                 ty,
                 &seven_text,
                 &f,
-                if r7 == NO_WINDOW { muted } else { text },
+                if r7 == NO_WINDOW {
+                    muted
+                } else {
+                    Self::limit_color(d, *seven, text)
+                },
             );
             if three_bars && let Some((argon_pct, _)) = &s.agy_argon {
                 d.text_right(
@@ -1088,7 +1115,7 @@ impl AiUsage {
                     ty,
                     &pct_text(*argon_pct as f64),
                     &f,
-                    ARGON_COLOR,
+                    Self::limit_color(d, *argon_pct, ARGON_COLOR),
                 );
             }
             if let Some((count, expiry)) = self.resets(s, p)
@@ -1249,7 +1276,7 @@ impl AiUsage {
                 d.rectangle(mx - 1.0, y + 1.0, mx, y + bar_h + 9.0, text);
             }
             let c = Self::pct_color(d, pct, pace);
-            d.text_right(w - 77.0, y - 2.0, &format!("{pct}%"), &bold(17.0), c);
+            d.text_right(w - 77.0, y - 2.0, &pct_text(pct as f64), &bold(17.0), c);
             if self.opts.str_or("resets", "always") != "soon" || Self::show_reset(reset, label) {
                 d.text_right(
                     w - 13.0,
@@ -1479,6 +1506,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_rounding_preserves_the_exhaustion_boundary() {
+        let short_used = |reading| {
+            let Value::Usage(used, ..) = reading else {
+                panic!("usage expected");
+            };
+            used
+        };
+        for (used, expected) in [(99.8, 99), (100.0, 100)] {
+            let claude = serde_json::json!({
+                "five_hour": {"used_percentage": used, "resets_at": 4600.0},
+            });
+            assert_eq!(
+                short_used(parse_claude_limits(&claude, 1000.0).unwrap()),
+                expected
+            );
+
+            let mut codex = codex_result(false);
+            codex["rateLimits"]["primary"]["usedPercent"] = serde_json::json!(used);
+            assert_eq!(
+                short_used(parse_codex_limits(&codex, 1000.0, false).unwrap().usage),
+                expected
+            );
+
+            let agy = serde_json::json!({"buckets": [{
+                "window": "5h", "remaining_fraction": 1.0 - used / 100.0,
+                "reset_time": "2099-01-01T00:00:00Z"
+            }]});
+            assert_eq!(short_used(parse_agy_group(&agy).unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn quota_renders_the_same_digits_in_red_only_when_exhausted() {
+        let _font = theme::TEST_FONT_LOCK.lock().unwrap();
+        let mut palette = theme::current();
+        palette.red = [255, 0, 0];
+        palette.pad = 14;
+        palette.margin = Some(14);
+        for (options, w, h, available_colors) in [
+            (
+                "arrangement = 'stacked'",
+                315,
+                260,
+                vec![palette.text, palette.text, ARGON_COLOR],
+            ),
+            ("window_labels = false", 400, 120, vec![palette.yellow; 2]),
+            ("style = 'dense'", 400, 80, vec![palette.yellow; 2]),
+            ("", 400, 120, vec![palette.yellow; 2]),
+        ] {
+            let mut opts: toml::Table = options.parse().unwrap();
+            if options != "arrangement = 'stacked'" {
+                opts.insert("providers".into(), toml::Value::Array(vec!["agy".into()]));
+            }
+            let usage = AiUsage::new(Opts(opts)).unwrap();
+            usage.sample();
+            for (window, available_color) in available_colors.into_iter().enumerate() {
+                let render = |pct| {
+                    let mut values = [18, 26, 22];
+                    values[window] = pct;
+                    {
+                        let mut state = usage.state.lock().unwrap();
+                        state.data.insert(
+                            "agy".into(),
+                            Value::Usage(values[0], values[1], "3h12m".into(), "2d04h".into()),
+                        );
+                        state.agy_argon = Some((values[2], "5d02h".into()));
+                    }
+                    let mut im = crate::img::Image::rgb(w, h, palette.bg);
+                    usage.draw(
+                        &mut D {
+                            im: &mut im,
+                            t: palette.clone(),
+                            frameless: false,
+                        },
+                        w,
+                        h,
+                    );
+                    im
+                };
+                let almost = render(99);
+                let full = render(100);
+                let (almost, _) = almost.data.as_chunks::<3>();
+                let (full, _) = full.data.as_chunks::<3>();
+                assert!(!almost.contains(&palette.red));
+                let mut pixels = 0;
+                for (before, after) in almost.iter().zip(full) {
+                    if *after == palette.red {
+                        assert_eq!(*before, available_color, "{options}, window {window}");
+                        pixels += 1;
+                    }
+                }
+                assert!(
+                    pixels > 0,
+                    "exhausted quota should be red in {options}, window {window}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_started_window_counts_down_from_just_under_its_length() {
         assert_eq!(reset_text("17999s"), "4h59m");
         assert_eq!(reset_text("604799s"), "6d23h");
@@ -1624,13 +1751,17 @@ mod tests {
         let usage = AiUsage::new(opts).unwrap();
         usage.sample();
         {
-            let state = usage.state.lock().unwrap();
+            let mut state = usage.state.lock().unwrap();
             let (count, expiry) = usage.resets(&state, "codex").unwrap();
             assert_eq!(count, 3);
             assert_eq!(expiry.unwrap() - state.preview_now.unwrap(), 59.0 * 60.0);
+            let Some(Value::Usage(_, weekly, ..)) = state.data.get_mut("codex") else {
+                panic!("Codex usage fixture expected");
+            };
+            *weekly = 99;
         }
         let mut palette = theme::current();
-        palette.pad = 14;
+        palette.pad = 16;
         palette.margin = Some(14);
         palette.green = [0, 255, 0];
         let render = || {
@@ -1667,7 +1798,8 @@ mod tests {
             (tick_columns[2], tick_columns[3]),
             (tick_columns[5], tick_columns[6]),
         ] {
-            assert!(pair.1 - pair.0 >= 4, "at least 3 px between ticks");
+            let gap = pair.1 - pair.0 - 1;
+            assert_eq!(gap, 4, "clear pixels between 3 px ticks");
         }
         let caption_right = (left..tick_columns[0])
             .rfind(|&x| {
@@ -1713,8 +1845,8 @@ mod tests {
         for (at, expected) in [
             (249.0, Some((2, Some(250.0)))),
             (250.0, Some((1, Some(900.0)))),
-            (701.0, Some((1, None))),
-            (801.0, None),
+            (761.0, Some((1, None))),
+            (861.0, None),
         ] {
             state.preview_now = Some(at);
             assert_eq!(usage.resets(&state, "codex"), expected, "at {at}");
@@ -1740,6 +1872,53 @@ mod tests {
                 ]))
             }
         })
+    }
+
+    #[test]
+    fn codex_app_server_receives_the_handshake_and_requested_detail_level() {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let executable =
+            std::env::temp_dir().join(format!("turzx-codex-fixture-{}", std::process::id()));
+        let script = r#"#!/usr/bin/python3
+import json
+import sys
+
+assert sys.argv[1:] == ["app-server"]
+def read():
+    return json.loads(sys.stdin.readline())
+
+init = read()
+assert init["method"] == "initialize" and "id" in init
+print(json.dumps({"id": init["id"], "result": {}}), flush=True)
+initialized = read()
+assert initialized["method"] == "initialized" and "id" not in initialized
+request = read()
+assert request["method"] == "account/rateLimits/read"
+exclude = request["params"]["excludeResetCreditDetails"]
+assert isinstance(exclude, bool)
+print(json.dumps({"id": request["id"], "result": {
+    "rateLimits": {},
+    "rateLimitResetCredits": {"availableCount": 1 if exclude else 2}
+}}), flush=True)
+"#;
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(&executable)
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+
+        let command = executable.to_str().unwrap();
+        let count_only = fetch_codex(command, false);
+        let with_details = fetch_codex(command, true);
+        fs::remove_file(executable).unwrap();
+        assert_eq!(count_only.unwrap().credits, Some(1));
+        assert_eq!(with_details.unwrap().credits, Some(2));
     }
 
     #[test]
@@ -1778,7 +1957,9 @@ mod tests {
         let inventory = ResetInventory::parse(&data).unwrap();
         assert_eq!(inventory.status(1050.0), Some((4, Some(1100.0))));
         assert_eq!(inventory.status(1100.0), Some((3, Some(5000.0))), "gone at its expiry");
-        assert_eq!(inventory.status(1700.0), None); // older than ten minutes
+        // one failed poll (at 1300), then a slow one (at 1600, back at 1620): no blink
+        assert_eq!(inventory.status(1620.0), Some((3, Some(5000.0))));
+        assert_eq!(inventory.status(1700.0), None, "older than eleven minutes");
         assert!(ResetInventory::parse(&serde_json::json!({"grants": []})).is_none());
     }
 
@@ -1861,5 +2042,26 @@ mod tests {
         assert_eq!(five, 20);
         assert_ne!(r5, NO_WINDOW);
         assert!(argon.is_none());
+    }
+
+    #[test]
+    fn parse_duration_ignores_milliseconds_and_handles_overnight_workweek_spans() {
+        assert_eq!(parse_duration("500ms"), None);
+        assert_eq!(parse_duration("4h36m"), Some(4.0 * 3600.0 + 36.0 * 60.0));
+        assert_eq!(
+            hours_span(Some(&toml::Value::String("7-25".into())), "9-18", "work_hours").unwrap(),
+            (7, 25)
+        );
+        assert_eq!(
+            hours_span(Some(&toml::Value::String("22-6".into())), "9-18", "work_hours").unwrap(),
+            (22, 30)
+        );
+        assert!(hours_span(Some(&toml::Value::String("5-5".into())), "9-18", "work_hours").is_err());
+    }
+
+    #[test]
+    fn reset_text_formats_ten_plus_days_cleanly() {
+        assert_eq!(reset_text("10d5h"), "10d05h");
+        assert_eq!(reset_text("0m"), "0m");
     }
 }

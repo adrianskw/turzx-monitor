@@ -49,12 +49,12 @@ impl Cpu {
         if opts.truthy("ram_bar", false) || opts.truthy("ram_pct", false) {
             return Err("CPU RAM options were removed; use a memory widget".into());
         }
-        let err = || "core_step must be between 0 and 100".to_string();
+        let err = || "core_step must be between 0.1 and 100".to_string();
         if matches!(opts.get("core_step"), Some(toml::Value::Boolean(_))) {
             return Err(err());
         }
         let core_step = opts.try_num("core_step", 5.0).map_err(|_| err())?;
-        if !core_step.is_finite() || !(core_step > 0.0 && core_step <= 100.0) {
+        if !core_step.is_finite() || !(0.1..=100.0).contains(&core_step) {
             return Err(err());
         }
         let interval = interval(&opts, 1.0)?;
@@ -466,7 +466,12 @@ fn energy_used(before: u64, after: u64, max: Option<u64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::energy_used;
+    use super::*;
+    use crate::img::Image;
+
+    fn opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
 
     #[test]
     fn package_energy_survives_the_counter_wrapping() {
@@ -475,5 +480,50 @@ mod tests {
         assert_eq!(energy_used(max - 5_000_000, 20_000_000, Some(max)), Some(25.0));
         assert_eq!(energy_used(max - 5_000_000, 20_000_000, None), None, "range unknown");
         assert_eq!(energy_used(9_000_000, 1_000_000, Some(5_000_000)), None, "range below the reading");
+    }
+
+    #[test]
+    fn cpu_option_validation_rejects_removed_ram_bad_steps_and_bad_watts() {
+        for bad in [
+            "ram_bar = true",
+            "ram_pct = true",
+            "core_step = 0",
+            "core_step = 1e-310",
+            "core_step = 101",
+            "core_step = true",
+            "watt_digits = 0",
+            "watt_digits = 7",
+            "watt_digits = \"2\"",
+            "ram = \"side\"",
+            "color = \"nope\"",
+            "ram_color = \"nope\"",
+        ] {
+            assert!(Cpu::new(opts(bad)).is_err(), "{bad}");
+        }
+        assert!(Cpu::new(opts("core_step = 0.1\nwatt_digits = 3\nram = \"inline\"")).is_ok());
+    }
+
+    #[test]
+    fn visible_cores_preserves_single_hot_thread_when_grouped() {
+        let mut cores = vec![5.0; 32];
+        cores[27] = 98.0;
+        let vis = Cpu::visible_cores(&cores, 8);
+        assert_eq!(vis.len(), 8);
+        assert!(vis.contains(&98.0));
+        assert_eq!(fdiv(23, 5), 4);
+        assert_eq!(fdiv(-2, 5), -1);
+    }
+
+    #[test]
+    fn cpu_renders_all_ram_modes_and_dense_without_reallocating() {
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        for cfg in ["", "ram = \"inline\"", "ram = \"column\"", "ram = \"bar\"", "style = \"dense\""] {
+            let c = Cpu::new(opts(cfg)).unwrap();
+            c.sample();
+            assert_eq!(c.history().map(|h| h.len()), Some(60));
+            let mut im = Image::rgb(314, 90, [0, 0, 0]);
+            c.draw(&mut D::on(&mut im, false), 314, 90);
+            assert!(im.data.iter().any(|&v| v > 0), "{cfg}");
+        }
     }
 }

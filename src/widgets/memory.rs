@@ -27,6 +27,9 @@ pub struct Memory {
 impl Memory {
     pub fn new(opts: Opts) -> Result<Memory, String> {
         crate::theme::current().role(opts.str_or("color", "cyan"))?;
+        if opts.num("size", 30.0) <= 0.0 || opts.int("detail_size", 18) <= 0 {
+            return Err("size must be positive".into());
+        }
         let interval = interval(&opts, 2.0)?;
         let n = smooth(&opts, "smooth", interval, 2.0)?;
         Ok(Memory {
@@ -207,6 +210,22 @@ struct NetState {
     last: Option<NetSample>,
 }
 
+fn is_physical_interface(name: &str) -> bool {
+    name != "lo"
+        && ![
+            "docker",
+            "veth",
+            "br-",
+            "virbr",
+            "tailscale",
+            "wg",
+            "tun",
+            "tap",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
 impl Network {
     pub fn new(opts: Opts) -> Result<Network, String> {
         let n = opts.int("smooth", 2); // samples at 1 s each
@@ -217,35 +236,55 @@ impl Network {
             interval: interval(&opts, 1.0)?,
             iface: opts.str("interface").map(String::from),
             state: Mutex::new(NetState {
-                down: VecDeque::from([0.0]),
-                up: VecDeque::from([0.0]),
+                down: VecDeque::new(),
+                up: VecDeque::new(),
                 n: n as usize,
                 last: None,
             }),
         })
     }
 
-    fn counters(&self) -> HashMap<String, (f64, f64)> {
-        let per = sys::net_counters();
+    fn filter_counters(
+        iface: Option<&str>,
+        per: HashMap<String, (f64, f64)>,
+    ) -> HashMap<String, (f64, f64)> {
         per.into_iter()
-            .filter(|(name, _)| match &self.iface {
+            .filter(|(name, _)| match iface {
                 Some(i) => name == i,
-                None => {
-                    name != "lo"
-                        && !["docker", "veth", "br-"]
-                            .iter()
-                            .any(|p| name.starts_with(p))
-                }
+                None => is_physical_interface(name),
             })
             .collect()
     }
 
+    fn counters(&self) -> HashMap<String, (f64, f64)> {
+        Self::filter_counters(self.iface.as_deref(), sys::net_counters())
+    }
+
+    fn record_counters(&self, now: f64, counters: HashMap<String, (f64, f64)>) {
+        let mut s = self.state.lock().unwrap();
+        if let Some((t0, previous)) = &s.last {
+            let dt = (now - t0).max(1e-3);
+            let (mut down, mut up) = (0.0, 0.0);
+            for (name, (rx, tx)) in &counters {
+                if let Some((rx0, tx0)) = previous.get(name) {
+                    down += (rx - rx0).max(0.0);
+                    up += (tx - tx0).max(0.0);
+                }
+            }
+            let n = s.n;
+            push(&mut s.down, n, down / dt);
+            push(&mut s.up, n, up / dt);
+        }
+        s.last = Some((now, counters));
+    }
+
     fn rate(samples: &VecDeque<f64>) -> String {
-        human_bytes(
-            samples.iter().sum::<f64>() / samples.len() as f64,
-            "/s",
-            "K",
-        )
+        let avg = if samples.is_empty() {
+            0.0
+        } else {
+            samples.iter().sum::<f64>() / samples.len() as f64
+        };
+        human_bytes(avg, "/s", "K")
     }
 }
 
@@ -266,22 +305,7 @@ impl Widget for Network {
     }
 
     fn update(&self) {
-        let (now, counters) = (mono(), self.counters());
-        let mut s = self.state.lock().unwrap();
-        if let Some((t0, previous)) = &s.last {
-            let dt = (now - t0).max(1e-3);
-            let (mut down, mut up) = (0.0, 0.0);
-            for (name, (rx, tx)) in &counters {
-                if let Some((rx0, tx0)) = previous.get(name) {
-                    down += (rx - rx0).max(0.0);
-                    up += (tx - tx0).max(0.0);
-                }
-            }
-            let n = s.n;
-            push(&mut s.down, n, down / dt);
-            push(&mut s.up, n, up / dt);
-        }
-        s.last = Some((now, counters));
+        self.record_counters(mono(), self.counters());
     }
 
     fn sample(&self) {
@@ -309,5 +333,74 @@ impl Widget for Network {
             d.text(pad, ry, arrow, &f, color);
             d.text_right(w as f64 - pad, ry, &Self::rate(samples), &f, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::img::Image;
+
+    fn opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn memory_styles_and_mem_numbers_toggle() {
+        assert!(Memory::new(opts("color = \"bad\"")).is_err());
+        assert!(Memory::new(opts("size = 0")).is_err());
+
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        for style in ["", "style = \"dense\"", "style = \"vertical\"", "style = \"card\"", "style = \"strip\""] {
+            let m = Memory::new(opts(style)).unwrap();
+            m.sample();
+            let mut im = Image::rgb(200, 90, [0, 0, 0]);
+            m.draw(&mut D::on(&mut im, false), 200, 90);
+            assert!(im.data.iter().any(|&v| v > 0), "{style}");
+        }
+
+        let with_num = Memory::new(opts("mem_numbers = true")).unwrap();
+        let no_num = Memory::new(opts("mem_numbers = false")).unwrap();
+        with_num.sample();
+        no_num.sample();
+        let mut im_a = Image::rgb(200, 90, [0, 0, 0]);
+        let mut im_b = Image::rgb(200, 90, [0, 0, 0]);
+        with_num.draw(&mut D::on(&mut im_a, false), 200, 90);
+        no_num.draw(&mut D::on(&mut im_b, false), 200, 90);
+        assert!(im_a.diff_bbox(&im_b).is_some());
+    }
+
+    #[test]
+    fn network_filters_virtual_interfaces_and_computes_smoothed_kbps() {
+        assert!(Network::new(opts("smooth = 0")).is_err());
+        let raw = HashMap::from([
+            ("lo".into(), (1000.0, 1000.0)),
+            ("docker0".into(), (1000.0, 1000.0)),
+            ("veth1".into(), (1000.0, 1000.0)),
+            ("br-1".into(), (1000.0, 1000.0)),
+            ("tailscale0".into(), (1000.0, 1000.0)),
+            ("wg0".into(), (1000.0, 1000.0)),
+            ("tun0".into(), (1000.0, 1000.0)),
+            ("enp5s0".into(), (500.0, 200.0)),
+        ]);
+        let filtered = Network::filter_counters(None, raw);
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.contains_key("enp5s0"));
+
+        let net = Network::new(opts("smooth = 2")).unwrap();
+        assert_eq!(Network::rate(&net.state.lock().unwrap().down), "0.0K/s");
+        net.record_counters(10.0, HashMap::from([("enp5s0".into(), (0.0, 0.0))]));
+        // 102_400 B over 1.0 s -> exact 100.0K/s on first delta (not halved by a 0.0 seed)
+        net.record_counters(11.0, HashMap::from([("enp5s0".into(), (102_400.0, 0.0))]));
+        assert_eq!(Network::rate(&net.state.lock().unwrap().down), "100.0K/s");
+        // Counter reset clamps to 0 instead of negative
+        net.record_counters(12.0, HashMap::from([("enp5s0".into(), (100.0, 0.0))]));
+        assert_eq!(Network::rate(&net.state.lock().unwrap().down), "50.0K/s");
+
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        net.sample();
+        let mut im = Image::rgb(180, 90, [0, 0, 0]);
+        net.draw(&mut D::on(&mut im, false), 180, 90);
+        assert!(im.data.iter().any(|&v| v > 0));
     }
 }

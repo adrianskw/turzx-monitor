@@ -687,6 +687,7 @@ fn handle(
             }
         }
     };
+    stream.sock.set_write_timeout(Some(timeout))?;
 
     match route {
         Route::Error(status) => {
@@ -981,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_decision_handles_epoch_restart_supersede_and_shutdown() {
+    fn wait_decision_releases_for_cursor_changes_timeout_or_shutdown() {
         let mut st = WaitState::new("new-epoch".into());
         st.latest_rev = 0;
         st.released_rev = 0;
@@ -1000,12 +1001,37 @@ mod tests {
             wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Wait(Duration::from_secs(900))
         );
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), None, deadline, now),
+            WaitDecision::Send("cursor")
+        );
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, deadline),
+            WaitDecision::Send("timeout")
+        );
+
+        st.latest_rev = 1;
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            WaitDecision::Wait(Duration::from_secs(900)),
+            "a held routine revision does not release the waiter"
+        );
+        st.released_rev = 1;
+        assert_eq!(
+            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            WaitDecision::Send("rev")
+        );
 
         // Newer waiter generation supersedes older parked waiter.
         st.waiter_gen = 2;
         assert_eq!(
             wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Superseded
+        );
+        st.closed = true;
+        assert_eq!(
+            wait_decision(&st, 2, Some("new-epoch"), Some(1), deadline, now),
+            WaitDecision::Shutdown
         );
 
         // Shutdown wakes remaining waiter.
@@ -1014,5 +1040,118 @@ mod tests {
             wait_decision(&st, 2, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Shutdown
         );
+    }
+
+    #[test]
+    fn parse_wait_query_clamps_hold_and_validates_epoch_and_rev() {
+        let d = parse_wait_query(None);
+        assert!(d.epoch.is_none() && d.rev.is_none() && d.hold_secs == DEFAULT_HOLD_SECS);
+
+        let min = parse_wait_query(Some("epoch=abc&rev=42&hold=0"));
+        assert_eq!(min.epoch.as_deref(), Some("abc"));
+        assert_eq!(min.rev, Some(42));
+        assert_eq!(min.hold_secs, 1);
+
+        let clamped = parse_wait_query(Some(&format!("epoch={}&rev=bad&hold=999999", "e".repeat(65))));
+        assert!(clamped.epoch.is_none());
+        assert!(clamped.rev.is_none());
+        assert_eq!(clamped.hold_secs, MAX_HOLD_SECS);
+    }
+
+    #[test]
+    fn https_handle_enforces_bearer_auth_and_routes_requests() {
+        let dir = std::env::temp_dir().join(format!("turzx-https-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key_pem = dir.join("key.pem");
+        let cert_pem = dir.join("cert.pem");
+        let cert_der = dir.join("cert.der");
+        let key_der = dir.join("key.der");
+        let ok = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "basicConstraints=CA:FALSE",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-addext", "keyUsage=digitalSignature",
+                "-keyout", key_pem.to_str().unwrap(),
+                "-out", cert_pem.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "openssl req failed");
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["x509", "-in", cert_pem.to_str().unwrap(), "-outform", "DER", "-out", cert_der.to_str().unwrap()])
+                .status().unwrap().success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkcs8", "-topk8", "-nocrypt", "-in", key_pem.to_str().unwrap(), "-outform", "DER", "-out", key_der.to_str().unwrap()])
+                .status().unwrap().success()
+        );
+
+        let cert_bytes = fs::read(&cert_der).unwrap();
+        let key_bytes = fs::read(&key_der).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert_bytes.clone())],
+                    PrivatePkcs8KeyDer::from(key_bytes).into(),
+                )
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(cert_bytes)).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let shared = Arc::new(Shared::new("test-epoch".into()));
+        let auth = b"Bearer deadbeef";
+
+        let request = |raw_req: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let s_cfg = server_cfg.clone();
+            let sh = shared.clone();
+            let srv = std::thread::spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                let _ = handle(sock, s_cfg, &sh, auth);
+            });
+            let sock = TcpStream::connect(addr).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            let mut client = StreamOwned::new(
+                rustls::ClientConnection::new(client_cfg.clone(), name).unwrap(),
+                sock,
+            );
+            client.write_all(raw_req.as_bytes()).unwrap();
+            client.flush().unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            srv.join().unwrap();
+            resp
+        };
+
+        assert!(request("GET /v1/snapshot HTTP/1.1\r\nHost: x\r\n\r\n").starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(request("GET /v1/snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n").starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(request("POST /v1/snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer deadbeef\r\n\r\n").starts_with("HTTP/1.1 404 Not Found"));
+        assert!(request("NOT_HTTP\r\n\r\n").starts_with("HTTP/1.1 400 Bad Request"));
+        let ok_resp = request("GET /v1/snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer deadbeef\r\n\r\n");
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+        let (_, body) = ok_resp.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["epoch"], "test-epoch");
     }
 }

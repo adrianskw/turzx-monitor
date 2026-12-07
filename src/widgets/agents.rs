@@ -208,7 +208,7 @@ pub struct Agents {
     nudge_minutes: f64,
     pulse: f64,
     frame_interval: Option<f64>,
-    settings: Mutex<(Option<i128>, Option<i64>)>, // (mtime_ns, autoCompactWindow) of the Claude settings
+    settings: Mutex<(Option<i128>, Option<i64>, f64)>, // (mtime_ns, autoCompactWindow, next_retry_mono)
     history_sources: Mutex<Vec<(String, Arc<dyn Widget>)>>,
     state: Mutex<State>,
 }
@@ -418,7 +418,7 @@ impl Agents {
             nudge_minutes,
             pulse,
             frame_interval,
-            settings: Mutex::new((None, None)),
+            settings: Mutex::new((None, None, 0.0)),
             history_sources: Mutex::new(Vec::new()),
             state: Mutex::new(State::default()),
         })
@@ -864,13 +864,17 @@ impl Agents {
         if self.claude_window.is_some() {
             return self.claude_window;
         }
+        let now_mono = util::mono();
         let mut cached = self.settings.lock().unwrap();
+        if cached.0.is_none() && now_mono < cached.2 {
+            return None;
+        }
         let path = claude_settings();
         let read = || -> Option<(i128, Option<i64>)> {
             let m = std::fs::metadata(&path).ok()?;
             let mtime = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
             if Some(mtime) == cached.0 {
-                return Some(*cached).map(|c| (mtime, c.1));
+                return Some((mtime, cached.1));
             }
             let text = std::fs::read_to_string(&path).ok()?;
             let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -882,8 +886,8 @@ impl Agents {
             Some((mtime, window))
         };
         *cached = match read() {
-            Some((mtime, window)) => (Some(mtime), window),
-            None => (None, None),
+            Some((mtime, window)) => (Some(mtime), window, now_mono + 5.0),
+            None => (None, None, now_mono + 5.0),
         };
         cached.1
     }
@@ -1714,5 +1718,171 @@ mod tests {
         assert_eq!(label("other-model"), "other-model");
         assert_eq!(head(&[1, 2, 3], -1), &[] as &[i32]);
         assert_eq!(head(&[1, 2, 3], 2), &[1, 2]);
+    }
+
+    fn make_agents(src: &str) -> Agents {
+        Agents::new(Opts(toml::from_str(src).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn session_waiting_distinguishes_questions_subagents_and_stalled_tools() {
+        let a = make_agents("working_seconds = 60");
+        let now = 1_000.0;
+        let mut st = State {
+            preview_now: Some(now),
+            ..Default::default()
+        };
+
+        let mut ask = Session::new("claude", PathBuf::from("/tmp/ask.jsonl"));
+        ask.mtime = now;
+        ask.turn_open = true;
+        ask.pending = vec![("1".into(), "AskUserQuestion".into())];
+        assert!(a.session_waiting(&st, &ask));
+
+        let mut plan = ask.clone();
+        plan.pending = vec![("2".into(), "ExitPlanMode".into())];
+        assert!(a.session_waiting(&st, &plan));
+
+        let mut sub = ask.clone();
+        sub.mtime = now - 300.0;
+        sub.pending = vec![("3".into(), "Agent".into()), ("4".into(), "Task".into())];
+        assert!(!a.session_waiting(&st, &sub));
+
+        let mut bash = ask.clone();
+        bash.pending = vec![("5".into(), "Bash".into())];
+        bash.mtime = now - 30.0;
+        assert!(!a.session_waiting(&st, &bash));
+        bash.mtime = now - 60.0;
+        assert!(a.session_waiting(&st, &bash));
+
+        bash.turn_open = false;
+        assert!(!a.session_waiting(&st, &bash));
+        let _ = &mut st;
+    }
+
+    #[test]
+    fn next_frame_aligns_to_pulse_when_active_and_timer_boundaries_when_idle() {
+        let a = make_agents("sleepy = true\nnudge = true\ngrow = true\nrows = \"single\"\nworking_seconds = 60\nwaiting = true");
+        // Empty + sleepy -> next 1s pulse
+        assert_eq!(a.next_frame(100.25), 101.0);
+
+        {
+            let mut s = Session::new("codex", PathBuf::from("/tmp/idle.jsonl"));
+            s.mtime = 1000.0;
+            let mut st = a.state.lock().unwrap();
+            st.active = vec![s.clone(), {
+                let mut s2 = s.clone();
+                s2.path = PathBuf::from("/tmp/idle2.jsonl");
+                s2.mtime = 900.0;
+                s2
+            }];
+        }
+        // Working (< 60 s from 1000.0) -> next 1s pulse
+        assert_eq!(a.next_frame(1020.4), 1021.0);
+        // Idle at 90s (1000+90=1090 -> next minute boundary is 1000 + 120 = 1120) and 3700s (hour boundary)
+        {
+            let mut st = a.state.lock().unwrap();
+            st.active[0].mtime = 1000.0;
+            st.active[1].mtime = 1000.0;
+        }
+        assert_eq!(a.next_frame(1090.0), 1120.0);
+        {
+            let mut st = a.state.lock().unwrap();
+            st.active[0].mtime = 0.0;
+            st.active[1].mtime = 0.0;
+        }
+        assert_eq!(a.next_frame(3700.0), 3760.0);
+    }
+
+    #[test]
+    fn phone_agents_caps_rows_at_50_while_counting_all_and_redacting_home_cwd() {
+        let a = make_agents("claude_window = 200000\nworking_seconds = 60");
+        let home = std::env::var("HOME").unwrap_or_default();
+        let now = 5000.0;
+        let mut sessions = Vec::new();
+        for i in 0..55 {
+            let mut s = Session::new("claude", PathBuf::from(format!("/tmp/s{i}.jsonl")));
+            s.cwd = if i == 0 && !home.is_empty() {
+                home.clone()
+            } else {
+                format!("/work/proj-{i}")
+            };
+            if i == 1 {
+                s.title = "fix\t\x07title".into();
+            }
+            if i == 54 {
+                s.turn_open = true;
+                s.pending = vec![("w".into(), "AskUserQuestion".into())];
+            }
+            s.mtime = now - 10.0;
+            sessions.push(s);
+        }
+        {
+            let mut st = a.state.lock().unwrap();
+            st.preview_now = Some(now);
+            st.observed_at = Some(now);
+            st.active = sessions;
+        }
+        let v1 = a.phone_agents();
+        assert_eq!(v1["session_count"], 55);
+        assert_eq!(v1["sessions"].as_array().unwrap().len(), 50);
+        assert_eq!(v1["possibly_waiting"], 1);
+        if !home.is_empty() {
+            assert!(v1["sessions"][0]["topic"].is_null());
+        }
+        assert_eq!(v1["sessions"][1]["topic"], "fix title");
+        let key1 = v1["waiting_key"].as_str().unwrap().to_string();
+
+        a.state.lock().unwrap().active[54].path = PathBuf::from("/tmp/s54-moved.jsonl");
+        let key2 = a.phone_agents()["waiting_key"].as_str().unwrap().to_string();
+        assert_ne!(key1, key2);
+    }
+
+    #[test]
+    fn agents_renders_sleepy_hero_vine_detailed_compact_and_dense_history() {
+        use crate::img::Image;
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        let sleepy = make_agents("sleepy = true\nstats = \"none\"\nrows = \"single\"");
+        let mut im = Image::rgb(485, 224, [0, 0, 0]);
+        sleepy.draw(&mut D::on(&mut im, false), 485, 224);
+        assert!(im.data.iter().any(|&v| v > 0));
+
+        let hero = make_agents("grow = true\nnudge = true\nstats = \"none\"\nrows = \"single\"\ndetail_rows = 5");
+        for count in [1, 2, 4, 8] {
+            {
+                let mut st = hero.state.lock().unwrap();
+                st.active.clear();
+                st.preview_now = Some(2000.0);
+                st.solo_since = (count == 1).then_some(100.0); // overgrown vine (> 30m)
+                for i in 0..count {
+                    let mut s = Session::new(
+                        ["claude", "codex", "agy"][i % 3],
+                        PathBuf::from(format!("/tmp/d{i}.jsonl")),
+                    );
+                    s.title = format!("task {i}");
+                    s.model = "claude-opus-4-6".into();
+                    s.effort = "high".into();
+                    s.orchestrator = i == 0;
+                    s.context = 50_000;
+                    s.window = Some(200_000);
+                    s.mtime = 1990.0;
+                    st.active.push(s);
+                }
+            }
+            let mut canvas = Image::rgb(485, 224, [0, 0, 0]);
+            hero.draw(&mut D::on(&mut canvas, false), 485, 224);
+            assert!(canvas.data.iter().any(|&v| v > 0));
+        }
+
+        let dense = make_agents("style = \"dense\"\nshow_history = true");
+        let cpu = std::sync::Arc::new(crate::widgets::cpu::Cpu::new(Opts::default()).unwrap());
+        let gpu = std::sync::Arc::new(crate::widgets::gpu::Gpu::new(Opts::default(), true).unwrap());
+        cpu.sample();
+        gpu.sample();
+        dense.bind_history_sources(&[("cpu".into(), cpu), ("gpu".into(), gpu)]);
+        dense.sample();
+        let mut dim = Image::rgb(800, 208, [0, 0, 0]);
+        dense.draw(&mut D::on(&mut dim, false), 800, 208);
+        assert!(dim.data.iter().any(|&v| v > 0));
     }
 }

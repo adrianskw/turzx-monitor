@@ -104,7 +104,7 @@ pub fn run(
     let mut eof = false;
     let mut status = None;
     let result = loop {
-        if status.is_none() {
+        if eof && status.is_none() {
             match child.try_wait() {
                 Ok(s) => status = s,
                 Err(_) => break None,
@@ -264,6 +264,7 @@ fn exchange_lines<T>(
             match stdin.write(&input[..input.len().min(libc::PIPE_BUF)]) {
                 Ok(n) if n > 0 => input = &input[n..],
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => input = &[],
                 _ => return None,
             }
         }
@@ -303,35 +304,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_stops_at_the_answer_and_keeps_stdin_open_till_then() {
-        // the server answers only after reading its input, then would idle for 30 s
+    fn a_session_reads_the_full_selected_reply_and_returns_before_server_exit() {
+        // Skip a notification and return a reply longer than the pipe read buffer.
         let started = Instant::now();
-        let script = "read a; read b; echo \"noise\"; echo \"$a$b\"; sleep 30";
-        let line = run_session("/bin/sh", &["-c", script], "x\ny\n", 5.0, |l| {
-            l.contains("xy").then(|| l.to_owned())
+        let script = r#"read a; read b; echo noise; printf '%s' "$a$b"; head -c 20000 /dev/zero; printf '\n'; sleep 30"#;
+        let length = run_session("/bin/sh", &["-c", script], "x\ny\n", 5.0, |line| {
+            line.starts_with("xy").then_some(line.len())
         });
-        assert_eq!(line.as_deref(), Some("xy\n"));
+        assert_eq!(length, Some(20_003));
         assert!(started.elapsed().as_secs_f64() < 4.0);
-        let none = run_session("/bin/sh", &["-c", "sleep 30"], "", 0.3, |_| Some(()));
-        assert!(none.is_none());
     }
 
     #[test]
-    fn a_session_deadline_covers_a_blocked_request_write() {
-        let start = Instant::now();
-        let input = "x".repeat(1024 * 1024);
-        let result = run_session("/bin/sh", &["-c", "sleep 30"], &input, 0.1, |_| Some(()));
-        assert_eq!(result, None);
-        assert!(start.elapsed().as_secs_f64() < 1.0);
-    }
-
-    #[test]
-    fn session_returns_a_whole_line_across_pipe_reads() {
-        let command = "head -c 20000 /dev/zero | tr '\\000' x; printf '\\n'";
-        let length = run_session("/bin/sh", &["-c", command], "", 2.0, |line| {
-            Some(line.len())
-        });
-        assert_eq!(length, Some(20_001));
+    fn a_session_deadline_covers_an_idle_read_and_a_blocked_write() {
+        for (phase, input) in [("read", String::new()), ("write", "x".repeat(1024 * 1024))] {
+            let start = Instant::now();
+            let result = run_session("/bin/sh", &["-c", "sleep 30"], &input, 0.1, |_| Some(()));
+            assert_eq!(result, None, "{phase}");
+            assert!(start.elapsed().as_secs_f64() < 1.0, "{phase}");
+        }
     }
 
     #[test]
@@ -395,5 +386,54 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn strftime_returns_question_mark_on_invalid_specifier_without_panicking() {
+        let dt = NaiveDateTime::parse_from_str("2026-12-06 09:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        assert_eq!(strftime(&dt, "%Y-%m-%d"), "2026-12-06");
+        assert_eq!(strftime(&dt, "%Q"), "?");
+        assert_eq!(strftime(&dt, "%"), "?");
+    }
+
+    #[test]
+    fn from_ts_and_local_ts_handle_subseconds_and_nan_safely() {
+        let dt = from_ts(1_700_000_000.999_999_99);
+        assert!(dt.and_utc().timestamp() > 0);
+        let rt = local_ts(&dt);
+        assert!((rt - 1_700_000_000.0).abs() < 2.0);
+        let _ = from_ts(f64::NAN);
+    }
+
+    #[test]
+    fn which_checks_executable_bit_and_rejects_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("turzx-which-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nonexec = dir.join("noexec");
+        let exec = dir.join("runme");
+        std::fs::write(&nonexec, "").unwrap();
+        std::fs::write(&exec, "").unwrap();
+        std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(which(sub.to_str().unwrap()), None);
+        assert_eq!(which(nonexec.to_str().unwrap()), None);
+        assert_eq!(which(exec.to_str().unwrap()), Some(exec));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_session_drains_buffered_stdout_reply_even_if_server_closes_stdin_early() {
+        let big_in = "x".repeat(512 * 1024);
+        let res = run_session(
+            "/bin/sh",
+            &["-c", "printf 'ok\\n'; exec 0<&-"],
+            &big_in,
+            2.0,
+            |line| (line.trim() == "ok").then_some("ok".to_string()),
+        );
+        assert_eq!(res.as_deref(), Some("ok"));
     }
 }

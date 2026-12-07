@@ -655,3 +655,104 @@ impl Widget for Forecast {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::img::Image;
+
+    fn opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn coordinates_reject_partial_bool_nan_and_out_of_range() {
+        assert_eq!(coordinates(&opts("")), Ok(None));
+        for bad in [
+            "latitude = 10.0",
+            "longitude = 10.0",
+            "latitude = true\nlongitude = 10.0",
+            "latitude = nan\nlongitude = 10.0",
+            "latitude = 91.0\nlongitude = 0.0",
+            "latitude = 0.0\nlongitude = -181.0",
+        ] {
+            assert!(coordinates(&opts(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(
+            coordinates(&opts("latitude = -90.0\nlongitude = 180.0")),
+            Ok(Some((-90.0, 180.0)))
+        );
+    }
+
+    #[test]
+    fn open_meteo_parser_filters_past_hours_and_maps_day_night_glyphs() {
+        let mut h_times = Vec::new();
+        let mut h_temps = Vec::new();
+        let mut h_codes = Vec::new();
+        let mut h_day = Vec::new();
+        for hr in 0..36 {
+            let day = 23 + hr / 24;
+            h_times.push(format!("2026-09-{day:02}T{:02}:00", hr % 24));
+            h_temps.push(if hr == 12 { 101.0 } else { 72.0 });
+            h_codes.push(if hr % 2 == 0 { 0 } else { 2 });
+            h_day.push(i64::from(hr < 18));
+        }
+        let data = serde_json::json!({
+            "current": {
+                "time": "2026-09-23T10:00",
+                "temperature_2m": 71.2,
+                "relative_humidity_2m": 45.0,
+                "weather_code": 0,
+                "is_day": 0
+            },
+            "daily": {"temperature_2m_max": [79.0], "temperature_2m_min": [58.0]},
+            "hourly": {
+                "time": h_times,
+                "temperature_2m": h_temps,
+                "weather_code": h_codes,
+                "is_day": h_day
+            }
+        });
+        let snap = parse(&data).unwrap();
+        assert_eq!(snap.hours.len(), 24);
+        assert_eq!(hour_label(&snap.hours[0].when), "11am");
+        assert_eq!(deg_for(&snap.hours), "");
+        assert_eq!(glyph(0, 0), NIGHT_CLEAR);
+        assert_eq!(glyph(1, 0), NIGHT_PARTLY_CLOUDY);
+        assert_eq!(glyph(0, 1), code_icon(0));
+    }
+
+    #[test]
+    fn weather_source_backoff_and_staleness() {
+        let src = WeatherSource::new(&opts("latitude = 37.0\nlongitude = -122.0\ninterval = 600"), 600.0).unwrap();
+        assert_eq!(src.next_delay(), 600.0);
+        src.state.lock().unwrap().error = Some("TimeoutError".into());
+        assert_eq!(src.next_delay(), 60.0);
+        src.set_sample();
+        let snap = src.snapshot().unwrap();
+        assert!(src.freshness_text(&snap).is_none());
+        src.state.lock().unwrap().error = Some("URLError".into());
+        assert!(src.freshness_text(&snap).unwrap().contains("updated "));
+    }
+
+    #[test]
+    fn forecast_renders_multi_column_fill_and_stale_icon() {
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        for cfg in [
+            "columns = 1\nfill = true",
+            "columns = 2\nnow = true\nsummary = true\nstale = \"icon\"",
+        ] {
+            let f = Forecast::new(opts(cfg)).unwrap();
+            f.src.set_sample();
+            f.src.state.lock().unwrap().error = Some("URLError".into());
+            let mut im = Image::rgb(300, 180, [0, 0, 0]);
+            f.draw(&mut D::on(&mut im, false), 300, 180);
+            assert!(im.data.iter().any(|&v| v > 0), "{cfg}");
+        }
+        let w = Weather::new(opts("stale = \"icon\"")).unwrap();
+        w.src.set_sample();
+        let mut im = Image::rgb(300, 180, [0, 0, 0]);
+        w.draw(&mut D::on(&mut im, false), 300, 180);
+        assert!(im.data.iter().any(|&v| v > 0));
+    }
+}

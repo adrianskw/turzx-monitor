@@ -156,7 +156,8 @@ impl Image {
 
     /// Image.paste(src, (x, y), mask): blend through an L mask, or an RGBA mask's alpha.
     pub fn paste_masked(&mut self, src: &Image, x: i32, y: i32, mask: &Image) {
-        let Some((dx, dy, sx, sy, w, h)) = self.clip(x, y, src.w, src.h) else {
+        let Some((dx, dy, sx, sy, w, h)) = self.clip(x, y, src.w.min(mask.w), src.h.min(mask.h))
+        else {
             return;
         };
         let n = self.ch.min(src.ch);
@@ -223,6 +224,11 @@ impl Image {
 
     /// Bounding box (x0, y0, x1, y1) of the pixels that differ from `other`, or None.
     pub fn diff_bbox(&self, other: &Image) -> Option<(i32, i32, i32, i32)> {
+        if self.w != other.w || self.h != other.h || self.ch != other.ch {
+            let w = self.w.max(other.w);
+            let h = self.h.max(other.h);
+            return (w > 0 && h > 0).then_some((0, 0, w, h));
+        }
         let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
         for y in 0..self.h {
             let row = y as usize * self.w as usize * self.ch;
@@ -247,6 +253,9 @@ impl Image {
 
     /// Nearest-neighbour upscale by an integer factor (Pillow NEAREST for exact multiples).
     pub fn upscale(&self, k: i32) -> Image {
+        if k <= 0 || self.w <= 0 || self.h <= 0 {
+            return Image::new(0, 0, self.ch, &[0, 0, 0, 0]);
+        }
         let mut out = Image::new(self.w * k, self.h * k, self.ch, &[0, 0, 0, 0]);
         for y in 0..out.h {
             for x in 0..out.w {
@@ -508,4 +517,90 @@ fn resample(src: &Image, w: i32, h: i32, filter: Filter) -> Image {
         cur = out;
     }
     cur
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn div255_muldiv255_and_blend_px_are_exact_across_all_byte_pairs() {
+        for a in 0..=255u32 {
+            for b in 0..=255u32 {
+                let p = a * b;
+                let expected = (p + 127) / 255;
+                assert_eq!(div255(p) as u32, expected);
+                assert_eq!(muldiv255(a, b), expected);
+            }
+        }
+        assert_eq!(blend_px(0, 10, 200), 10);
+        assert_eq!(blend_px(255, 10, 200), 200);
+        assert_eq!(blend_px(128, 0, 255), 128);
+    }
+
+    #[test]
+    fn crop_paste_fill_and_diff_bbox_handle_out_of_bounds_and_mismatched_sizes() {
+        let mut a = Image::rgb(6, 6, [10, 20, 30]);
+        let b = a.clone();
+        assert_eq!(a.diff_bbox(&b), None);
+
+        a.fill_rect(&[90, 80, 70], -1, 1, 3, 4);
+        assert_eq!(a.diff_bbox(&b), Some((0, 1, 3, 4)));
+
+        let mut cropped = Image::rgb(1, 1, [0, 0, 0]);
+        a.crop_into(&mut cropped, -1, -1, 3, 3);
+        assert_eq!((cropped.w, cropped.h), (4, 4));
+        assert_eq!(&cropped.data[..3], &[0, 0, 0]);
+        assert_eq!(&cropped.data[(2 * 4 + 1) * 3..(2 * 4 + 2) * 3], &[90, 80, 70]);
+
+        let small = Image::rgb(4, 4, [0, 0, 0]);
+        assert_eq!(a.diff_bbox(&small), Some((0, 0, 6, 6)));
+
+        let src = Image::rgb(5, 5, [50, 60, 70]);
+        let mask = Image::gray(2, 2, 255);
+        a.paste_masked(&src, 4, 4, &mask);
+        assert_eq!(a.upscale(0).w, 0);
+        assert_eq!(a.upscale(2).w, 12);
+    }
+
+    #[test]
+    fn resize_rotate180_and_png_roundtrip() {
+        let mut im = Image::rgba(4, 4, [12, 34, 56, 200]);
+        im.fill_rect(&[200, 100, 50, 255], 0, 0, 2, 2);
+        assert_eq!(im.rotate180().rotate180().data, im.data);
+
+        for filter in [Filter::Box, Filter::Lanczos] {
+            let uniform = Image::rgba(8, 8, [40, 80, 120, 180]).resize(3, 5, filter);
+            assert_eq!((uniform.w, uniform.h), (3, 5));
+            assert_eq!(uniform.data[3], 180);
+            for (got, want) in uniform.data[..3].iter().zip([40, 80, 120]) {
+                assert!((*got as i32 - want).abs() <= 1, "got={got} want={want}");
+            }
+            let up = Image::rgb(2, 2, [77, 88, 99]).resize(6, 6, filter);
+            assert_eq!(&up.data[..3], &[77, 88, 99]);
+        }
+
+        let dir = std::env::temp_dir().join(format!("turzx_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (sample, expected_rgba) in [
+            (
+                Image::gray(3, 2, 123),
+                [123, 123, 123, 255].repeat(6),
+            ),
+            (
+                Image::rgb(3, 2, [10, 20, 30]),
+                [10, 20, 30, 255].repeat(6),
+            ),
+            (im.clone(), im.data),
+        ] {
+            let p = dir.join("out.png");
+            sample.save_png(&p).unwrap();
+            let raw = std::fs::read(&p).unwrap();
+            let decoded = Image::from_png_bytes(&raw).unwrap();
+            assert_eq!((decoded.w, decoded.h, decoded.ch), (sample.w, sample.h, 4));
+            assert_eq!(decoded.data, expected_rgba);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -640,11 +640,14 @@ fn normalize_angles(al: f32, ar: f32) -> (f32, f32) {
         return (0.0, 360.0);
     }
     // C promotes to double for fmod, but the differences are taken in float
-    let al2 = (if al < 0.0 {
-        360.0 - (-(al as f64) % 360.0)
-    } else {
-        al as f64
-    } % 360.0) as f32;
+    let al2 = {
+        let v = (if al < 0.0 {
+            360.0 - (-(al as f64) % 360.0)
+        } else {
+            al as f64
+        } % 360.0) as f32;
+        if v >= 360.0 { 0.0 } else { v }
+    };
     let span = if ar < al2 {
         360.0 - ((al2 - ar) as f64 % 360.0)
     } else {
@@ -950,7 +953,7 @@ pub fn rounded_rectangle(im: &mut Image, xy: (f64, f64, f64, f64), radius: f64, 
         );
         return;
     }
-    if d == 0.0 {
+    if d <= 0.0 {
         rectangle(
             im, fx0 as i32, fy0 as i32, fx1 as i32, fy1 as i32, ink, true, 0,
         );
@@ -1065,5 +1068,56 @@ pub fn polyline(im: &mut Image, pts: &[(f64, f64)], ink: &[u8], width: i32, curv
             };
             polyline(im, &gap, ink, 3, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primitives_clip_safely_against_negative_and_out_of_bounds_coordinates() {
+        let ink = [255, 128, 64];
+        for mut im in [Image::rgb(20, 20, [0, 0, 0]), Image::rgb(0, 0, [0, 0, 0])] {
+            point(&mut im, -5, 5, &ink);
+            point(&mut im, 5, 5, &ink);
+            hline(&mut im, -10, 5, 30, &ink);
+            line(&mut im, -5, -5, 25, 25, &ink);
+            wide_line(&mut im, -4, 15, 24, 3, &ink, 5);
+            rectangle(&mut im, -3, 2, 10, 12, &ink, true, 0);
+            rectangle(&mut im, 2, 2, 18, 18, &ink, false, 2);
+            polygon_fill(&mut im, &[(-2, 4), (10, -2), (18, 12), (4, 22)], &ink);
+            ellipse(&mut im, -4, -4, 16, 16, &ink, true, 1);
+            arc(&mut im, 2, 2, 18, 18, 0.0, 135.0, &ink, 2);
+            pieslice(&mut im, 2, 2, 18, 18, 270.0, 90.0, &ink, true, 1);
+            rounded_rectangle(&mut im, (1.0, 1.0, 18.0, 18.0), 0.0, &ink);
+            rounded_rectangle(&mut im, (1.0, 1.0, 18.0, 18.0), -3.0, &ink);
+            rounded_rectangle(&mut im, (1.0, 1.0, 18.0, 18.0), 50.0, &ink);
+            polyline(
+                &mut im,
+                &[(-3.0, 2.0), (10.0, 15.0), (22.0, 4.0)],
+                &ink,
+                10,
+                true,
+            );
+        }
+
+        let mut im = Image::rgb(12, 12, [0, 0, 0]);
+        rounded_rectangle(&mut im, (2.0, 2.0, 9.0, 9.0), -5.0, &ink);
+        assert_eq!(&im.data[0..3], &[0, 0, 0]);
+        assert_eq!(&im.data[im.idx(5, 5)..im.idx(5, 5) + 3], &ink);
+    }
+
+    #[test]
+    fn normalize_angles_keeps_start_in_0_to_360_and_preserves_full_circle() {
+        assert_eq!(normalize_angles(0.0, 360.0), (0.0, 360.0));
+        let (a0, a1) = normalize_angles(-90.0, 90.0);
+        assert!((0.0..360.0).contains(&a0));
+        assert!(a1 >= a0 && a1 <= a0 + 360.0);
+        let (tiny0, _) = normalize_angles(-1e-6, 45.0);
+        assert!((0.0..360.0).contains(&tiny0));
+        let (w0, w1) = normalize_angles(270.0, 90.0);
+        assert_eq!((w0, w1), (270.0, 450.0));
+        assert_eq!(normalize_angles(10.0, 400.0), (0.0, 360.0));
     }
 }

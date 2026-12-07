@@ -28,7 +28,11 @@ self-reset), so the driver finds it by serial / vid:pid (`find_port`).
 ACL for the logged-in user. A `99-` prefix silently does nothing.
 
 **Framing.** Every message is padded to a multiple of 250 bytes. Bulk pixel
-payloads get a `0x00` inserted after every 249 bytes. Handshake reply:
+payloads get a `0x00` inserted after every 249 bytes — counting after appending the
+two-byte `0xEF 0x69` frame terminator (`src/driver.rs`), so payloads landing at
+`249..=250` raw bytes still insert the delimiter at byte 249. (The reference Python code
+chunked before appending the terminator. With this framing, live since 2026-12-06 16:59, the
+screen went from several dropped partial updates an hour to none in the first hours.) Handshake reply:
 `chs_5inch.dev1_rom1.88`, where `88` is the ROM version.
 
 **Pixel formats.**
@@ -210,23 +214,27 @@ These come from iterating on the real panel. Keep them when adding widgets.
   own login. The 45-second subprocess deadline covers the request write and reply read.
   Claude: Claude Code passes `rate_limits` to its status line command, and
   `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`.
-  A window reads as unused when its reset has passed or Claude reports it as null
-  alongside a valid reading for the other window. Claude's saved resets: Anthropic's API
+  A partial status line keeps the last reading for each missing window until that
+  window expires. A fresh window reading replaces the cached one, including 0% usage.
+  Claude's saved resets: Anthropic's API
   shows them only to a known app, so `scripts/claude_resets.py` asks claude.ai's usage page
   (`/api/organizations/<org>/usage?cedar_ember=1`) with the browser's cookies, decrypted with
   the browser's keyring key; it returns only counts and expiry times. (These replaced the
   `waybar-ai-usage` CLIs and their Python dependencies, removed 2026-12-04.) The **pace tick** marks how much of the window has
-  elapsed, derived from the reset countdown. A percentage more than 5 points
-  ahead of pace turns yellow, and ≥ 80 % turns red. In the stacked layout,
+  elapsed, derived from the reset countdown. Quota labels fit in two digits.
+  At 100% or above the label still reads `99%`, with red reserved for exhausted
+  quotas. In the other layouts, ≥ 80% and more than 5 points ahead of pace each
+  trigger a yellow warning while quota remains. In the stacked layout,
   Claude and Codex show one green tick per saved reset in the header's right
   column. The nearest credit expiry (`59m`, `5h`, or `2d`) appears to their
   left and turns amber within one day. The column reserves room for three ticks and
-  a two-digit expiry at 18 px. The bar timers align with the right edge, with a
-  10 px gap between the reserved column and the weekly percentage.
+  a two-digit expiry at 18 px. The 3 px ticks have 4 px between them. The column
+  leaves at least 8 px beside the saved-reset badge and 10 px beside the
+  right-aligned bar timers.
   Codex refreshes its count each minute and asks for individual expiries every five minutes.
   Claude's helper runs every five minutes with a 20-second deadline. Expired credits
-  disappear between polls. A failed refresh retains the last reset data for up to ten
-  minutes. If the expiry details age out first, a recent Codex count can still appear.
+  disappear between polls. A failed refresh retains the last reset data for up to eleven
+  minutes (two polls plus the slowest fetch), so one failure never blinks the ticks. If the expiry details age out first, a recent Codex count can still appear.
   In the stacked layout, Antigravity uses the same header and full-width bar
   alignment as Claude and Codex, showing three bars when both pools are present:
   Gemini `5h`, Gemini `7d`, and a sky-blue Argon `7d` bar (with Argon's 7d %

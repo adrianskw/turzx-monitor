@@ -385,3 +385,41 @@ impl Widget for Gpu {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::img::Image;
+
+    fn opts(src: &str) -> Opts {
+        Opts(toml::from_str(src).unwrap())
+    }
+
+    #[test]
+    fn gpu_option_validation_and_unavailable_state_render_cleanly() {
+        for bad in ["index = -1", "color = \"bogus\"", "graph_smooth = -1"] {
+            assert!(Gpu::new(opts(bad), true).is_err(), "{bad}");
+        }
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        let g = Gpu::new(opts(""), true).unwrap();
+        let mut im = Image::rgb(300, 90, [0, 0, 0]);
+        g.draw(&mut D::on(&mut im, false), 300, 90);
+        let mut dense = Image::rgb(260, 72, [0, 0, 0]);
+        let gd = Gpu::new(opts("style = \"dense\""), true).unwrap();
+        gd.draw(&mut D::on(&mut dense, false), 260, 72);
+        assert!(im.data.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn gpu_sample_renders_regular_inline_and_dense_modes() {
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        for cfg in ["", "vram = \"inline\"", "style = \"dense\""] {
+            let g = Gpu::new(opts(cfg), true).unwrap();
+            g.sample();
+            assert_eq!(g.history().map(|h| h.len()), Some(60));
+            let mut im = Image::rgb(332, 90, [0, 0, 0]);
+            g.draw(&mut D::on(&mut im, false), 332, 90);
+            assert!(im.data.iter().any(|&v| v > 0));
+        }
+    }
+}

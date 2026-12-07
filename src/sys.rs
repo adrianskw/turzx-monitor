@@ -4,10 +4,7 @@ use std::collections::HashMap;
 
 /// Per-CPU times (the cpuN lines of /proc/stat), in clock ticks: user, nice, system, idle,
 /// iowait, irq, softirq, steal, guest, guest_nice (missing fields are 0).
-pub fn cpu_times() -> Vec<[f64; 10]> {
-    let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
-        return Vec::new();
-    };
+pub fn parse_cpu_times(stat: &str) -> Vec<[f64; 10]> {
     stat.lines()
         .filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .map(|l| {
@@ -18,6 +15,13 @@ pub fn cpu_times() -> Vec<[f64; 10]> {
             t
         })
         .collect()
+}
+
+pub fn cpu_times() -> Vec<[f64; 10]> {
+    let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
+        return Vec::new();
+    };
+    parse_cpu_times(&stat)
 }
 
 /// CPU usage between two counter snapshots of one core, or None when the counters went
@@ -33,10 +37,8 @@ pub fn core_percent(before: &[f64; 10], after: &[f64; 10]) -> Option<f64> {
     Some((100.0 * (elapsed - idle) / elapsed).clamp(0.0, 100.0))
 }
 
-/// This process's anonymous resident memory (heap and stacks, not mapped files), in kB.
-pub fn anon_kb() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()?
+pub fn parse_anon_kb(status: &str) -> Option<u64> {
+    status
         .lines()
         .find_map(|l| l.strip_prefix("RssAnon:"))?
         .trim()
@@ -46,10 +48,15 @@ pub fn anon_kb() -> Option<u64> {
         .ok()
 }
 
-/// hwmon temperature sensors by chip name: [(label, °C)].
-pub fn temperatures() -> HashMap<String, Vec<(String, f64)>> {
+/// This process's anonymous resident memory (heap and stacks, not mapped files), in kB.
+pub fn anon_kb() -> Option<u64> {
+    parse_anon_kb(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// hwmon temperature sensors by chip name under `root`: [(label, °C)].
+pub fn read_temperatures_at(root: &std::path::Path) -> HashMap<String, Vec<(String, f64)>> {
     let mut out: HashMap<String, Vec<(String, f64)>> = HashMap::new();
-    let Ok(dirs) = std::fs::read_dir("/sys/class/hwmon") else {
+    let Ok(dirs) = std::fs::read_dir(root) else {
         return out;
     };
     for dir in dirs.flatten() {
@@ -84,15 +91,18 @@ pub fn temperatures() -> HashMap<String, Vec<(String, f64)>> {
     out
 }
 
+/// hwmon temperature sensors by chip name: [(label, °C)].
+pub fn temperatures() -> HashMap<String, Vec<(String, f64)>> {
+    read_temperatures_at(std::path::Path::new("/sys/class/hwmon"))
+}
+
 pub struct Memory {
     pub total: f64,
     pub used: f64,
     pub percent: f64,
 }
 
-/// psutil.virtual_memory(): percent is (total - available) / total, to one decimal.
-pub fn virtual_memory() -> Option<Memory> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+pub fn parse_meminfo(info: &str) -> Memory {
     let mut kv = HashMap::new();
     for line in info.lines() {
         let mut it = line.split_whitespace();
@@ -119,19 +129,20 @@ pub fn virtual_memory() -> Option<Memory> {
     } else {
         0.0
     };
-    Some(Memory {
+    Memory {
         total,
         used,
         percent,
-    })
+    }
 }
 
-/// Bytes received and sent per interface (/proc/net/dev).
-pub fn net_counters() -> HashMap<String, (f64, f64)> {
+/// psutil.virtual_memory(): percent is (total - available) / total, to one decimal.
+pub fn virtual_memory() -> Option<Memory> {
+    Some(parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?))
+}
+
+pub fn parse_net_dev(dev: &str) -> HashMap<String, (f64, f64)> {
     let mut out = HashMap::new();
-    let Ok(dev) = std::fs::read_to_string("/proc/net/dev") else {
-        return out;
-    };
     for line in dev.lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
@@ -145,4 +156,95 @@ pub fn net_counters() -> HashMap<String, (f64, f64)> {
         }
     }
     out
+}
+
+/// Bytes received and sent per interface (/proc/net/dev).
+pub fn net_counters() -> HashMap<String, (f64, f64)> {
+    let Ok(dev) = std::fs::read_to_string("/proc/net/dev") else {
+        return HashMap::new();
+    };
+    parse_net_dev(&dev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_times_and_core_percent_exclude_duplicate_guest_ticks_and_handle_rollbacks() {
+        let sample = "\
+cpu  100 20 30 400 10 0 5 0 15 5
+cpu0 100 20 30 400 10 0 5 0 15 5
+cpu1 50 0 10 100
+";
+        let cores = parse_cpu_times(sample);
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0], [100.0, 20.0, 30.0, 400.0, 10.0, 0.0, 5.0, 0.0, 15.0, 5.0]);
+        assert_eq!(cores[1], [50.0, 0.0, 10.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        let before = cores[0];
+        let after = [140.0, 20.0, 40.0, 450.0, 10.0, 0.0, 5.0, 0.0, 30.0, 5.0];
+        // total excludes guest (15+5 -> 30+5): before=565, after=665, elapsed=100, idle_delta=50 -> 50%
+        assert_eq!(core_percent(&before, &after), Some(50.0));
+        assert_eq!(core_percent(&before, &before), None);
+        let rollback = [90.0, 20.0, 30.0, 400.0, 10.0, 0.0, 5.0, 0.0, 15.0, 5.0];
+        assert_eq!(core_percent(&before, &rollback), None);
+    }
+
+    #[test]
+    fn meminfo_and_anon_kb_match_psutil_formulas() {
+        let info = "\
+MemTotal:       10000 kB
+MemFree:         2000 kB
+MemAvailable:    5000 kB
+Buffers:          500 kB
+Cached:          1000 kB
+SReclaimable:     500 kB
+";
+        let m = parse_meminfo(info);
+        assert_eq!(m.total, 10000.0 * 1024.0);
+        assert_eq!(m.used, 6000.0 * 1024.0);
+        assert_eq!(m.percent, 50.0);
+
+        let neg_used = "\
+MemTotal:       1000 kB
+MemFree:         200 kB
+MemAvailable:    700 kB
+Buffers:         500 kB
+Cached:          500 kB
+";
+        let m2 = parse_meminfo(neg_used);
+        assert_eq!(m2.used, 800.0 * 1024.0);
+
+        assert_eq!(parse_anon_kb("Name:\tturzx\nRssAnon:\t   42168 kB\n"), Some(42168));
+        assert_eq!(parse_anon_kb("Name:\tturzx\n"), None);
+    }
+
+    #[test]
+    fn net_dev_and_hwmon_parsers_handle_colons_and_multi_sensor_chips() {
+        let dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets
+    lo: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0
+ wlan0:12345 10 0 0 0 0 0 0 67890 10 0 0 0 0 0 0
+";
+        let net = parse_net_dev(dev);
+        assert_eq!(net.get("lo"), Some(&(100.0, 200.0)));
+        assert_eq!(net.get("wlan0"), Some(&(12345.0, 67890.0)));
+
+        let dir = std::env::temp_dir().join(format!("turzx_hwmon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chip = dir.join("hwmon0");
+        std::fs::create_dir_all(&chip).unwrap();
+        std::fs::write(chip.join("name"), "k10temp\n").unwrap();
+        std::fs::write(chip.join("temp1_input"), "54321\n").unwrap();
+        std::fs::write(chip.join("temp1_label"), "Tctl\n").unwrap();
+        std::fs::write(chip.join("temp2_input"), "notanumber\n").unwrap();
+        let temps = read_temperatures_at(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            temps.get("k10temp"),
+            Some(&vec![("Tctl".to_string(), 54.321)])
+        );
+    }
 }
