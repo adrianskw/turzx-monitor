@@ -26,4 +26,6 @@ android {
 
 dependencies {
     implementation(project(":android:common"))
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.SystemClock;
-import android.util.Base64;
 
 import com.google.android.gms.tasks.Task;
 import com.google.android.gms.wearable.DataItem;
@@ -24,6 +23,7 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.Base64;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -82,7 +82,7 @@ final class DesktopData {
 
     record WaitResult(WaitKind kind, String body) {}
 
-    private record Connection(URL endpoint, String token, SSLSocketFactory socketFactory) {}
+    record Connection(URL endpoint, String token, SSLSocketFactory socketFactory) {}
 
     static Reading reading(Context context) {
         synchronized (STORE_LOCK) {
@@ -406,20 +406,9 @@ final class DesktopData {
                 return null;
             }
             SharedPreferences store = store(context);
-            String cachedEpoch = store.getString(EPOCH, "");
-            long cachedRev = store.getLong(REVISION, -1L);
-            long cachedSample = store.getLong(SAMPLE, -1L);
-            boolean sameEpoch = snapshot.epoch.equals(cachedEpoch);
-            boolean older;
-            if (!sameEpoch) {
-                older = startedMono < lastAcceptedRequest;
-            } else if (snapshot.sample >= 0 && cachedSample >= 0) {
-                older = snapshot.sample <= cachedSample;
-            } else {
-                older = snapshot.rev < cachedRev
-                        || (snapshot.rev == cachedRev && responseOrder < lastSuccessMono);
-            }
-            if (older) {
+            if (snapshot.isOlderThan(store.getString(EPOCH, ""), store.getLong(SAMPLE, -1L),
+                    store.getLong(REVISION, -1L), startedMono < lastAcceptedRequest,
+                    responseOrder < lastSuccessMono)) {
                 return userRequested ? publishWatch(context, false, true) : null;
             }
             lastAcceptedRequest = Math.max(startedMono, lastAcceptedRequest);
@@ -588,7 +577,7 @@ final class DesktopData {
         return context.getSharedPreferences("desktop", Context.MODE_PRIVATE);
     }
 
-    private static Connection parse(String pairing, String file)
+    static Connection parse(String pairing, String file)
             throws GeneralSecurityException, IOException {
         if (pairing.length() > 8192) {
             throw new IllegalArgumentException("Pairing code too long");
@@ -632,7 +621,7 @@ final class DesktopData {
 
     private static SSLSocketFactory trustPairingCertificate(String certificate)
             throws GeneralSecurityException, IOException {
-        byte[] bytes = Base64.decode(certificate, Base64.URL_SAFE);
+        byte[] bytes = Base64.getUrlDecoder().decode(certificate);
         Certificate anchor = CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(bytes));
         KeyStore trusted = KeyStore.getInstance(KeyStore.getDefaultType());

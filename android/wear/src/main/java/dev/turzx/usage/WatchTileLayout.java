@@ -228,11 +228,12 @@ final class WatchTileLayout {
 
     /** "48%" at the start and the reset time at the end, flush with the bar's right edge. */
     private Box figures(Quota quota) {
+        int percentColor = quota == null ? R.color.text_primary : quota.percentTextColor();
         var line = new Box.Builder().setWidth(scaledDp(CELL_WIDTH)).setVerticalAlignment(VERTICAL_ALIGN_BOTTOM)
                 .addContent(new Box.Builder().setWidth(expand()).setHorizontalAlignment(HORIZONTAL_ALIGN_START)
                         .addContent(text(quota == null ? "—"
                                 : context.getString(dev.turzx.usage.wear.R.string.watch_percent, quota.shownPercent()),
-                                FIGURE_SP, R.color.text_primary, true, false, 1)).build());
+                                FIGURE_SP, percentColor, true, false, 1)).build());
         if (quota != null) {
             // Account for the smaller font's descent and leave a little more air above the bar.
             line.addContent(new Box.Builder().setWidth(expand()).setHorizontalAlignment(HORIZONTAL_ALIGN_END)

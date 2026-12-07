@@ -30,16 +30,19 @@ final class EventLog {
 
     /** {@code fields} are key, value pairs. */
     static void log(Context context, String component, String event, Object... fields) {
-        long at = System.currentTimeMillis();
+        String text = formatLine(System.currentTimeMillis(), component, event, fields);
+        Log.d("TurzxEvent", text);
+        File dir = context.getApplicationContext().getFilesDir();
+        WRITER.execute(() -> append(dir, text));
+    }
+
+    static String formatLine(long at, String component, String event, Object... fields) {
         StringBuilder line = new StringBuilder(96).append(at).append('\t').append(component)
                 .append('\t').append(event);
         for (int i = 0; i + 1 < fields.length; i += 2) {
             line.append('\t').append(fields[i]).append('=').append(clean(fields[i + 1]));
         }
-        String text = line.toString();
-        Log.d("TurzxEvent", text);
-        File dir = context.getApplicationContext().getFilesDir();
-        WRITER.execute(() -> append(dir, text));
+        return line.toString();
     }
 
     /** Milliseconds since {@code at}, or -1 for a missing timestamp. */
@@ -47,7 +50,7 @@ final class EventLog {
         return at <= 0 ? -1 : System.currentTimeMillis() - at;
     }
 
-    private static String clean(Object value) {
+    static String clean(Object value) {
         String text = String.valueOf(value);
         if (text.length() > 160) {
             text = text.substring(0, 160);
@@ -56,10 +59,20 @@ final class EventLog {
     }
 
     private static void append(File dir, String line) {
+        append(dir, line, MAX_BYTES);
+    }
+
+    static void append(File dir, String line, long maxBytes) {
         File file = new File(dir, FILE);
         try {
-            if (file.length() > MAX_BYTES && !file.renameTo(new File(dir, OLD_FILE))) {
-                return;
+            if (file.length() > maxBytes) {
+                File oldFile = new File(dir, OLD_FILE);
+                if (oldFile.exists() && !oldFile.delete()) {
+                    return;
+                }
+                if (!file.renameTo(oldFile)) {
+                    return;
+                }
             }
             try (FileOutputStream out = new FileOutputStream(file, true)) {
                 out.write((line + "\n").getBytes(StandardCharsets.UTF_8));

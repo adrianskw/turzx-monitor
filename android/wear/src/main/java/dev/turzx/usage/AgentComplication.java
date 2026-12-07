@@ -59,32 +59,52 @@ abstract class AgentComplication extends ComplicationDataSourceService {
                 : null;
     }
 
-    private ComplicationData build(WatchStore.Reading reading) {
+    enum Kind { NONE, WAITING_ONE, WAITING_MANY, WORKING }
+
+    record Decision(Kind kind, int toolLabel, int count, @Nullable String topic, long validUntilMillis) {}
+
+    static Decision decide(WatchStore.Reading reading, boolean waitingOnly) {
         var snapshot = reading.snapshot();
         if (snapshot == null || reading.stale() || snapshot.agentsStale || snapshot.agentObservedAt == 0) {
-            return new NoDataComplicationData();
+            return new Decision(Kind.NONE, 0, 0, null, 0L);
         }
         var counts = snapshot.agentCounts;
         if (counts.waiting() > 0 && !reading.waitingStale()) {
-            // One waiting agent is named by its tool, with its topic as the title.
             var first = snapshot.agents.stream().filter(a -> a.state() == AgentState.WAITING).findFirst();
-            boolean single = counts.waiting() == 1 && first.isPresent();
-            String text = single
-                    ? getString(R.string.complication_waiting_one, getString(first.get().toolLabel()))
-                    : getString(R.string.watch_count_waiting, counts.waiting());
-            String title = single ? WatchText.topic(this, first.get()) : null;
-            return shortText(text, title)
-                    .setValidTimeRange(TimeRange.before(
-                            Instant.ofEpochMilli(reading.fetchedAt() + reading.waitingMaxAge())))
-                    .build();
+            if (counts.waiting() == 1 && first.isPresent()) {
+                var agent = first.get();
+                return new Decision(Kind.WAITING_ONE, agent.toolLabel(), 1, agent.topic(),
+                        reading.fetchedAt() + reading.waitingMaxAge());
+            }
+            return new Decision(Kind.WAITING_MANY, 0, counts.waiting(), null,
+                    reading.fetchedAt() + reading.waitingMaxAge());
         }
-        if (!waitingOnly() && counts.working() > 0) {
-            return shortText(getString(R.string.watch_count_working, counts.working()), null)
-                    .setValidTimeRange(TimeRange.before(
-                            Instant.ofEpochMilli(reading.fetchedAt() + reading.maxAge())))
-                    .build();
+        if (!waitingOnly && counts.working() > 0) {
+            return new Decision(Kind.WORKING, 0, counts.working(), null,
+                    reading.fetchedAt() + reading.maxAge());
         }
-        return new NoDataComplicationData();
+        return new Decision(Kind.NONE, 0, 0, null, 0L);
+    }
+
+    private ComplicationData build(WatchStore.Reading reading) {
+        Decision decision = decide(reading, waitingOnly());
+        return switch (decision.kind()) {
+            case WAITING_ONE -> {
+                String text = getString(R.string.complication_waiting_one, getString(decision.toolLabel()));
+                String title = (decision.topic() == null || decision.topic().isEmpty())
+                        ? getString(decision.toolLabel()) : decision.topic();
+                yield shortText(text, title)
+                        .setValidTimeRange(TimeRange.before(Instant.ofEpochMilli(decision.validUntilMillis())))
+                        .build();
+            }
+            case WAITING_MANY -> shortText(getString(R.string.watch_count_waiting, decision.count()), null)
+                    .setValidTimeRange(TimeRange.before(Instant.ofEpochMilli(decision.validUntilMillis())))
+                    .build();
+            case WORKING -> shortText(getString(R.string.watch_count_working, decision.count()), null)
+                    .setValidTimeRange(TimeRange.before(Instant.ofEpochMilli(decision.validUntilMillis())))
+                    .build();
+            case NONE -> new NoDataComplicationData();
+        };
     }
 
     private ShortTextComplicationData.Builder shortText(String text, @Nullable String title) {

@@ -21,6 +21,8 @@ public class ResetCreditsTest {
         assertTrue(ResetCredits.soon(credits(1, now + 86_400), now));
         assertFalse(ResetCredits.soon(credits(1, now + 86_401), now));
         assertFalse(ResetCredits.soon(credits(1, 0), now));
+        assertFalse(ResetCredits.soon(credits(1, now), now));
+        assertEquals("1", ResetCredits.count(credits(1, 0)));
     }
 
     private static Provider credits(int saved, long nextExpiryAt) {

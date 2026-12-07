@@ -49,5 +49,7 @@ public class RefreshCadenceTest {
     public void pushHoldsRenewBeforeTheyExpire() {
         assertTrue(RefreshCadence.WAIT_READ_TIMEOUT_MILLIS > RefreshCadence.WAIT_HOLD_SECONDS * 1000);
         assertTrue(RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS < RefreshCadence.WAITING_EXPIRE_MILLIS);
+        assertEquals(RefreshCadence.SLOW_MILLIS, RefreshCadence.retryAfter(Integer.MAX_VALUE));
+        assertTrue(RefreshCadence.republishDue(100_000L, -1L, 60_000L));
     }
 }

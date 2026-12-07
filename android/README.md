@@ -9,6 +9,9 @@ The widget defaults to a five-column by four-row footprint, with a four-row
 minimum on the S26 Ultra's home-screen grid. Resize it taller for more agent
 rows, or open the app for the full list.
 
+The app, widget, and watch Usage tile show at most two digits for quota
+percentages. At 100% usage the label reads red `99%`, and the bar is full.
+
 `"5h"` and `"7d"` label the quota columns once at the top. Each provider takes one row:
 its logo, with any saved-reset count in a small green disc at the logo's top right and
 the next expiry centred beneath, then the 5-hour and weekly quotas side by side, each with
@@ -33,8 +36,7 @@ in `~/Android/Sdk`). The modules are `:android:common`, `:android:app` and
 
 ```sh
 cd pixel-watch
-mise exec -- ./gradlew :android:app:assembleDebug :android:wear:assembleDebug \
-    :android:app:lintDebug :android:wear:lintDebug :android:common:testDebugUnitTest
+mise exec -- ./gradlew lint test assembleDebug
 scripts/watch install android/wear   # build and install the watch app
 ```
 

@@ -7,6 +7,7 @@
     <color name="track">#303949</color>
     <color name="text_primary">#EDF2FA</color>
     <color name="text_secondary">#A9B4C8</color>
+    <color name="quota_exhausted">#F7768E</color>
     <color name="pace">#ECF1FA</color>
     <color name="credit">#ACDA81</color>
     <color name="claude">#E48666</color>

@@ -44,4 +44,16 @@ public class WatchStoreTest {
         assertEquals(new WatchStore.Change(true, true, true),
                 WatchStore.changesBetween(fresh, fresh, true, NOW));
     }
+
+    @Test
+    public void connectionStateAndStaleChangesTriggerAllTilesAndWaitOnStatusTransitions() throws JSONException {
+        UsageSnapshot working = snapshot("working");
+        WatchStore.Reading connected = reading(working, FETCHED, false);
+        WatchStore.Reading disconnected = new WatchStore.Reading(null, WatchLink.UNPAIRED, true, true, 0L,
+                RefreshCadence.DEFAULT_STALE_MILLIS, RefreshCadence.WAITING_EXPIRE_MILLIS);
+        assertEquals(new WatchStore.Change(true, true, true),
+                WatchStore.changesBetween(connected, disconnected, false, NOW));
+        assertEquals(new WatchStore.Change(false, false, false),
+                WatchStore.changesBetween(connected, connected, false, NOW));
+    }
 }

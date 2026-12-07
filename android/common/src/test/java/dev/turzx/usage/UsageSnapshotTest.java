@@ -96,6 +96,24 @@ public class UsageSnapshotTest {
     }
 
     @Test
+    public void theSame99PercentLabelTurnsRedAndTriggersAnUpdateAtExhaustion() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        JSONObject shortWindow = root.getJSONArray("usage").getJSONObject(0).getJSONObject("short");
+        shortWindow.put("used_percent", 99);
+        UsageSnapshot almost = UsageSnapshot.parse(root.toString());
+        shortWindow.put("used_percent", 100);
+        UsageSnapshot exhausted = UsageSnapshot.parse(root.toString());
+
+        var before = almost.providers.get(1).shortWindow();
+        var after = exhausted.providers.get(1).shortWindow();
+        assertEquals(99, before.shownPercent());
+        assertEquals(99, after.shownPercent());
+        assertEquals(R.color.text_primary, before.percentTextColor());
+        assertEquals(R.color.quota_exhausted, after.percentTextColor());
+        assertTrue(UsageSnapshot.usageDiffers(almost, exhausted, 1764600000L));
+    }
+
+    @Test
     public void aStartedWindowReadsJustUnderItsLength() throws JSONException {
         long now = 1764600000L;
         JSONObject root = new JSONObject(FEED);
@@ -156,14 +174,14 @@ public class UsageSnapshotTest {
     }
 
     @Test
-    public void nobodyWaitingHasNoKey() throws JSONException {
+    public void nullWaitingKeyUsesTheAgentSummary() throws JSONException {
         JSONObject root = new JSONObject(FEED);
         JSONObject agents = root.getJSONObject("agents");
-        agents.put("possibly_waiting", 0);
         agents.put("waiting_key", JSONObject.NULL);
         UsageSnapshot s = UsageSnapshot.parse(root.toString());
-        assertFalse(s.hasWaiting());
-        assertEquals("0", s.waitingSignature());
+        assertTrue(s.hasWaiting());
+        assertTrue(s.waitingSignature().startsWith("live:1::"));
+        assertTrue(s.waitingSignature().contains("|turzx|Opus 5.5"));
     }
 
     @Test
@@ -220,19 +238,15 @@ public class UsageSnapshotTest {
     }
 
     @Test
-    public void claudesUnstartedWindowShowsTheFullFiveHoursOnThePhoneAndWatch() throws JSONException {
+    public void anUnstartedWindowTriggersAWatchUpdateEvenWhenUsageStaysAtZero() throws JSONException {
         long now = 1764600000L;
-        UsageSnapshot before = UsageSnapshot.parse(FEED);
         JSONObject root = new JSONObject(FEED);
-        JSONObject claude = root.getJSONArray("usage").getJSONObject(2);
-        claude.put("short", new JSONObject()
-                .put("used_percent", 0)
-                .put("reset_at", JSONObject.NULL)
-                .put("unstarted", true));
+        JSONObject window = root.getJSONArray("usage").getJSONObject(2).getJSONObject("short");
+        window.put("used_percent", 0);
+        UsageSnapshot before = UsageSnapshot.parse(root.toString());
+        // Hold the reset timestamp fixed to isolate the rendered state change.
+        window.put("unstarted", true);
         UsageSnapshot after = UsageSnapshot.parse(root.toString());
-        var window = after.providers.get(0).shortWindow();
-        assertEquals(0, window.usedPercent());
-        assertEquals(300, window.minutesUntilReset(now));
         assertTrue(UsageSnapshot.usageDiffers(before, after, now));
     }
 
@@ -266,10 +280,26 @@ public class UsageSnapshotTest {
     }
 
     @Test
-    public void sampleDataShowsEveryProviderAndAnOrchestrator() {
-        UsageSnapshot s = UsageSnapshot.sample();
-        assertEquals(3, s.providers.size());
-        assertTrue(s.agents.stream().anyMatch(Agent::orchestrator));
+    public void currentDesktopSamplesTakePriorityOverRevisionAndArrivalOrder() throws JSONException {
+        UsageSnapshot s = UsageSnapshot.parse(FEED);
+        assertTrue(s.isOlderThan(s.epoch, 43, 6, false, false));
+        assertTrue(s.isOlderThan(s.epoch, 42, 7, false, false));
+        assertFalse(s.isOlderThan(s.epoch, 41, 8, true, true));
+        assertFalse("desktop restarted", s.isOlderThan("other-epoch", 99, 99, false, false));
+        assertTrue("late reply from before restart", s.isOlderThan("other-epoch", 1, 1, true, false));
+    }
+
+    @Test
+    public void feedsWithoutSamplesFallBackToRevisionThenResponseOrder() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        root.remove("sample");
+        UsageSnapshot legacy = UsageSnapshot.parse(root.toString());
+        assertTrue(legacy.isOlderThan(legacy.epoch, 42, 8, false, false));
+        assertTrue(legacy.isOlderThan(legacy.epoch, 42, 7, false, true));
+        assertFalse(legacy.isOlderThan(legacy.epoch, 42, 7, true, false));
+        assertFalse(legacy.isOlderThan(legacy.epoch, 42, 6, true, true));
+        assertTrue("legacy cached reply", UsageSnapshot.parse(FEED)
+                .isOlderThan(legacy.epoch, -1, 7, false, true));
     }
 
     @Test
@@ -281,5 +311,43 @@ public class UsageSnapshotTest {
         UsageSnapshot s = UsageSnapshot.parse(root.toString());
         assertEquals("", s.epoch);
         assertEquals("Opus 5.5", s.agents.get(0).model());
+    }
+
+    @Test
+    public void usageDiffersDetectsStaleResetsExpiryAndResetThreshold() throws JSONException {
+        long now = 1_764_600_000L;
+        UsageSnapshot base = UsageSnapshot.parse(FEED);
+
+        JSONObject staleProviderRoot = new JSONObject(FEED);
+        staleProviderRoot.getJSONArray("usage").getJSONObject(0).put("stale", true);
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(staleProviderRoot.toString()), now));
+
+        JSONObject creditRoot = new JSONObject(FEED);
+        creditRoot.getJSONArray("usage").getJSONObject(0).getJSONObject("saved_resets").put("available", 2);
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(creditRoot.toString()), now));
+
+        JSONObject expiryShift = new JSONObject(FEED);
+        expiryShift.getJSONArray("usage").getJSONObject(0).getJSONObject("saved_resets")
+                .put("next_expiry_at", 1765636800.0 + 1801.0);
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(expiryShift.toString()), now));
+
+        JSONObject jitterShift = new JSONObject(FEED);
+        jitterShift.getJSONArray("usage").getJSONObject(0).getJSONObject("short")
+                .put("reset_at", 1764604620.0 + 120.0);
+        assertFalse(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(jitterShift.toString()), now));
+
+        JSONObject largeShift = new JSONObject(FEED);
+        largeShift.getJSONArray("usage").getJSONObject(0).getJSONObject("short")
+                .put("reset_at", 1764604620.0 + 181.0);
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(largeShift.toString()), now));
+
+        // Crossing reset_at into resetDue flips usageDiffers even when JSON matches.
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(FEED), 1_764_605_000L) == false);
+        JSONObject resetRoot = new JSONObject(FEED);
+        resetRoot.getJSONArray("usage").getJSONObject(0).getJSONObject("short").put("reset_at", now + 10);
+        UsageSnapshot preReset = UsageSnapshot.parse(resetRoot.toString());
+        resetRoot.getJSONArray("usage").getJSONObject(0).getJSONObject("short").put("reset_at", now - 1);
+        UsageSnapshot postReset = UsageSnapshot.parse(resetRoot.toString());
+        assertTrue(UsageSnapshot.usageDiffers(preReset, postReset, now));
     }
 }

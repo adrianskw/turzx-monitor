@@ -96,18 +96,25 @@ final class UsagePanel {
         float scale = Math.max(1f, context.getResources().getConfiguration().fontScale);
         int rowPitch = tall ? dp(context, R.dimen.provider_row_height_tall) + dp(context, R.dimen.provider_row_gap_tall)
                 : dp(context, R.dimen.provider_row_height) + dp(context, R.dimen.provider_row_gap);
-        int used = dp(context, R.dimen.panel_header_height)
+        int fixedOverhead = dp(context, R.dimen.panel_header_height)
                 + (providers.isEmpty() ? 0 : dp(context, R.dimen.usage_columns_height))
-                + providerRows(providers) * rowPitch
                 + dp(context, R.dimen.agent_header_height)
                 + dp(context, R.dimen.agent_divider_height)
                 + 2 * dp(context, R.dimen.agent_divider_margin)
                 + 2 * dp(context, R.dimen.panel_padding_vertical);
-        return Math.round(widgetHeight / scale) - used;
+        return computeAgentSpace(widgetHeight, scale, providerRows(providers), rowPitch, fixedOverhead);
+    }
+
+    static int computeAgentSpace(int widgetHeight, float fontScale, int providerRows, int rowPitch, int fixedOverhead) {
+        if (widgetHeight <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        float safeScale = Math.max(1f, fontScale);
+        return Math.round(widgetHeight / safeScale) - (fixedOverhead + providerRows * rowPitch);
     }
 
     /** Provider rows in the panel: Antigravity's Argon pool takes a second one. */
-    private static int providerRows(List<Provider> providers) {
+    static int providerRows(List<Provider> providers) {
         int rows = 0;
         for (Provider provider : providers) {
             rows += provider.argon() != null ? 2 : 1;
@@ -186,12 +193,11 @@ final class UsagePanel {
         sessions.sort(Comparator.comparing(Agent::state));
         // Two-line rows while they fit; otherwise as many one-line rows as possible, with the
         // leftover height spent on giving the first few sessions their second line.
-        int rowLimit = widget ? Math.min(MAX_AGENT_ROWS, sessions.size()) : sessions.size();
-        int compactHeight = dp(context, R.dimen.agent_row_compact_height);
-        int fullHeight = dp(context, R.dimen.agent_row_height);
-        int shown = Math.max(0, Math.min(rowLimit, height / compactHeight));
-        int fullRows = widget ? Math.min(shown,
-                Math.max(0, height - shown * compactHeight) / (fullHeight - compactHeight)) : shown;
+        int[] rowCounts = computeAgentRowCounts(sessions.size(), MAX_AGENT_ROWS, height,
+                dp(context, R.dimen.agent_row_compact_height),
+                dp(context, R.dimen.agent_row_height), widget);
+        int shown = rowCounts[0];
+        int fullRows = rowCounts[1];
         int total = snapshot.agentCount;
         UsageSnapshot.AgentCounts counts = snapshot.agentCounts;
         List<String> activity = new ArrayList<>(3);
@@ -216,6 +222,17 @@ final class UsagePanel {
             panel.addView(R.id.agent_list, agentView(context, sessions.get(index),
                     stale ? observedAt : now, index < fullRows, stale));
         }
+    }
+
+    static int[] computeAgentRowCounts(int totalSessions, int maxRows, int height,
+                                       int compactHeight, int fullHeight, boolean widget) {
+        int rowLimit = widget ? Math.min(maxRows, totalSessions) : totalSessions;
+        int shown = compactHeight <= 0 ? rowLimit
+                : Math.max(0, Math.min(rowLimit, height / compactHeight));
+        int fullRows = !widget ? shown
+                : fullHeight <= compactHeight ? shown
+                : Math.min(shown, Math.max(0, height - shown * compactHeight) / (fullHeight - compactHeight));
+        return new int[] {shown, fullRows};
     }
 
     private static RemoteViews agentView(Context context, Agent agent, long now, boolean full, boolean stale) {
@@ -362,9 +379,12 @@ final class UsagePanel {
         String timer = due ? context.getString(dev.turzx.usage.common.R.string.quota_reset_due)
                 : minutes < 0 ? "" : resetTime(context, minutes);
         view.setTextViewText(R.id.quota_timer, timer);
+        String window = context.getString(label);
         view.setContentDescription(R.id.quota_row, due
-                ? context.getString(R.string.agent_row_detail, usage, timer) : minutes < 0 ? usage
-                : context.getString(R.string.quota_description, context.getString(label), quota.usedPercent(), timer));
+                ? context.getString(R.string.agent_row_detail,
+                        context.getString(R.string.window_usage, window, quota.usedPercent()), timer)
+                : minutes < 0 ? context.getString(R.string.window_usage, window, quota.usedPercent())
+                : context.getString(R.string.quota_description, window, quota.usedPercent(), timer));
         view.setProgressBar(R.id.quota_bar, 1000, quota.usedPercent() * 10, false);
         if (quota.pacePercent() >= 0) {
             view.setInt(R.id.quota_bar, "setSecondaryProgress", Math.max(4, quota.pacePercent() * 10));
@@ -376,8 +396,8 @@ final class UsagePanel {
     }
 
     /**
-     * "43%" in bold primary ink; the column header names the 5h and 7d windows. Argon has no
-     * column of its own, so its row keeps a smaller "Argon" label.
+     * "43%" in bold, with red reserved for an exhausted window. Headers name the 5h and 7d
+     * columns. The Argon row keeps a smaller "Argon" label.
      */
     private static CharSequence usageLabel(Context context, Quota quota, int label) {
         boolean labelled = label == dev.turzx.usage.common.R.string.argon;
@@ -385,14 +405,14 @@ final class UsagePanel {
         if (quota == null) {
             return labelled ? context.getString(R.string.window_unavailable, window) : "—";
         }
-        String text = labelled ? context.getString(R.string.window_usage, window, quota.usedPercent())
-                : context.getString(R.string.percent, quota.usedPercent());
+        String text = labelled ? context.getString(R.string.window_usage, window, quota.shownPercent())
+                : context.getString(R.string.percent, quota.shownPercent());
         SpannableString highlighted = new SpannableString(text);
         int digits = labelled ? text.lastIndexOf(' ') + 1 : 0;
         if (labelled) {
             highlighted.setSpan(new RelativeSizeSpan(0.72f), 0, digits, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        highlighted.setSpan(new ForegroundColorSpan(context.getColor(dev.turzx.usage.common.R.color.text_primary)),
+        highlighted.setSpan(new ForegroundColorSpan(context.getColor(quota.percentTextColor())),
                 digits, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         highlighted.setSpan(new StyleSpan(Typeface.BOLD), digits, text.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);

@@ -28,9 +28,13 @@ final class UsageSnapshot {
             return resetAt > 0 && resetAt <= now;
         }
 
-        /** Two digits at most, as on the desktop: a spent quota reads 99%, and the bar shows the rest. */
+        /** Two digits at most, as on the desktop. The bar uses the actual percentage. */
         int shownPercent() {
             return Math.max(0, Math.min(99, usedPercent));
+        }
+
+        int percentTextColor() {
+            return usedPercent >= 100 ? R.color.quota_exhausted : R.color.text_primary;
         }
 
         /**
@@ -214,6 +218,18 @@ final class UsageSnapshot {
 
     boolean hasWaiting() {
         return !agentsStale && agentCounts.waiting() > 0;
+    }
+
+    /** Compare a polled or pushed reply with the cache. Cursors only apply within an epoch. */
+    boolean isOlderThan(String cachedEpoch, long cachedSample, long cachedRev,
+                        boolean requestStartedEarlier, boolean replyReceivedEarlier) {
+        if (!epoch.equals(cachedEpoch)) {
+            return requestStartedEarlier;
+        }
+        if (sample >= 0 && cachedSample >= 0) {
+            return sample <= cachedSample;
+        }
+        return rev < cachedRev || (rev == cachedRev && replyReceivedEarlier);
     }
 
     /** Whether the watch's agent list differs between two readings (null: none). */
