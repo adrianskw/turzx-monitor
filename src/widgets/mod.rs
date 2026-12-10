@@ -27,13 +27,11 @@ pub const KINDS: [&str; 11] = [
     "weather",
 ];
 
-/// Make a widget. `partner` is the time card an `align = "time"` clock_weather matches;
-/// `sources` are the cpu/gpu widgets made so far (for the agents' graphs).
+/// Make a widget. `partner` is the time card an `align = "time"` clock_weather matches.
 pub fn make(
     kind: &str,
     opts: Opts,
     partner: Option<(Opts, i32, i32)>,
-    _sources: Vec<(String, Arc<dyn Widget>)>,
     sample: bool,
 ) -> Result<Arc<dyn Widget>, String> {
     Ok(match kind {
@@ -66,9 +64,9 @@ mod tests {
     #[test]
     fn registry_constructs_every_declared_kind_and_rejects_unknown() {
         for kind in KINDS {
-            let w = make(kind, Opts::default(), None, Vec::new(), true).unwrap();
+            let w = make(kind, Opts::default(), None, true).unwrap();
             assert_eq!(w.kind(), kind);
         }
-        assert!(make("nonexistent_widget", Opts::default(), None, Vec::new(), true).is_err());
+        assert!(make("nonexistent_widget", Opts::default(), None, true).is_err());
     }
 }

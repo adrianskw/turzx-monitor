@@ -386,12 +386,7 @@ pub fn load_config_str(text: &str, sample: bool) -> Result<Config, String> {
         } else {
             None
         };
-        let sources: Vec<(String, Arc<dyn Widget>)> = slots
-            .iter()
-            .filter(|s| matches!(s.widget.kind(), "cpu" | "gpu"))
-            .map(|s| (s.widget.kind().to_string(), s.widget.clone()))
-            .collect();
-        let widget = widgets::make(kind, opts.clone(), partner, sources, sample)
+        let widget = widgets::make(kind, opts.clone(), partner, sample)
             .map_err(|e| format!("{label}: {e}"))?;
         slots.push(Slot::new(widget, opts.clone(), *bx, *frame));
     }
@@ -823,6 +818,9 @@ impl App {
         self.night_brightness = night_brightness;
         self.location = loc;
         self.follow_session = truthy(&self.cfg, "follow_session", true) && self.preview.is_none();
+        if !self.follow_session {
+            self.mode = Mode::On;
+        }
         if let Some(c) = &self.companion {
             c.set_away(!self.follow_session || self.mode != Mode::On);
         }
@@ -835,10 +833,9 @@ impl App {
         self.theme_mtime = self.theme_stamp();
         self.next_sun_check = 0.0;
         self.update_sun(now);
-        if self.mode == Mode::On
-            && let Some(d) = self.display.as_mut()
-        {
-            d.set_brightness(self.brightness)?;
+        let level = self.brightness_for(self.mode);
+        if let Some(d) = self.display.as_mut() {
+            d.set_brightness(level)?;
         }
         if self.screen_visible() {
             self.repaint()?;
@@ -917,7 +914,7 @@ impl App {
             }
             Event::Session(new) => {
                 self.session_in_flight = false;
-                if new != self.mode {
+                if self.follow_session && new != self.mode {
                     self.apply_mode(new)?;
                 }
             }
@@ -1446,10 +1443,11 @@ mod tests {
         let _ = std::fs::remove_file(&out);
     }
 
+    #[derive(Default)]
     struct RecordingDisplay {
         fulls: usize,
         regions: Vec<(i32, i32, i32, i32)>,
-        brightness: Vec<i64>,
+        brightness: Arc<Mutex<Vec<i64>>>,
         needs_full: bool,
         fail_region: bool,
     }
@@ -1470,13 +1468,39 @@ mod tests {
         }
 
         fn set_brightness(&mut self, percent: i64) -> io::Result<()> {
-            self.brightness.push(percent);
+            self.brightness.lock().unwrap().push(percent);
             Ok(())
         }
 
         fn needs_full(&self) -> bool {
             self.needs_full
         }
+    }
+
+    #[test]
+    fn layout_reload_applies_dim_level_and_can_wake_a_locked_display() {
+        let _font = theme::TEST_FONT_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("turzx-session-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("colors.toml"), "").unwrap();
+        let layout = dir.join("layout.toml");
+        let mut app = App::new(load_config_str("", true).unwrap(), None, None).unwrap();
+        let display = RecordingDisplay::default();
+        let levels = display.brightness.clone();
+        app.display = Some(Box::new(display));
+        app.layout_file = Some(layout.clone());
+        for (follow, mode, expected) in [(true, Mode::Dim, 17), (false, Mode::Off, 58)] {
+            std::fs::write(&layout, format!(
+                "[display]\ntheme = {dir:?}\nfollow_session = {follow}\ndim_brightness = 17\nbrightness = 58\n"
+            )).unwrap();
+            app.layout_mtime = None;
+            app.mode = mode;
+            app.reload_layout(now()).unwrap();
+            assert_eq!(levels.lock().unwrap().last(), Some(&expected));
+        }
+        app.handle_event(Event::Session(Mode::Off), now()).unwrap();
+        assert!(app.screen_visible(), "a late lock result turned the screen off again");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1502,7 +1526,7 @@ mod tests {
         app.display = Some(Box::new(RecordingDisplay {
             fulls: 0,
             regions: Vec::new(),
-            brightness: Vec::new(),
+            brightness: Default::default(),
             needs_full: false,
             fail_region: false,
         }));
@@ -1515,7 +1539,7 @@ mod tests {
         app.display = Some(Box::new(RecordingDisplay {
             fulls: 0,
             regions: Vec::new(),
-            brightness: Vec::new(),
+            brightness: Default::default(),
             needs_full: false,
             fail_region: true,
         }));
