@@ -53,13 +53,18 @@ object Weather {
         }
         return runCatching {
             val json = fetch(lat, lon, context.fahrenheit())
-            prefs.edit { putString("json", json).putFloat("lat", lat.toFloat()).putFloat("lon", lon.toFloat()) }
-            parse(json)
+            cacheForecast(json) { valid ->
+                prefs.edit { putString("json", valid).putFloat("lat", lat.toFloat()).putFloat("lon", lon.toFloat()) }
+            }
         }.getOrElse {
             Log.w(TAG, "forecast fetch failed", it)
             cached
         }
     }
+
+    /** Commit only an answer the tile can render. A bad response leaves the offline copy usable. */
+    internal fun cacheForecast(json: String, save: (String) -> Unit): Forecast =
+        parse(json).also { save(json) }
 
     fun cached(context: Context): Forecast? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

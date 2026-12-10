@@ -1,8 +1,10 @@
 package com.adrianskw.watch.weather
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -32,6 +34,18 @@ class ForecastTest {
         .toString()
 
     private fun at(date: String, hour: Int) = Instant.ofEpochSecond(midnight(date) + hour * 3600L)
+
+    @Test
+    fun anIncompleteRefreshKeepsTheLastRenderableForecastOnDisk() {
+        var saved = ""
+        Weather.cacheForecast(answer) { saved = it }
+        val incomplete = JSONObject(answer).apply { remove("hourly") }.toString()
+        assertThrows(JSONException::class.java) {
+            Weather.cacheForecast(incomplete) { saved = it }
+        }
+        assertEquals(answer, saved)
+        assertEquals(56, Weather.parse(saved).temp)
+    }
 
     @Test
     fun pastHoursAndDaysDropOffAndTodayGivesTheHighAndLow() {
