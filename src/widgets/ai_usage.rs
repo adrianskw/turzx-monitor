@@ -547,7 +547,14 @@ fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, Strin
             return Err("ValueError".into());
         }
         if end <= at {
-            return Ok((0, "not started".into())); // reset since: unused until the next reply
+            if name == "seven_day" {
+                // The weekly window runs on a fixed weekly schedule (it ended Tue 18:00 and
+                // the next one ended Tue 18:00 a week later, though first used hours after):
+                // count down to the next boundary instead of freezing at the full week.
+                let next = end + WEEK * ((at - end) / WEEK).floor() + WEEK;
+                return Ok((0, format!("{}s", (next - at) as i64)));
+            }
+            return Ok((0, "not started".into())); // the 5h window starts with the next reply
         }
         Ok((
             quota_percent(used),
@@ -1974,7 +1981,23 @@ print(json.dumps({"id": request["id"], "result": {
             panic!("usage expected")
         };
         assert_eq!((five, r5.as_str()), (13, "3600s"));
-        assert_eq!((seven, r7.as_str()), (0, "not started"), "reset since the reading");
+        let left = 500.0 + WEEK - 1000.0;
+        assert_eq!((seven, r7), (0, format!("{left}s")), "next weekly boundary, still moving");
+        let Ok(Value::Usage(_, _, _, later)) = parse_claude_limits(&data, 1000.0 + 3600.0) else {
+            panic!("usage expected")
+        };
+        assert_eq!(later, format!("{}s", left - 3600.0), "the countdown runs without new readings");
+        let Ok(Value::Usage(_, _, _, two_weeks)) = parse_claude_limits(&data, 500.0 + WEEK + 10.0)
+        else {
+            panic!("usage expected")
+        };
+        assert_eq!(two_weeks, format!("{}s", WEEK - 10.0), "a missed boundary rolls on a week");
+        let mut lapsed = data.clone();
+        lapsed["five_hour"]["resets_at"] = serde_json::json!(900.0);
+        let Ok(Value::Usage(_, _, r5, _)) = parse_claude_limits(&lapsed, 1000.0) else {
+            panic!("usage expected")
+        };
+        assert_eq!(r5, "not started", "the 5h window waits for the next reply");
         let mut partial = data;
         partial["seven_day"] = serde_json::Value::Null;
         let Ok(Value::Usage(_, _, _, r7)) = parse_claude_limits(&partial, 1000.0) else {

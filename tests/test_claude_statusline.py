@@ -71,6 +71,17 @@ class StatusLine(unittest.TestCase):
         saved = self.run_with({"rate_limits": {"five_hour": started}}, NOW + 1)
         self.assertEqual(saved["five_hour"], started)
 
+    def test_partial_callback_preserves_expired_weekly_anchor_until_replaced(self):
+        weekly = {"used_percentage": 98, "resets_at": NOW}
+        self.run_with({"rate_limits": {"seven_day": weekly}}, NOW - 1)
+        update = {"five_hour": {"used_percentage": 2, "resets_at": NOW + 300}}
+        for missing in [None, dict(weekly, resets_at=NOW - 100)]:
+            update["seven_day"] = missing
+            saved = self.run_with({"rate_limits": update}, NOW + 1)
+            self.assertEqual(saved["seven_day"], weekly)
+        update["seven_day"] = {"used_percentage": 1, "resets_at": NOW + 604800}
+        self.assertEqual(self.run_with({"rate_limits": update}, NOW + 2)["seven_day"], update["seven_day"])
+
     def test_nothing_to_save_leaves_the_last_reading(self):
         before = self.run_with({"rate_limits": {
             "five_hour": {"used_percentage": 1, "resets_at": NOW + 60},

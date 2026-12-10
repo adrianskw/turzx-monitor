@@ -69,7 +69,11 @@ def save_limits(path, reading):
     for name, current in reading.items():
         if current is None or current["resets_at"] <= now:
             previous = window(old, name)
-            if previous is not None and previous["resets_at"] > now:
+            # The weekly boundary remains useful after expiry. The desktop projects
+            # it forward until the next callback supplies a newer weekly deadline.
+            if previous is not None and (previous["resets_at"] > now or
+                    (name == "seven_day" and
+                     (current is None or previous["resets_at"] > current["resets_at"]))):
                 reading[name] = previous
     if (observed_at is not None and 0 <= now - observed_at < REWRITE_AFTER
             and all(old.get(k) == v for k, v in reading.items())):
