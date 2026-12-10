@@ -18,7 +18,7 @@ See [docs/TESTING.md](docs/TESTING.md) for the coverage map and test commands.
   `/usr/bin/python3 -m unittest discover tests`.
 - The `turzx` systemd user service drives the screen. Apply changes with
   `cargo build --release && systemctl --user restart turzx`; logs in `journalctl --user -u turzx`.
-- Previews: `python3 scripts/preview.py --show` (the user watches an `imv` window on
+- Previews: `python3 scripts/preview.py -l compact5 --show` (the user watches an `imv` window on
   `preview.png`; render what they should see last), or
   `target/release/turzx -l <name> --preview <png> --once --sample-data`. Layout TOML edits
   hot-reload while the service runs.
@@ -44,8 +44,8 @@ See [docs/TESTING.md](docs/TESTING.md) for the coverage map and test commands.
   app and watch companion) as `:android:app`, `:android:common`, `:android:wear`:
   `cd pixel-watch && mise exec -- ./gradlew :android:wear:assembleDebug`, or
   `scripts/watch install android/wear`. Check everything with `./gradlew lint test
-  assembleDebug` (lint has no errors). JVM tests live in `:android:common`, `:android:wear`,
-  `apps/health` and `apps/weather`.
+  assembleDebug` (lint has no errors). JVM tests live in all six code modules (`:android:common`, `:android:app`,
+  `:android:wear`, `apps/health`, `apps/weather`, `apps/launcher`).
 - Shared Android resources are in `android/common`; R classes are non-transitive, so code
   names `dev.turzx.usage.common.R` for them.
 - `scripts/device_log.py` merges the desktop, phone and watch event logs into one timeline.

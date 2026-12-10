@@ -1,9 +1,10 @@
 # Desktop-driven companion updates
 
-**Desktop push** is on by default in the checkout (since 2026-12-01; not yet installed). The
-saved polling interval is the fallback, and turning the switch off polls at that interval.
-Device validation and a comparison with the polling baseline are pending: the first install
-of this build starts the trial, so steps 2 and 3 below are the check.
+**Desktop push** is on by default and running: the phone has used it since the 2026-12-01
+build (0.5.2 since 2026-12-06), and the desktop's event log shows `/v1/wait` holds, bumps and
+releases every day since. The saved polling interval is the fallback, and turning the switch
+off polls at that interval. Steps 2 and 3 below (Doze, and a day-by-day comparison with
+polling) haven't been run yet.
 
 ## Goal
 

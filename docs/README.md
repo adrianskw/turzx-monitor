@@ -8,7 +8,7 @@ Start with [STATUS.md](STATUS.md) and [MAP.md](MAP.md) when picking up work in t
 | File | Purpose |
 |---|---|
 | [STATUS.md](STATUS.md) | Live device state (what runs on desktop, phone, watch), active work, open backlog |
-| [MAP.md](MAP.md) | System data-flow diagram, task router, module/LOC inventory, audit tracker |
+| [MAP.md](MAP.md) | Data flow, task router, code map (files, lines, tests, roles), open engineering items |
 | [DESIGN.md](DESIGN.md) | USB rev C protocol quirks, render pipeline, layout/typography visual rules |
 | [TESTING.md](TESTING.md) | Full automated test commands, coverage map (Rust, Python, Gradle JVM), device checks |
 | [AUDIT.md](AUDIT.md) | 2026-12-06 repository audit: baseline counts, fixed & tested bugs, open findings, roadmap |
@@ -17,8 +17,8 @@ Start with [STATUS.md](STATUS.md) and [MAP.md](MAP.md) when picking up work in t
 
 ## Layout Previews
 
-Rendered PNG previews of committed layouts (see [layouts/](../layouts/)):
+Rendered with sample data (`turzx -l <name> --preview docs/<name>.png --once --sample-data`, refreshed 2026-12-09):
 
 - [compact5.png](compact5.png) — Active daily layout (`layouts/compact5.toml`)
 - [default.png](default.png) — Original word-labeled layout (`layouts/default.toml`)
-- [dense-vertical.png](dense-vertical.png) — Compact single-line vertical layout (`layouts/dense-vertical.toml`)
+- [dense-vertical.png](dense-vertical.png) — Dense alternative to `compact5`: forecast column, small icons, one card per provider (`layouts/dense-vertical.toml`)

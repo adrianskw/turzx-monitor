@@ -32,7 +32,8 @@ payloads get a `0x00` inserted after every 249 bytes — counting after appendin
 two-byte `0xEF 0x69` frame terminator (`src/driver.rs`), so payloads landing at
 `249..=250` raw bytes still insert the delimiter at byte 249. (The reference Python code
 chunked before appending the terminator. With this framing, live since 2026-12-06 16:59, the
-screen went from several dropped partial updates an hour to none in the first hours.) Handshake reply:
+screen went from 700–1,150 dropped partial updates a day to none in about 39 hours of screen
+time through 2026-12-09.) Handshake reply:
 `chs_5inch.dev1_rom1.88`, where `88` is the ROM version.
 
 **Pixel formats.**
@@ -61,11 +62,12 @@ the journal show how often it happens.
 If the process dies halfway through a message, the screen can be left waiting
 for bytes. It then either stalls (writes block even with CTS asserted) or resets
 and re-enumerates. Consequences:
-- Every write has a `write_timeout` (10 s), so a stall raises an error instead of
-  hanging. The main loop reconnects on `OSError`.
-- SIGTERM/SIGINT set `running = False`, so the loop exits between messages. On
-  exit the backlight goes to 0, so a stopped dashboard doesn't show a frozen
-  clock.
+- Every write waits for the port with a 10 s deadline (`Serial` in `src/driver.rs`
+  polls for `POLLOUT`), so a stall returns a timeout error instead of hanging. The main
+  loop drops the display and reconnects.
+- SIGTERM and SIGINT clear `app::RUNNING` (`src/main.rs`), so the loop exits between
+  messages. On exit the backlight goes to 0 (`src/app.rs`), so a stopped dashboard
+  doesn't show a frozen clock.
 - If the screen still wedges, unplugging and replugging it recovers it. After two minutes of
   a present but silent screen the journal says so (`display present but not answering`).
 
@@ -160,7 +162,7 @@ These come from iterating on the real panel. Keep them when adding widgets.
   new digit never shifts neighboring text. The weather temperature is °F and
   can pass 100, so it gets three digits and drops the unit.
 - **Right-align anything that can change width.** Headline percentages
-  (`big_pct` aligns to the width of "99%"), header readings (`fields_right`),
+  (capped at "99%" by `pct_text`), header readings (`fields_right`),
   the clock (time, AM/PM and date share a right edge), the weather temperature,
   RAM used/total, and network rates.
 - **Nothing resizes with its data.** The VRAM bar's length is computed from the
@@ -186,7 +188,7 @@ These come from iterating on the real panel. Keep them when adding widgets.
   clock and weather. Graphs were dropped where they added
   nothing: RAM barely moves, so its graph was a flat shaded box, and the network
   graph was just noise.
-- **Stable readouts.** Network rates are averaged over 3 samples and never drop
+- **Stable readouts.** Network rates are averaged over 2 samples (`smooth`) and never drop
   below the K unit (idle reads `0.0K/s`), so idle chatter doesn't jump between
   B, K and M.
 - **One fixed color per widget.** Bars and headline numbers don't change color
@@ -216,6 +218,10 @@ These come from iterating on the real panel. Keep them when adding widgets.
   `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`.
   A partial status line keeps the last reading for each missing window until that
   window expires. A fresh window reading replaces the cached one, including 0% usage.
+  The weekly window runs on a fixed schedule (Tuesday 18:00 local, seen 2026-12-08: the
+  next window ended exactly a week on, though first used 3.5 hours later). So when a
+  cached weekly reset passes, the card shows 0% and counts down to the same time next week;
+  the 5-hour window starts with the first message, so it reads as not started.
   Claude's saved resets: Anthropic's API
   shows them only to a known app, so `scripts/claude_resets.py` asks claude.ai's usage page
   (`/api/organizations/<org>/usage?cedar_ember=1`) with the browser's cookies, decrypted with
@@ -324,15 +330,15 @@ To prevent long-running memory growth:
 
 ## Dense vertical alternative
 
-The `dense-vertical` preset is an alternative to the `compact`
+The `dense-vertical` preset is an alternative to the `compact5`
 layout. It divides the 480 px screen into 120 / 72 / 80 / 208 px rows. The top
 row uses five vertical forecast entries so the date and clock can shrink while
 weather remains readable. CPU, GPU, and RAM use small separate icons and put
 their graphs or bars below the numbers. The two usage providers have separate
 80 px cards. A full-width agent card combines token totals and session rows;
 when no more than three sessions are active, it draws larger CPU/GPU histories
-from the already sampled hardware widgets. Dense readings allow `100%` rather
-than showing the capped `99%` used by older layouts.
+from the already sampled hardware widgets. The dense CPU, GPU and RAM readings
+allow `100%` rather than the capped `99%` of the other styles.
 
 ## Retired layouts (recoverable from git)
 

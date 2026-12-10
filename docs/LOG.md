@@ -3,6 +3,22 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-09
+
+- Documentation pass. `MAP.md` now has a code map (every Rust file, Android and watch module
+  and script with its lines, tests and role) in place of the audit tracker; `STATUS.md` lists
+  what each device runs today, with the history moved here. Fixed drift: `big_pct` (gone) in
+  README and DESIGN, Python-era driver safety text, network smoothing (2 samples), the push
+  plan still saying "not yet installed", test counts (213: 120 Rust, 36 Python, 57 JVM).
+  Refreshed `docs/*.png`. The framing fix has dropped no partial updates in about 39 hours of
+  screen time.
+
+## 2026-12-08
+
+- Claude's weekly countdown no longer freezes at the full week after a reset. The weekly
+  window is anchored (Tue 18:00 to Tue 18:00, whenever it's first used), so a passed weekly
+  reset now rolls on to the same time next week at 0% until Claude Code reports again.
+
 ## 2026-12-06
 
 - Saved resets now survive one failed poll without blinking: a reading lasts 11 minutes (two

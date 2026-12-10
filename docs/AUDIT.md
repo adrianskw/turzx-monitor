@@ -2,6 +2,13 @@
 
 Full-repository audit, remediation, and automated test expansion covering desktop Rust (`src/` and all 11 widget kinds in `src/widgets/`), Python/shell tooling (`scripts/`, `tests/`, `pixel-watch/scripts/`, `pixel-watch/design/icons/`), the Android phone & Wear companion (`android/`), Pixel Watch standalone apps & face (`pixel-watch/apps/`, `pixel-watch/watchfaces/still/`), and documentation (`docs/`). Audited on commit `c005bf3` plus the active 2026-12-06 checkout.
 
+> **Since the audit (checked 2026-12-09).** The open findings in section 3 were re-checked
+> against the code and still hold. The partial-update framing fix has dropped no partial
+> updates in about 39 hours of screen time (700–1,150 a day before), and the audited build
+> runs on the desktop, phone and watch. The suites have grown to 213 tests (120 Rust,
+> 36 Python, 57 JVM); [TESTING.md](TESTING.md) has current counts and
+> [MAP.md](MAP.md#code-map) current file sizes. The tables below are the 2026-12-06 snapshot.
+
 ---
 
 ## 1. Verified Baseline & Repository Inventory
@@ -95,7 +102,7 @@ These items were verified in code inspection and intentionally left open or defe
 - **`clock_weather` (`show = "weather"`) tick churn (`src/widgets/clock.rs`):** Defaults widget `interval = 1.0` and spawns untracked `std::thread::spawn` threads for weather fetches rather than delegating through the fixed `WorkerPool`.
 - **`ai_usage` sequential refreshes & static cached countdowns (`src/widgets/ai_usage.rs`):** `AiUsage::update` polls Claude, Codex, and Antigravity sequentially on a single worker (worst-case combined timeouts ~110 s). On cached/failed refreshes, desktop countdown strings freeze while phone/watch keep counting down from `reset_at`.
 - **`weather.rs` static maps across hot-reload (`src/widgets/weather.rs`):** Global `CACHE`/`LOCKS` maps accumulate entries across coordinate edits (negligible in normal single-location operation, bounded only by service lifetime).
-- **`agentlog.rs` size & midnight reset (`src/agentlog.rs`):** At 1,887 LOC it remains the largest core file; `read_to_end` on active session files has no byte cap, and `sessions.clear()` at local midnight resets ongoing `turn_start` durations.
+- **`agentlog.rs` size & midnight reset (`src/agentlog.rs`):** At 1,963 lines (2026-12-09) it remains the largest core file; `read_to_end` on active session files has no byte cap, and `sessions.clear()` at local midnight resets ongoing `turn_start` durations.
 - **Accept thread serialization (`src/companion.rs`):** TLS handshakes and response writes run sequentially on one accept thread (`3 s` `read_before` + `3 s` write timeout), fine on a private Tailscale/LAN endpoint unless a broken peer reconnects nonstop.
 - **Inert `layouts/compact5.toml` keys:** `temp_size = 84` with `align = "time"`, `watt_digits`/`power_*` with `power = false`, `window_labels = false` with `stacked`, `spread = true` with `margin`, and `forecast` omitting `stale = "icon"` (all harmlessly ignored, minor cleanup candidate).
 
