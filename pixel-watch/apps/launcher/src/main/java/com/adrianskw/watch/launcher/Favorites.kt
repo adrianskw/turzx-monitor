@@ -26,6 +26,12 @@ data class LauncherApp(
     val favorite: Boolean,
 )
 
+data class TileApp(
+    val label: String,
+    val component: ComponentName,
+    val favorite: Boolean,
+)
+
 internal fun <T> orderApps(
     items: Sequence<T>,
     favorites: List<String>,
@@ -51,6 +57,7 @@ fun loadApps(context: Context): List<LauncherApp> {
     val rank = FAVORITES.withIndex().associate { (i, pkg) -> pkg to i }
     val resolved = pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
         .asSequence()
+        .filter { it.activityInfo.packageName !in HIDDEN }
         .map {
             LauncherApp(
                 label = it.loadLabel(pm).toString(),
@@ -62,11 +69,30 @@ fun loadApps(context: Context): List<LauncherApp> {
     return orderApps(resolved, FAVORITES, HIDDEN, { it.component.packageName }, { it.component }, { it.label })
 }
 
+fun loadTileApps(context: Context): List<TileApp> {
+    val pm = context.packageManager
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val rank = FAVORITES.withIndex().associate { (i, pkg) -> pkg to i }
+    val resolved = pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        .asSequence()
+        .filter { it.activityInfo.packageName !in HIDDEN }
+        .map {
+            TileApp(
+                label = it.loadLabel(pm).toString(),
+                component = ComponentName(it.activityInfo.packageName, it.activityInfo.name),
+                favorite = it.activityInfo.packageName in rank,
+            )
+        }
+    return orderApps(resolved, FAVORITES, HIDDEN, { it.component.packageName }, { it.component }, { it.label })
+}
+
 fun Context.launch(component: ComponentName) {
-    startActivity(
-        Intent(Intent.ACTION_MAIN)
-            .addCategory(Intent.CATEGORY_LAUNCHER)
-            .setComponent(component)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-    )
+    runCatching {
+        startActivity(
+            Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(component)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
 }

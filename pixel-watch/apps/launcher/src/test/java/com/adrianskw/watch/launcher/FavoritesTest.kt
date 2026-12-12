@@ -34,5 +34,8 @@ class FavoritesTest {
             listOf("com.example.fav1", "com.example.fav2", "com.example.alpha", "com.example.zeta"),
             ordered.map { it.pkg },
         )
+
+        val tileApp = TileApp("Weather", android.content.ComponentName("com.adrianskw.watch.weather", ".MainActivity"), true)
+        assertEquals("Weather", tileApp.label)
     }
 }
