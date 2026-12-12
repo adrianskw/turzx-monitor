@@ -27,8 +27,15 @@ pub struct Memory {
 impl Memory {
     pub fn new(opts: Opts) -> Result<Memory, String> {
         crate::theme::current().role(opts.str_or("color", "cyan"))?;
-        if opts.num("size", 30.0) <= 0.0 || opts.int("detail_size", 18) <= 0 {
-            return Err("size must be positive".into());
+        for (name, default) in [("size", 30.0), ("detail_size", 18.0)] {
+            let err = || format!("{name} must be positive");
+            if matches!(opts.get(name), Some(toml::Value::Boolean(_))) {
+                return Err(err());
+            }
+            let val = opts.try_num(name, default).map_err(|_| err())?;
+            if !val.is_finite() || val <= 0.0 {
+                return Err(err());
+            }
         }
         let interval = interval(&opts, 2.0)?;
         let n = smooth(&opts, "smooth", interval, 2.0)?;
@@ -228,10 +235,11 @@ fn is_physical_interface(name: &str) -> bool {
 
 impl Network {
     pub fn new(opts: Opts) -> Result<Network, String> {
-        let n = opts.int("smooth", 2); // samples at 1 s each
-        if n <= 0 {
-            return Err("smooth must be a positive number of samples".into());
-        }
+        let n = match opts.get("smooth") {
+            None => 2,
+            Some(toml::Value::Integer(n)) if (1..=3600).contains(n) => *n,
+            Some(_) => return Err("smooth must be an integer between 1 and 3600".into()),
+        };
         Ok(Network {
             interval: interval(&opts, 1.0)?,
             iface: opts.str("interface").map(String::from),
@@ -349,6 +357,8 @@ mod tests {
     fn memory_styles_and_mem_numbers_toggle() {
         assert!(Memory::new(opts("color = \"bad\"")).is_err());
         assert!(Memory::new(opts("size = 0")).is_err());
+        assert!(Memory::new(opts("size = \"bad\"")).is_err());
+        assert!(Memory::new(opts("detail_size = 0")).is_err());
 
         let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
         for style in ["", "style = \"dense\"", "style = \"vertical\"", "style = \"card\"", "style = \"strip\""] {
@@ -373,6 +383,9 @@ mod tests {
     #[test]
     fn network_filters_virtual_interfaces_and_computes_smoothed_kbps() {
         assert!(Network::new(opts("smooth = 0")).is_err());
+        assert!(Network::new(opts("smooth = 3601")).is_err());
+        assert!(Network::new(opts("smooth = true")).is_err());
+        assert!(Network::new(opts("smooth = \"fast\"")).is_err());
         let raw = HashMap::from([
             ("lo".into(), (1000.0, 1000.0)),
             ("docker0".into(), (1000.0, 1000.0)),

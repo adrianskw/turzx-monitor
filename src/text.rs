@@ -89,6 +89,9 @@ impl Drop for Font {
 
 impl Font {
     pub fn open(path: &str, size: i32, layout_size: f64) -> Result<Font, String> {
+        if size <= 0 {
+            return Err("font size must be positive".into());
+        }
         let _lock = ft_lock();
         let lib = _lock.0;
         let cpath = CString::new(path).map_err(|e| e.to_string())?;
@@ -303,7 +306,7 @@ fn blit_ft_bitmap(
     if abs_pitch < width || buf.len() < rows * abs_pitch {
         return;
     }
-    let x0 = (-xx).max(0) as usize;
+    let x0 = (-(xx as i64)).max(0) as usize;
     let x1 = (width as i64).min(im.w as i64 - xx as i64).max(0) as usize;
     if x0 >= x1 {
         return;
@@ -338,6 +341,8 @@ mod tests {
     fn font_open_rejects_missing_file_nul_bytes_and_nonpositive_sizes() {
         assert!(Font::open("/nonexistent/turzx_missing.ttf", 16, 16.0).is_err());
         assert!(Font::open("bad\0path.ttf", 16, 16.0).is_err());
+        assert!(Font::open("/nonexistent/turzx_missing.ttf", 0, 0.0).is_err());
+        assert!(Font::open("/nonexistent/turzx_missing.ttf", -1, -1.0).is_err());
     }
 
     #[test]

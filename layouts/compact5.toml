@@ -38,7 +38,6 @@ arrangement = "row"
 show = "weather"
 forecast = false
 units = "imperial"
-temp_size = 84
 hilo_size = 18
 hilo_style = "below"    # high, low and humidity on one line under the temperature
 icon_left = true
@@ -52,21 +51,18 @@ units = "imperial"
 hours = 7
 columns = 1
 fill = true             # fonts and icons sized to the rows
+stale = "icon"
 
 [[widget]]
 type = "cpu"
 box = [0, 110, 315, 110]
 ram = "inline"          # RAM bar in the headline, after the icon
-cores = false           # no per-core bars
 power = false
 label = ""
 temp_unit = "°"
 size = 30
-watt_digits = 3
 temp_warn = 75
 temp_crit = 85
-power_warn = 60
-power_crit = 80
 
 [[widget]]
 type = "gpu"
@@ -78,14 +74,11 @@ temp_unit = "°"
 size = 30
 temp_warn = 75
 temp_crit = 83
-power_warn = 180
-power_crit = 210
 
 [[widget]]
 type = "ai_usage"
 box = [0, 220, 315, 260]
 providers = ["claude", "codex", "agy"]  # agy: Gemini and Argon quota pools
-window_labels = false
 arrangement = "stacked"
 pace_7d = "workweek"    # 7d tick follows a routine: work 9-18 weekdays, lighter mornings,
                         # evenings (0.25) and weekends (0.15), none while asleep (1-7)
@@ -107,6 +100,5 @@ detail_rows = 5         # up to 5 sessions: two lines each (model, context-fill 
 grow = true             # 1 session: the card to itself; 2: half each, same lines
 sleepy = true           # no sessions: the Claude, Codex and agy icons doze, z's drifting up
 nudge = true            # 1 session: a vine creeps along under it, overgrown after 30 min solo
-spread = true           # compact rows share out the card height
 context_bar = true      # compact rows: context tokens + a slim fill bar between name and timer
 waiting = true          # bell + magenta timer when a session is stopped on a prompt or question

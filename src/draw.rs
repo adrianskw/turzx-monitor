@@ -290,8 +290,10 @@ pub fn rectangle(
         for i in 0..width {
             hline(im, x0, y0 + i, x1, ink);
             hline(im, x0, y1 - i, x1, ink);
-            line(im, x1 - i, y0 + width, x1 - i, y1 - width + 1, ink);
-            line(im, x0 + i, y0 + width, x0 + i, y1 - width + 1, ink);
+            if y0 + width <= y1 - width + 1 {
+                line(im, x1 - i, y0 + width, x1 - i, y1 - width + 1, ink);
+                line(im, x0 + i, y0 + width, x0 + i, y1 - width + 1, ink);
+            }
         }
     }
 }
@@ -815,7 +817,7 @@ pub fn ellipse(
     if a < 0 || b < 0 {
         return;
     }
-    let width = if fill { a + b } else { width };
+    let width = if fill { a + b + 1 } else { width };
     let mut st = EllipseState::new(a, b, width);
     while let Some((ex0, y, ex1)) = st.next() {
         hline(
@@ -841,6 +843,9 @@ pub fn arc(
     ink: &[u8],
     width: i32,
 ) {
+    if !start.is_finite() || !end.is_finite() {
+        return;
+    }
     let (start, end) = normalize_angles(start, end);
     if start + 360.0 == end {
         ellipse(im, x0, y0, x1, y1, ink, false, width);
@@ -871,6 +876,9 @@ pub fn pieslice(
     fill: bool,
     width: i32,
 ) {
+    if !start.is_finite() || !end.is_finite() {
+        return;
+    }
     let (start, end) = normalize_angles(start, end);
     if start + 360.0 == end {
         ellipse(im, x0, y0, x1, y1, ink, fill, width);
@@ -938,6 +946,12 @@ pub fn rounded_rectangle(im: &mut Image, xy: (f64, f64, f64, f64), radius: f64, 
         return;
     }
     let mut d = (fx1 - fx0).min(fy1 - fy0).min(radius * 2.0);
+    if d <= 0.0 {
+        rectangle(
+            im, fx0 as i32, fy0 as i32, fx1 as i32, fy1 as i32, ink, true, 0,
+        );
+        return;
+    }
     let (x0, y0, x1, y1) = (pyround(fx0), pyround(fy0), pyround(fx1), pyround(fy1));
     let full_x = d >= (x1 - x0 - 1) as f64;
     if full_x {
@@ -950,12 +964,6 @@ pub fn rounded_rectangle(im: &mut Image, xy: (f64, f64, f64, f64), radius: f64, 
     if full_x && full_y {
         ellipse(
             im, fx0 as i32, fy0 as i32, fx1 as i32, fy1 as i32, ink, true, 1,
-        );
-        return;
-    }
-    if d <= 0.0 {
-        rectangle(
-            im, fx0 as i32, fy0 as i32, fx1 as i32, fy1 as i32, ink, true, 0,
         );
         return;
     }
@@ -1002,7 +1010,7 @@ pub fn rounded_rectangle(im: &mut Image, xy: (f64, f64, f64, f64), radius: f64, 
 /// ImageDraw.line on float points (truncated as Pillow's C layer does), with
 /// joint="curve" pies at the joints of wide lines.
 pub fn polyline(im: &mut Image, pts: &[(f64, f64)], ink: &[u8], width: i32, curve: bool) {
-    if width == 0 {
+    if width <= 0 {
         return;
     }
     let ipts: Vec<(i32, i32)> = pts.iter().map(|&(x, y)| (x as i32, y as i32)).collect();

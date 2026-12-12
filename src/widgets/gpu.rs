@@ -155,28 +155,34 @@ impl Gpu {
             }),
         };
         if !sample {
-            gpu.connect(&mut gpu.state.lock().unwrap());
+            gpu.connect();
         }
         Ok(gpu)
     }
 
-    fn connect(&self, s: &mut State) {
+    fn connect(&self) {
         let Some(lib) = nvml() else { return };
-        if mono() < s.next_init {
-            return;
+        {
+            let s = self.state.lock().unwrap();
+            if s.device != Device::None || mono() < s.next_init {
+                return;
+            }
         }
         if !nvml_init(lib) {
+            let mut s = self.state.lock().unwrap();
             s.device = Device::None;
             s.next_init = mono() + RETRY_DELAY;
             return;
         }
         let mut h: Handle = std::ptr::null_mut();
-        if unsafe { (lib.handle_by_index)(self.index, &mut h) } != 0 || h.is_null() {
+        let ok = unsafe { (lib.handle_by_index)(self.index, &mut h) } == 0 && !h.is_null();
+        let mut s = self.state.lock().unwrap();
+        if ok {
+            s.device = Device::Live(h as usize);
+        } else {
             s.device = Device::None;
             s.next_init = mono() + RETRY_DELAY;
-            return;
         }
-        s.device = Device::Live(h as usize);
     }
 
     fn draw_dense(&self, d: &mut D, w: f64, h: f64, s: &State) {
@@ -255,14 +261,16 @@ impl Widget for Gpu {
     }
 
     fn update(&self) {
-        let mut s = self.state.lock().unwrap();
-        if s.device == Device::None {
-            self.connect(&mut s);
-        }
-        let (Device::Live(h), Some(lib)) = (s.device, nvml()) else {
-            return;
+        self.connect();
+        let handle = {
+            let s = self.state.lock().unwrap();
+            match s.device {
+                Device::Live(h) => h,
+                _ => return,
+            }
         };
-        let h = h as Handle;
+        let Some(lib) = nvml() else { return };
+        let h = handle as Handle;
         let (mut util, mut temp, mut mem) =
             (Utilization::default(), 0 as c_uint, MemoryInfo::default());
         let failed = unsafe {
@@ -271,8 +279,21 @@ impl Widget for Gpu {
                 || (lib.memory)(h, &mut mem) != 0
         };
         if failed {
-            s.device = Device::None;
-            s.next_init = mono() + RETRY_DELAY;
+            let mut s = self.state.lock().unwrap();
+            if s.device == Device::Live(handle) {
+                s.device = Device::None;
+                s.next_init = mono() + RETRY_DELAY;
+            }
+            return;
+        }
+        let power_w = if self.opts.truthy("power", true) {
+            let mut mw: c_uint = 0;
+            (unsafe { (lib.power)(h, &mut mw) } == 0).then_some(mw as f64 / 1000.0)
+        } else {
+            None
+        };
+        let mut s = self.state.lock().unwrap();
+        if s.device != Device::Live(handle) {
             return;
         }
         let g = s.graph_avg.add(util.gpu as f64); // graph: rolling mean over `graph_smooth` s
@@ -280,13 +301,7 @@ impl Widget for Gpu {
         s.history.push_back(g);
         s.util = s.avg_util.add(util.gpu as f64);
         s.temp = s.avg_temp.add(temp as f64);
-        s.power = None;
-        if self.opts.truthy("power", true) {
-            let mut mw: c_uint = 0;
-            if unsafe { (lib.power)(h, &mut mw) } == 0 {
-                s.power = Some(s.avg_power.add(mw as f64 / 1000.0));
-            } // power is optional; keep the other GPU readings
-        }
+        s.power = power_w.map(|w| s.avg_power.add(w));
         (s.mem_used, s.mem_total) = (mem.used as f64, mem.total as f64);
     }
 

@@ -6,15 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use chrono::NaiveDateTime;
 
-use crate::img::Rgb;
 use crate::sun;
 use crate::text::Font;
 use crate::theme::{self, D, bold, f0, px, pyround, regular, size_of};
 use crate::util::{from_ts, local_now, local_ts, mono, strftime};
 use crate::widget::{Opts, Widget, interval};
-use crate::widgets::weather::{Hour, Snapshot, WeatherSource, deg_for, glyph, hour_label};
-
-const HUMIDITY: &str = "\u{F058E}";
+use crate::widgets::weather::{
+    HUMIDITY, Hour, Snapshot, WeatherSource, day_color, deg_for, glyph, hour_label,
+};
 
 fn bb(f: &Font, s: &str) -> (f64, f64, f64, f64) {
     f.bbox(s)
@@ -142,7 +141,6 @@ impl ClockWeather {
                 }
             }
         }
-        let interval = interval(&opts, 1.0)?;
         let mut weather_opts = opts.clone();
         if let Some(wi) = weather_opts.0.remove("weather_interval") {
             weather_opts.0.insert("interval".into(), wi);
@@ -150,6 +148,12 @@ impl ClockWeather {
             weather_opts.0.remove("interval");
         }
         let weather = Arc::new(WeatherSource::new(&weather_opts, 600.0)?);
+        let default_interval = if opts.is("show", "weather") {
+            weather.interval
+        } else {
+            1.0
+        };
+        let interval = interval(&opts, default_interval)?;
         Ok(ClockWeather {
             opts,
             interval,
@@ -168,10 +172,6 @@ impl ClockWeather {
 
     fn fmt(&self) -> &str {
         self.opts.str_or("format", "%-I:%M")
-    }
-
-    fn color_for_day(d: &D, is_day: i64) -> Rgb {
-        if is_day != 0 { d.t.orange } else { d.t.magenta }
     }
 
     // ---- style = "band" ----
@@ -232,7 +232,7 @@ impl ClockWeather {
         let temp_f = bold(o.int("temp_size", 60) as f64);
         let icon_f = regular(px(size_of(&temp_f) * 0.62) as f64);
         let (ix0, iy0, ix1, iy1) = bb(&icon_f, icon);
-        let c = Self::color_for_day(d, snap.is_day);
+        let c = day_color(d, snap.is_day);
         d.text(x - ix0, h / 2.0 - (iy0 + iy1) / 2.0, icon, &icon_f, c);
         x += ix1 - ix0 + 8.0;
         let temp = format!("{}°", f0(snap.temperature));
@@ -294,7 +294,7 @@ impl ClockWeather {
                 (
                     glyph(hr.code, hr.is_day).to_string(),
                     &gf,
-                    Self::color_for_day(d, hr.is_day),
+                    day_color(d, hr.is_day),
                     h * 0.5,
                 ),
                 (format!("{}{deg}", f0(hr.temp)), &vf, text, h * 0.77),
@@ -310,6 +310,7 @@ impl ClockWeather {
 
     /// Small clock, separate current conditions, and five hourly rows.
     fn draw_dense(&self, d: &mut D, w: f64, h: f64) {
+        let shown_hours = self.opts.int("hours", 5).clamp(0, 5) as usize;
         let (clock_end, forecast_start) = (222.0, w - 189.0);
         let (text, muted, track) = (d.t.text, d.t.muted, d.t.track);
         d.line(
@@ -317,11 +318,13 @@ impl ClockWeather {
             track,
             1,
         );
-        d.line(
-            &[(forecast_start, 10.0), (forecast_start, h - 11.0)],
-            track,
-            1,
-        );
+        if shown_hours > 0 {
+            d.line(
+                &[(forecast_start, 10.0), (forecast_start, h - 11.0)],
+                track,
+                1,
+            );
+        }
         let pad = d.t.pad as f64;
         let now = self.now();
         let stamp = strftime(&now, self.fmt());
@@ -347,7 +350,7 @@ impl ClockWeather {
             d.text(clock_end + 10.0, 42.0, &msg, &regular(18.0), muted);
             return;
         };
-        let c = Self::color_for_day(d, snap.is_day);
+        let c = day_color(d, snap.is_day);
         d.text(
             clock_end + 8.0,
             12.0,
@@ -362,7 +365,12 @@ impl ClockWeather {
             &bold(65.0),
             text,
         );
-        let right = forecast_start - 13.0;
+        let pad = d.t.pad as f64;
+        let right = if shown_hours == 0 {
+            w - pad
+        } else {
+            forecast_start - 13.0
+        };
         let f = bold(22.0);
         let (red, cyan, yellow) = (d.t.red, d.t.cyan, d.t.yellow);
         d.text_right(right, 9.0, &format!("↑{}°", f0(snap.high)), &f, red);
@@ -372,7 +380,7 @@ impl ClockWeather {
         if let Some(age) = self.weather.freshness_text(&snap) {
             d.text(clock_end + 10.0, h - 23.0, &age, &regular(13.0), yellow);
         }
-        for (i, hr) in snap.hours.iter().take(5).enumerate() {
+        for (i, hr) in snap.hours.iter().take(shown_hours).enumerate() {
             let y = 18.0 + 20.0 * i as f64;
             d.text(
                 forecast_start + 9.0,
@@ -381,7 +389,7 @@ impl ClockWeather {
                 &bold(14.0),
                 muted,
             );
-            let c = Self::color_for_day(d, hr.is_day);
+            let c = day_color(d, hr.is_day);
             d.text(
                 forecast_start + 70.0,
                 y - 2.0,
@@ -547,7 +555,7 @@ impl ClockWeather {
                     glyph(hr.code, hr.is_day).to_string(),
                     &icon_f,
                     top + 20.0,
-                    Self::color_for_day(d, hr.is_day),
+                    day_color(d, hr.is_day),
                 ),
                 (format!("{}{deg}", f0(hr.temp)), &temp_f, top + 48.0, text),
             ];
@@ -580,7 +588,7 @@ impl ClockWeather {
             let (x0, y0, x1, y1) = (x0 + tx, y0 + ty, x1 + tx, y1 + ty);
             let icon = glyph(hr.code, hr.is_day);
             let (ix0, iy0, ix1, iy1) = bb(&icon_f, icon);
-            let tint = Self::color_for_day(d, hr.is_day);
+            let tint = day_color(d, hr.is_day);
             let faint = theme::blend(d.t.card, tint, 0.3);
             d.text(
                 (x0 + x1) / 2.0 - (ix0 + ix1) / 2.0,
@@ -877,7 +885,7 @@ impl ClockWeather {
             for (i, hr) in hours.iter().enumerate() {
                 let ry = 8.0 + i as f64 * row + (row - 20.0) / 2.0;
                 d.text_right(label_right, ry + 1.0, &hour_label(&hr.when), &lf, muted);
-                let c = Self::color_for_day(d, hr.is_day);
+                let c = day_color(d, hr.is_day);
                 d.text(
                     label_right + 5.0,
                     ry - 1.0,
@@ -989,7 +997,7 @@ impl ClockWeather {
             let joined: Vec<&str> = fields.iter().map(|(t, _)| t.as_str()).collect();
             line_left = temp_right - below_f.length(&joined.join(" "));
         }
-        let day_c = Self::color_for_day(d, snap.is_day);
+        let day_c = day_color(d, snap.is_day);
         if icon_left && hilo_below {
             // as large as the card's height allows, centred in the space left of the digits
             let limit = tx.min(line_left) - 10.0;
@@ -1041,6 +1049,13 @@ impl Widget for ClockWeather {
     fn update(&self) {
         *self.now.lock().unwrap() = local_now();
         if self.opts.is("show", "time") || self.weather.location.is_none() {
+            return;
+        }
+        if self.opts.is("show", "weather") {
+            if mono() >= *self.weather_due.lock().unwrap() {
+                self.weather.update();
+                *self.weather_due.lock().unwrap() = mono() + self.weather.next_delay();
+            }
             return;
         }
         // weather is slow (HTTP): fetch it off to the side so the clock never stalls
@@ -1207,5 +1222,24 @@ mod tests {
             .and_hms_opt(12, 0, 0)
             .unwrap();
         assert_eq!(cw.sun_times(), None);
+    }
+
+    #[test]
+    fn weather_only_clock_uses_weather_interval_and_dense_respects_hours() {
+        use crate::img::Image;
+        let _g = crate::theme::TEST_FONT_LOCK.lock().unwrap();
+        let wx = ClockWeather::new(parse_opts("show = \"weather\"\nweather_interval = 900"), None)
+            .unwrap();
+        assert_eq!(wx.interval(), 900.0);
+
+        let full = ClockWeather::new(parse_opts("style = \"dense\"\nhours = 3"), None).unwrap();
+        let zero = ClockWeather::new(parse_opts("style = \"dense\"\nhours = 0"), None).unwrap();
+        full.sample();
+        zero.sample();
+        let mut im_full = Image::rgb(640, 110, [0, 0, 0]);
+        let mut im_zero = Image::rgb(640, 110, [0, 0, 0]);
+        full.draw(&mut D::on(&mut im_full, false), 640, 110);
+        zero.draw(&mut D::on(&mut im_zero, false), 640, 110);
+        assert!(im_full.diff_bbox(&im_zero).is_some());
     }
 }

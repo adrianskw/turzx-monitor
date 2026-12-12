@@ -295,15 +295,13 @@ fn fonts() -> &'static Mutex<Fonts> {
 
 /// Font file for a family and style via fontconfig; error if it would fall back to another.
 pub(crate) fn fc_file(family: &str, style: &str) -> Result<String, String> {
-    let out = std::process::Command::new("fc-match")
-        .args([
-            "-f",
-            "%{family}\t%{file}",
-            &format!("{family}:style={style}"),
-        ])
-        .output()
-        .map_err(|e| format!("fc-match: {e}"))?;
-    let out = String::from_utf8_lossy(&out.stdout).to_string();
+    let query = format!("{family}:style={style}");
+    let (out, code) =
+        crate::util::run("fc-match", &["-f", "%{family}\t%{file}", &query], 5.0, None, None)
+            .ok_or_else(|| "fc-match failed or timed out".to_string())?;
+    if code != 0 {
+        return Err(format!("fc-match exited with status {code}"));
+    }
     let (families, path) = out.split_once('\t').unwrap_or((&out, ""));
     let ok = families
         .split(',')
@@ -460,7 +458,7 @@ pub fn blend(a: Rgb, b: Rgb, k: f64) -> Rgb {
 pub fn capped(v: f64, digits: u32) -> String {
     let digits = digits.min(15);
     let top = 10f64.powi(digits as i32) - 1.0;
-    let n = pyround(v).min(top).max(0.0) as i64;
+    let n = pyround(v).max(0.0).min(top) as i64;
     format!("{n:>width$}", width = digits as usize)
 }
 
@@ -612,7 +610,8 @@ pub fn spread(
         inside = w;
         between = (spare - n_in as f64 * inside) / n_between as f64;
     } else {
-        inside = spare / (n_in as f64 + ratio * n_between as f64);
+        let denom = n_in as f64 + ratio * n_between as f64;
+        inside = if denom > 0.0 { spare / denom } else { 0.0 };
         if let Some(m) = max_within
             && inside > m {
                 inside = m;
@@ -676,6 +675,9 @@ pub fn fit_font(text: &str, size: f64, max_width: f64, weight: &str) -> Arc<Font
 
 /// Truncate with an ellipsis so text fits in width pixels.
 pub fn fit_text(text: &str, f: &Font, width: f64) -> String {
+    if text.is_empty() || width <= 0.0 {
+        return String::new();
+    }
     if f.length(text) <= width {
         return text.to_string();
     }
@@ -804,6 +806,7 @@ impl D<'_> {
         if w <= 0 || h <= 0 {
             return;
         }
+        let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
         let pct = (pyround(pct / step) * step).clamp(0.0, 100.0);
         let r = BAR_RADIUS.min(h / 2);
         let track = self.t.track;
@@ -839,6 +842,7 @@ impl D<'_> {
         if w <= 0 || h <= 0 {
             return;
         }
+        let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
         let pct = (pyround(pct / step) * step).clamp(0.0, 100.0);
         let r = BAR_RADIUS.min(w / 2);
         let track = self.t.track;
@@ -883,7 +887,7 @@ impl D<'_> {
             return;
         }
         let (x, y, w, h) = snap_box(x, y, w, h);
-        if w <= 0 || h + 4 <= 0 {
+        if w <= 0 || h < 2 {
             return;
         }
         let vmax = vmax
@@ -936,7 +940,7 @@ impl D<'_> {
         let wpx = px(width * SS as f64);
         let track = self.t.track;
         draw::arc(&mut layer, o, o, x1, y1, 0.0, 360.0, &track, wpx);
-        if let Some(p) = pct.filter(|p| *p != 0.0) {
+        if let Some(p) = pct.filter(|p| p.is_finite() && *p != 0.0) {
             let end = -90.0 + 360.0 * p.clamp(0.0, 100.0) / 100.0;
             draw::arc(&mut layer, o, o, x1, y1, -90.0, end as f32, &color, wpx);
         }
@@ -1142,6 +1146,7 @@ mod tests {
         assert_eq!(capped(99.6, 2), "99");
         assert_eq!(capped(-4.0, 2), " 0");
         assert_eq!(capped(1e30, 50), "999999999999999");
+        assert_eq!(capped(f64::NAN, 2), " 0");
         assert_eq!(pct_text(100.0), "99%");
         assert_eq!(human_count(999.4), "999");
         assert_eq!(human_count(999.6), "1.0K");
@@ -1171,6 +1176,12 @@ mod tests {
         let tight = spread(0.0, 20.0, &[vec![15.0], vec![15.0]], None, 0.5, None);
         assert_eq!(tight[0][0], 0);
         assert_eq!(tight[1][0], 15);
+        let zero_ratio = spread(0.0, 50.0, &[vec![10.0], vec![10.0]], None, 0.0, None);
+        assert_eq!(zero_ratio[0][0], 0);
+        assert_eq!(zero_ratio[1][0], 40);
+        let f = regular(14.0);
+        assert_eq!(fit_text("", &f, -5.0), "");
+        assert_eq!(fit_text("abc", &f, -5.0), "");
     }
 
     #[test]

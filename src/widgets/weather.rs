@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{NaiveDateTime, TimeDelta};
 
 use crate::theme::{self, D, bold, f0, px, regular, size_of};
-use crate::util::{now, strftime};
+use crate::util::{mono, now, strftime};
 use crate::widget::{Opts, Widget, interval};
 
 /// WMO weather code -> (Nerd Font Material Design icon, description)
@@ -31,10 +31,11 @@ fn code_icon(code: i64) -> &'static str {
 
 const NIGHT_CLEAR: &str = "\u{F0594}";
 const NIGHT_PARTLY_CLOUDY: &str = "\u{F0F31}";
-const HUMIDITY: &str = "\u{F058E}";
+pub(crate) const HUMIDITY: &str = "\u{F058E}";
 const HOURS: usize = 5; // hourly forecast columns shown by the weather widget
 const FORECAST_HOURS: usize = 24; // fetched, so layouts can show more
 const CACHE_SECONDS: f64 = 60.0;
+const CACHE_CAP: usize = 16;
 
 pub fn glyph(code: i64, is_day: i64) -> &'static str {
     if is_day == 0 && code == 0 {
@@ -100,13 +101,11 @@ fn cache() -> &'static Cache {
 
 fn fetch_lock(url: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .entry(url.to_string())
-        .or_default()
-        .clone()
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    if !locks.contains_key(url) && locks.len() >= CACHE_CAP {
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    locks.entry(url.to_string()).or_default().clone()
 }
 
 #[derive(Default)]
@@ -187,17 +186,34 @@ impl WeatherSource {
         let lock = fetch_lock(&url);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let hit = cache().lock().unwrap().get(&url).cloned();
+        let now_mono = mono();
         if let Some((at, snap)) = hit
-            && now() - at < CACHE_SECONDS {
-                let mut st = self.state.lock().unwrap();
-                st.snapshot = Some(snap);
-                st.error = None;
-                return;
-            }
+            && now_mono - at < CACHE_SECONDS
+        {
+            let mut st = self.state.lock().unwrap();
+            st.snapshot = Some(snap);
+            st.error = None;
+            return;
+        }
         match fetch(&url) {
             Ok(snap) => {
                 let snap = Arc::new(snap);
-                cache().lock().unwrap().insert(url, (now(), snap.clone()));
+                {
+                    let mut c = cache().lock().unwrap();
+                    let t = mono();
+                    if !c.contains_key(&url) && c.len() >= CACHE_CAP {
+                        c.retain(|_, (at, _)| t - *at < CACHE_SECONDS);
+                        if c.len() >= CACHE_CAP
+                            && let Some(oldest) = c
+                                .iter()
+                                .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                                .map(|(k, _)| k.clone())
+                        {
+                            c.remove(&oldest);
+                        }
+                    }
+                    c.insert(url, (t, snap.clone()));
+                }
                 let mut st = self.state.lock().unwrap();
                 st.snapshot = Some(snap);
                 st.error = None;
@@ -273,18 +289,27 @@ fn parse(data: &serde_json::Value) -> Option<Snapshot> {
     let hourly = data.get("hourly")?;
     let num = |v: &serde_json::Value| v.as_f64();
     let now_s = current.get("time")?.as_str()?;
+    let times = hourly.get("time")?.as_array()?;
+    let codes = hourly.get("weather_code")?.as_array()?;
+    let is_days = hourly.get("is_day")?.as_array()?;
+    let temps = hourly.get("temperature_2m")?.as_array()?;
     let mut hours = Vec::new();
-    for (i, ts) in hourly.get("time")?.as_array()?.iter().enumerate() {
-        let ts = ts.as_str()?;
+    for (i, ts) in times.iter().enumerate() {
+        let Some(ts) = ts.as_str() else { continue };
         if ts <= now_s {
             continue;
         }
-        hours.push(Hour {
-            when: NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M").ok()?,
-            code: num(hourly.get("weather_code")?.get(i)?)? as i64,
-            is_day: num(hourly.get("is_day")?.get(i)?)? as i64,
-            temp: num(hourly.get("temperature_2m")?.get(i)?)?,
-        });
+        let hour = (|| -> Option<Hour> {
+            Some(Hour {
+                when: NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M").ok()?,
+                code: codes.get(i).and_then(num)? as i64,
+                is_day: is_days.get(i).and_then(num)? as i64,
+                temp: temps.get(i).and_then(num)?,
+            })
+        })();
+        if let Some(hr) = hour {
+            hours.push(hr);
+        }
     }
     hours.truncate(FORECAST_HOURS);
     Some(Snapshot {
@@ -312,7 +337,7 @@ pub fn deg_for(hours: &[Hour]) -> &'static str {
     }
 }
 
-fn day_color(d: &D, is_day: i64) -> crate::img::Rgb {
+pub(crate) fn day_color(d: &D, is_day: i64) -> crate::img::Rgb {
     if is_day != 0 { d.t.orange } else { d.t.magenta }
 }
 
@@ -720,6 +745,13 @@ mod tests {
         assert_eq!(glyph(0, 0), NIGHT_CLEAR);
         assert_eq!(glyph(1, 0), NIGHT_PARTLY_CLOUDY);
         assert_eq!(glyph(0, 1), code_icon(0));
+
+        // A single null hourly sample is skipped instead of discarding the forecast.
+        let mut with_null = data;
+        with_null["hourly"]["temperature_2m"][11] = serde_json::Value::Null;
+        let snap_null = parse(&with_null).unwrap();
+        assert_eq!(snap_null.hours.len(), 24);
+        assert_eq!(hour_label(&snap_null.hours[0].when), "12pm");
     }
 
     #[test]

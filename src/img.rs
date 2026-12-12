@@ -170,9 +170,6 @@ impl Image {
                 for c in 0..n {
                     self.data[d + c] = blend_px(a, self.data[d + c], src.data[s + c]);
                 }
-                if self.ch == 4 && src.ch == 4 {
-                    self.data[d + 3] = blend_px(a, self.data[d + 3], src.data[s + 3]);
-                }
             }
         }
     }
@@ -328,6 +325,7 @@ impl Image {
         writer
             .write_image_data(&self.data)
             .map_err(std::io::Error::other)?;
+        writer.finish().map_err(std::io::Error::other)?;
         Ok(())
     }
 
@@ -559,6 +557,14 @@ mod tests {
         let src = Image::rgb(5, 5, [50, 60, 70]);
         let mask = Image::gray(2, 2, 255);
         a.paste_masked(&src, 4, 4, &mask);
+
+        // RGBA-on-RGBA paste_masked blends alpha once rather than double-blending channel 3.
+        let mut dst_rgba = Image::rgba(2, 2, [0, 0, 0, 0]);
+        let src_rgba = Image::rgba(2, 2, [100, 100, 100, 200]);
+        let half_mask = Image::gray(2, 2, 128);
+        dst_rgba.paste_masked(&src_rgba, 0, 0, &half_mask);
+        assert_eq!(dst_rgba.data[3], blend_px(128, 0, 200));
+
         assert_eq!(a.upscale(0).w, 0);
         assert_eq!(a.upscale(2).w, 12);
     }
