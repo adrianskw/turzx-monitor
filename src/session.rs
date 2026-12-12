@@ -41,57 +41,72 @@ fn locked() -> bool {
     output("omarchy-shell", &["lock", "isLocked"]) == "true" // -q would also suppress the answer
 }
 
-fn hypr_socket_path() -> Option<PathBuf> {
-    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    let path = PathBuf::from(runtime)
-        .join("hypr")
-        .join(sig)
-        .join(".socket.sock");
-    path.exists().then_some(path)
-}
-
-fn hypr_ipc_query(socket_path: &Path, request: &str) -> Option<String> {
-    let mut stream = UnixStream::connect(socket_path).ok()?;
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut out = Vec::with_capacity(4096);
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > MAX_IPC_BYTES {
-                    return None;
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+fn hypr_socket_candidates() -> Vec<PathBuf> {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let hypr_dir = PathBuf::from(runtime).join("hypr");
+    let mut out = Vec::new();
+    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty()) {
+        let p = hypr_dir.join(&sig).join(".socket.sock");
+        if p.exists() {
+            out.push(p);
         }
     }
-    String::from_utf8(out).ok()
+    let mut others = std::fs::read_dir(&hypr_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path().join(".socket.sock");
+            if !p.exists() || out.contains(&p) {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect::<Vec<_>>();
+    others.sort_by_key(|a| std::cmp::Reverse(a.0));
+    out.extend(others.into_iter().map(|(_, p)| p));
+    out
+}
+
+fn hypr_ipc_query(sock: &Path, query: &str) -> Option<String> {
+    let mut stream = UnixStream::connect(sock).ok()?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).ok()?;
+    stream.write_all(query.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = stream.take(MAX_IPC_BYTES as u64 + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_IPC_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn parse_json_array(raw: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(serde_json::Value::Array(items)) => items
-            .into_iter()
-            .filter_map(|v| v.as_object().cloned())
-            .collect(),
-        _ => Vec::new(),
-    }
+    serde_json::from_str::<Vec<serde_json::Map<String, serde_json::Value>>>(raw.trim())
+        .unwrap_or_default()
 }
 
 fn hyprctl(what: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
-    let raw = hypr_socket_path()
-        .and_then(|p| hypr_ipc_query(&p, &format!("j/{what}")))
-        .unwrap_or_else(|| output("hyprctl", &[what, "-j"]));
+    let raw = hypr_socket_candidates()
+        .into_iter()
+        .find_map(|p| hypr_ipc_query(&p, &format!("j/{what}")))
+        .unwrap_or_else(|| {
+            let env: Vec<(String, String)> = std::env::vars()
+                .filter(|(k, _)| k != "HYPRLAND_INSTANCE_SIGNATURE")
+                .collect();
+            run("hyprctl", &[what, "-j"], 3.0, Some(&env), None)
+                .map(|(s, _)| s.trim().to_string())
+                .unwrap_or_default()
+        });
     parse_json_array(&raw)
 }
 
@@ -209,6 +224,43 @@ mod tests {
         });
         assert_eq!(hypr_ipc_query(&sock, "j/clients"), None);
         big.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hypr_socket_fallback_recovers_from_stale_signature() {
+        let dir = std::env::temp_dir().join(format!("turzx-ipc-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let live = dir.join("hypr/new-instance");
+        std::fs::create_dir_all(&live).unwrap();
+        let sock = live.join(".socket.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 32];
+            let _ = conn.read(&mut req);
+            conn.write_all(b"[{\"dpmsStatus\":false}]").unwrap();
+        });
+        let prev_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE");
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "stale-signature");
+        }
+        let mons = hyprctl("monitors");
+        unsafe {
+            match prev_runtime {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+            match prev_sig {
+                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+            }
+        }
+        server.join().unwrap();
+        assert_eq!(mons.len(), 1);
+        assert!(monitors_off_from(&mons));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

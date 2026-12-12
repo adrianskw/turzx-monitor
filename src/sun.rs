@@ -36,6 +36,9 @@ pub fn elevation(lat: f64, lon: f64, ts: f64) -> f64 {
 pub fn level(lat: f64, lon: f64, ts: f64, day: i64, night: i64) -> i64 {
     let (low, high) = (-6.0, 6.0);
     let k = (elevation(lat, lon, ts) - low) / (high - low);
+    if !k.is_finite() {
+        return day;
+    }
     (night as f64 + (day - night) as f64 * k.clamp(0.0, 1.0)).round_ties_even() as i64
 }
 

@@ -52,6 +52,9 @@ struct PoolState {
     closed: bool,
 }
 
+/// How long dropping the pool waits for running jobs before letting them go.
+const POOL_DRAIN: Duration = Duration::from_secs(2);
+
 /// Fixed-size worker pool so widget updates and session checks never churn OS threads.
 struct WorkerPool {
     state: Arc<(Mutex<PoolState>, Condvar)>,
@@ -116,8 +119,17 @@ impl Drop for WorkerPool {
             g.queue.clear();
             cv.notify_all();
         }
+        // Subprocess helpers stop on shutdown, but a weather fetch can't be interrupted and
+        // the exit shouldn't wait out its 15 s timeout: give jobs a moment, then let go of
+        // any still running (the process is ending).
+        let deadline = Instant::now() + POOL_DRAIN;
+        while self.handles.iter().any(|h| !h.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         for handle in self.handles.drain(..) {
-            let _ = handle.join();
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -282,10 +294,15 @@ pub fn apply_display_theme(display: &toml::Table) -> Result<(), String> {
         None => Some(0.0),
         Some(_) => Some(num("muted_lift").ok_or("muted_lift must be a number from 0 to 1")?),
     };
+    if let Some(l) = lift
+        && (!l.is_finite() || !(0.0..=1.0).contains(&l))
+    {
+        return Err("muted_lift must be from 0 to 1".into());
+    }
     let scale = font_scale(display.get("font_scale"))?;
     let m = margin(display.get("margin"))?;
-    theme::load(&get_str("theme").unwrap_or_else(|| "current".into()), lift)?;
     theme::use_font(get_str("font").as_deref(), scale)?;
+    theme::load(&get_str("theme").unwrap_or_else(|| "current".into()), lift)?;
     theme::set_margin(m);
     Ok(())
 }
@@ -1012,14 +1029,11 @@ impl App {
         }
     }
 
-    /// Next wall-clock deadline so the main loop sleeps until work is actually due.
-    fn next_wait(&self, now: f64, stop_at: Option<f64>) -> Duration {
+    /// Next deadline so the main loop sleeps until work is actually due.
+    fn next_wait(&self, now: f64, stop_at: Option<Instant>) -> Duration {
         let mut due = self.next_session_check.min(self.next_memory_check);
         if self.location.is_some() && self.night_brightness.is_some() {
             due = due.min(self.next_sun_check);
-        }
-        if let Some(end) = stop_at {
-            due = due.min(end);
         }
         let screen_visible = self.screen_visible();
         for (idx, s) in self.slots.iter().enumerate() {
@@ -1034,6 +1048,9 @@ impl App {
             }
         }
         let mut wait = Duration::from_secs_f64((due - now).max(0.0)).min(MAX_IDLE_WAIT);
+        if let Some(end) = stop_at {
+            wait = wait.min(end.saturating_duration_since(Instant::now()));
+        }
         if self.display.is_none()
             && !self.opening_display
             && let Some(retry) = self.next_display_retry
@@ -1080,21 +1097,27 @@ impl App {
     }
 
     pub fn run(&mut self, once: bool, sample: bool, duration: Option<f64>) -> Result<(), String> {
-        if once || sample || self.preview.is_some() {
+        if sample {
+            for s in &mut self.slots {
+                s.widget.sample();
+                s.ready = true;
+                s.dirty = false;
+            }
+        }
+        if sample || (self.preview.is_some() && !once) {
             self.connect().map_err(|e| e.to_string())?;
         }
         if !RUNNING.load(Ordering::SeqCst) {
             return Ok(());
         }
         if sample {
-            for s in &mut self.slots {
-                s.widget.sample();
-                s.ready = true;
-                s.dirty = true;
-            }
-            return self.flush().map_err(|e| e.to_string());
+            return Ok(());
         }
         if once {
+            if self.display.is_none() {
+                // Non-preview hardware --once runs still connect first if no display open yet
+                self.connect().map_err(|e| e.to_string())?;
+            }
             let epoch = self.generation;
             let total = self.slots.len();
             for (idx, s) in self.slots.iter_mut().enumerate() {
@@ -1115,8 +1138,10 @@ impl App {
             }
             let deadline = Instant::now() + Duration::from_secs(60);
             let mut finished = 0usize;
-            while finished < total {
-                let left = deadline.saturating_duration_since(Instant::now());
+            while finished < total && RUNNING.load(Ordering::SeqCst) {
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(MAX_IDLE_WAIT);
                 if left.is_zero() {
                     break;
                 }
@@ -1130,7 +1155,11 @@ impl App {
                         finished += 1;
                     }
                     Ok(_) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -1140,14 +1169,18 @@ impl App {
                     "{pending} widget update(s) did not finish within 60 seconds"
                 ));
             }
+            if self.display.is_none() {
+                self.connect().map_err(|e| e.to_string())?;
+                return Ok(());
+            }
             return self.flush().map_err(|e| e.to_string());
         }
-        let stop_at = duration.map(|d| now() + d);
+        let stop_at = duration.map(|d| Instant::now() + Duration::from_secs_f64(d.max(0.0)));
         while RUNNING.load(Ordering::SeqCst) {
-            let t = now();
-            if stop_at.is_some_and(|end| t >= end) {
+            if stop_at.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
+            let t = now();
             let step = (|| -> io::Result<()> {
                 self.drain_events(t)?;
                 if let Some(c) = &self.companion {
@@ -1330,6 +1363,22 @@ mod tests {
     }
 
     #[test]
+    fn worker_shutdown_lets_go_of_a_job_that_outlasts_the_drain() {
+        // Regression: shutdown joined every worker, so the exit waited out slow fetches.
+        let pool = WorkerPool::new(1);
+        let (started, start) = mpsc::channel();
+        pool.spawn(Box::new(move || {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+        }));
+        start.recv_timeout(Duration::from_secs(2)).unwrap();
+        let began = Instant::now();
+        drop(pool);
+        let took = began.elapsed();
+        assert!(took >= POOL_DRAIN && took < POOL_DRAIN + Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
     fn worker_shutdown_waits_for_running_jobs_and_discards_queued_jobs() {
         let pool = WorkerPool::new(1);
         let shared = pool.state.clone();
@@ -1443,10 +1492,12 @@ mod tests {
         let _ = std::fs::remove_file(&out);
     }
 
+    type RecordedRegions = Arc<Mutex<Vec<(i32, i32, i32, i32)>>>;
+
     #[derive(Default)]
     struct RecordingDisplay {
-        fulls: usize,
-        regions: Vec<(i32, i32, i32, i32)>,
+        fulls: Arc<Mutex<usize>>,
+        regions: RecordedRegions,
         brightness: Arc<Mutex<Vec<i64>>>,
         needs_full: bool,
         fail_region: bool,
@@ -1454,13 +1505,13 @@ mod tests {
 
     impl Display for RecordingDisplay {
         fn show_full(&mut self, _image: &Image) -> io::Result<()> {
-            self.fulls += 1;
+            *self.fulls.lock().unwrap() += 1;
             self.needs_full = false;
             Ok(())
         }
 
         fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()> {
-            self.regions.push((x, y, image.w, image.h));
+            self.regions.lock().unwrap().push((x, y, image.w, image.h));
             if self.fail_region {
                 self.needs_full = true;
             }
@@ -1523,35 +1574,52 @@ mod tests {
         )
         .unwrap();
         let mut app = App::new(cfg, None, None).unwrap();
-        app.display = Some(Box::new(RecordingDisplay {
-            fulls: 0,
-            regions: Vec::new(),
-            brightness: Default::default(),
-            needs_full: false,
-            fail_region: false,
-        }));
+        let d1 = RecordingDisplay::default();
+        let r1 = d1.regions.clone();
+        let f1 = d1.fulls.clone();
+        app.display = Some(Box::new(d1));
         for s in &mut app.slots {
             s.ready = true;
             s.dirty = true;
         }
         app.flush().unwrap();
-        // Force slot 0 dirty + trigger fail_region -> needs_full, slot 1 dirty too
-        app.display = Some(Box::new(RecordingDisplay {
-            fulls: 0,
-            regions: Vec::new(),
-            brightness: Default::default(),
-            needs_full: false,
+        assert_eq!(*f1.lock().unwrap(), 0);
+        assert_eq!(r1.lock().unwrap().as_slice(), &[(0, 0, 200, 40), (0, 40, 200, 40)]);
+
+        // Force slot 0 dirty + trigger fail_region -> needs_full, coalescing slot 1 into one show_full.
+        let d2 = RecordingDisplay {
             fail_region: true,
-        }));
+            ..Default::default()
+        };
+        let r2 = d2.regions.clone();
+        let f2 = d2.fulls.clone();
+        app.display = Some(Box::new(d2));
         app.slots[0].widget.sample();
         app.slots[0].dirty = true;
         app.slots[1].widget.sample();
         app.slots[1].dirty = true;
         app.flush().unwrap();
-        // We cannot downcast Box<dyn Display> directly, so verify via canvas / slot last state & no error;
-        // also check full recovery with needs_full preset:
+        assert_eq!(r2.lock().unwrap().len(), 1);
+        assert_eq!(*f2.lock().unwrap(), 1);
         assert_eq!(app.slots[0].last.as_ref().map(|i| (i.w, i.h)), Some((200, 40)));
         assert_eq!(app.slots[1].last.as_ref().map(|i| (i.w, i.h)), Some((200, 40)));
+    }
+
+    #[test]
+    fn failed_font_in_apply_display_theme_leaves_prior_theme_unchanged() {
+        let _font = theme::TEST_FONT_LOCK.lock().unwrap();
+        let before = theme::current();
+        let bad_dir = std::env::temp_dir().join(format!("turzx-badfont-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("colors.toml"), "accent = \"#123456\"\n").unwrap();
+        let cfg: toml::Table = format!(
+            "theme = {bad_dir:?}\nfont = \"TurzxNoSuchFontFamily123\"\n"
+        )
+        .parse()
+        .unwrap();
+        assert!(apply_display_theme(&cfg).is_err());
+        assert_eq!(theme::current().accent, before.accent);
+        let _ = std::fs::remove_dir_all(&bad_dir);
     }
 
     #[test]

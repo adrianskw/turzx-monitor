@@ -65,17 +65,34 @@ pub fn strftime(dt: &NaiveDateTime, fmt: &str) -> String {
     s
 }
 
+/// True once the dashboard is shutting down, so a helper gives up instead of holding up the
+/// exit (a usage fetch can take 45 s).
+fn stopping() -> bool {
+    !crate::app::RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run a command and return its stdout. The deadline covers both the child and its
 /// stdout pipe, which a descendant may keep open after the child exits. Output is
 /// bounded so a misbehaving command cannot grow the dashboard without limit. The command
 /// runs in its own process group, so a timeout also ends the helpers it started (a CLI's
-/// subprocesses would otherwise outlive it).
+/// subprocesses would otherwise outlive it). Shutting down ends it the same way.
 pub fn run(
     cmd: &str,
     args: &[&str],
     timeout: f64,
     env: Option<&[(String, String)]>,
     cwd: Option<&str>,
+) -> Option<(String, i32)> {
+    run_until(cmd, args, timeout, env, cwd, &stopping)
+}
+
+fn run_until(
+    cmd: &str,
+    args: &[&str],
+    timeout: f64,
+    env: Option<&[(String, String)]>,
+    cwd: Option<&str>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<(String, i32)> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -104,7 +121,7 @@ pub fn run(
     let mut eof = false;
     let mut status = None;
     let result = loop {
-        if eof && status.is_none() {
+        if status.is_none() {
             match child.try_wait() {
                 Ok(s) => status = s,
                 Err(_) => break None,
@@ -117,7 +134,7 @@ pub fn run(
             ));
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || stop() {
             break None;
         }
         if eof {
@@ -165,12 +182,24 @@ pub fn run(
 /// Run a line-based server over stdio and return the first response selected by `parse`.
 /// The same deadline covers writing the request and reading the response. Stdin stays
 /// open until the exchange ends. On return, the group is stopped and the child is reaped.
+/// Shutting down ends the exchange early.
 pub fn run_session<T>(
     cmd: &str,
     args: &[&str],
     input: &str,
     timeout: f64,
     parse: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    run_session_until(cmd, args, input, timeout, parse, &stopping)
+}
+
+fn run_session_until<T>(
+    cmd: &str,
+    args: &[&str],
+    input: &str,
+    timeout: f64,
+    parse: impl FnMut(&str) -> Option<T>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<T> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -188,7 +217,7 @@ pub fn run_session<T>(
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(timeout.min(86_400.0));
     let found = match (child.stdin.take(), child.stdout.take()) {
         (Some(stdin), Some(stdout)) => {
-            exchange_lines(stdin, stdout, input.as_bytes(), deadline, parse)
+            exchange_lines(stdin, stdout, input.as_bytes(), deadline, parse, stop)
         }
         _ => None,
     };
@@ -202,6 +231,7 @@ fn exchange_lines<T>(
     mut input: &[u8],
     deadline: Instant,
     mut parse: impl FnMut(&str) -> Option<T>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<T> {
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::AsRawFd;
@@ -212,7 +242,7 @@ fn exchange_lines<T>(
     let mut buffer = [0; 8192];
     while bytes_left > 0 {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || stop() {
             return None;
         }
         let mut fds = [
@@ -228,13 +258,17 @@ fn exchange_lines<T>(
             },
         ];
         // SAFETY: the array and its two pipe descriptors are valid for the duration of poll.
-        let wait_ms = left.as_millis().max(1) as i32;
+        // Wake every 50 ms to notice a shutdown; the deadline is checked at the top.
+        let wait_ms = left.as_millis().clamp(1, 50) as i32;
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait_ms) };
         if ready < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
             continue;
         }
-        if ready <= 0 {
+        if ready < 0 {
             return None;
+        }
+        if ready == 0 {
+            continue;
         }
         if fds[0].revents != 0 {
             let size = buffer.len().min(bytes_left);
@@ -302,6 +336,21 @@ pub fn which(cmd: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutting_down_ends_a_running_helper_early() {
+        // Regression: a restart waited out a 45 s usage fetch with the screen dark.
+        let soon = |ms| {
+            let at = Instant::now() + std::time::Duration::from_millis(ms);
+            move || Instant::now() >= at
+        };
+        let started = Instant::now();
+        assert_eq!(run_until("sleep", &["30"], 60.0, None, None, &soon(100)), None);
+        let reply = run_session_until("sleep", &["30"], "request\n", 60.0, |_| Some(()), &soon(100));
+        assert_eq!(reply, None);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "waited out the helpers: {took:?}");
+    }
 
     #[test]
     fn a_session_reads_the_full_selected_reply_and_returns_before_server_exit() {

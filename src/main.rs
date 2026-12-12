@@ -137,7 +137,10 @@ fn parse_args(args: &[String], default_layout: &str) -> Result<ParseOutcome, Str
 
 fn run() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let default_layout = std::env::var("TURZX_LAYOUT").unwrap_or_else(|_| "default".into());
+    let default_layout = std::env::var("TURZX_LAYOUT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".into());
     let args = match parse_args(&argv, &default_layout) {
         Ok(ParseOutcome::Help) => {
             println!(
@@ -166,9 +169,6 @@ fn run() -> Result<(), String> {
         println!("layouts: {}", names.join(", "));
         println!("widgets: {}", kinds.join(", "));
         return Ok(());
-    }
-    if args.sample && !(args.preview.is_some() && args.once) {
-        return Err("--sample-data requires --preview and --once".into());
     }
     let path = app::layout_path(&args.layout, args.config.as_deref());
     if !path.exists() {

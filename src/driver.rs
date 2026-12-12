@@ -57,9 +57,7 @@ pub trait Display {
 fn chunk_join_into(data: &[u8], out: &mut Vec<u8>) {
     out.clear();
     let needed = data.len() + data.len() / 249 + 1;
-    if out.capacity() < needed {
-        out.reserve(needed - out.capacity());
-    }
+    out.reserve(needed);
     for (i, chunk) in data.chunks(249).enumerate() {
         if i > 0 {
             out.push(0);
@@ -74,9 +72,7 @@ fn pixels_into(image: &Image, bgra: bool, out: &mut Vec<u8>) {
         return;
     }
     let needed = (image.w * image.h) as usize * if bgra { 4 } else { 3 };
-    if out.capacity() < needed {
-        out.reserve(needed - out.capacity());
-    }
+    out.reserve(needed);
     for p in image.data.chunks_exact(image.ch) {
         out.extend_from_slice(&[p[2], p[1], p[0]]);
         if bgra {
@@ -337,6 +333,14 @@ impl Serial {
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        let nap = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(1));
+                        if !nap.is_zero() {
+                            std::thread::sleep(nap);
+                        }
+                    }
                     continue;
                 }
                 return Err(e);
@@ -368,6 +372,14 @@ impl Serial {
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        let nap = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(1));
+                        if !nap.is_zero() {
+                            std::thread::sleep(nap);
+                        }
+                    }
                     continue;
                 }
                 return Err(e);
@@ -421,6 +433,9 @@ impl TurzxDisplay {
             })?;
         }
         settle(&port);
+        if !crate::app::RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+        }
         let serial = Serial::open(&port)?;
         log::info(&format!("opened {port}"));
         let mut d = TurzxDisplay {
@@ -528,7 +543,12 @@ impl Display for TurzxDisplay {
     }
 
     fn show_full(&mut self, image: &Image) -> io::Result<()> {
-        assert!(image.w == WIDTH && image.h == HEIGHT);
+        if image.w != WIDTH || image.h != HEIGHT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("full frame must be {WIDTH}x{HEIGHT}, got {}x{}", image.w, image.h),
+            ));
+        }
         let rotated;
         let image = if self.flip {
             rotated = image.rotate180();
@@ -634,17 +654,38 @@ impl PreviewDisplay {
             frame: Image::rgb(WIDTH, HEIGHT, [0, 0, 0]),
         }
     }
+
+    fn save(&self) -> io::Result<()> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preview.png");
+        let tmp = self
+            .path
+            .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let res = self.frame.save_png(&tmp);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return res;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 impl Display for PreviewDisplay {
     fn show_full(&mut self, image: &Image) -> io::Result<()> {
         self.frame = image.clone();
-        self.frame.save_png(&self.path)
+        self.save()
     }
 
     fn show_region(&mut self, image: &Image, x: i32, y: i32) -> io::Result<()> {
         self.frame.paste(image, x, y);
-        self.frame.save_png(&self.path)
+        self.save()
     }
 
     fn set_brightness(&mut self, _percent: i64) -> io::Result<()> {
