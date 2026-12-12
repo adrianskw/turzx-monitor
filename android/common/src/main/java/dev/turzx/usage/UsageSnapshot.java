@@ -22,7 +22,8 @@ import java.util.regex.Pattern;
 
 final class UsageSnapshot {
     private static final Pattern CLAUDE_MODEL = Pattern.compile(
-            "^(opus|sonnet|haiku)[- ](\\d+)[.-](\\d+)(?:-\\d{8})?$", Pattern.CASE_INSENSITIVE);
+            "^(?:claude-)?(opus|sonnet|haiku)[- ](\\d+)(?:[.-](\\d{1,4}))?(?:-\\d{8})?$",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern REMOTE_ID = Pattern.compile("^[A-Za-z0-9_-]{1,128}$");
     private static final Pattern CODEX_THREAD_ID = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
@@ -314,6 +315,7 @@ final class UsageSnapshot {
         boolean aUnstarted = a.fixedMinutes() >= 0;
         boolean bUnstarted = b.fixedMinutes() >= 0;
         if (a.usedPercent() != b.usedPercent()
+                || a.pacePercent() != b.pacePercent()
                 || aUnstarted != bUnstarted
                 || a.resetDue(nowSec) != b.resetDue(nowSec)) {
             return true;
@@ -352,10 +354,11 @@ final class UsageSnapshot {
         // Models go by version and name, without the vendor, as Claude's do: "gpt-6.2-astra" ->
         // "6.2 Astra", "gemini-4-hydrogen" -> "4 Hydrogen". Antigravity's orchestrator mode arrives
         // as its planner ("gemini-4-neon") with "orchestrator": true beside the effort.
-        boolean vendor = model.startsWith("gpt-") || model.startsWith("gemini-");
+        String base = model.replaceAll("(?i)\\[1m\\]$", "");
+        boolean vendor = base.startsWith("gpt-") || base.startsWith("gemini-");
         if (vendor) {
             var label = new StringBuilder();
-            for (String word : model.substring(model.indexOf('-') + 1).split("-")) {
+            for (String word : base.substring(base.indexOf('-') + 1).split("-")) {
                 if (!word.isEmpty()) {
                     label.append(label.length() == 0 ? "" : " ")
                             .append(word.substring(0, 1).toUpperCase(Locale.ROOT)).append(word.substring(1));
@@ -363,14 +366,17 @@ final class UsageSnapshot {
             }
             return label.toString();
         }
-        Matcher claude = CLAUDE_MODEL.matcher(model);
+        Matcher claude = CLAUDE_MODEL.matcher(base);
         if (claude.matches()) {
             String family = claude.group(1);
-            return family.substring(0, 1).toUpperCase(Locale.ROOT)
+            String major = claude.group(2);
+            String minor = claude.group(3);
+            String name = family.substring(0, 1).toUpperCase(Locale.ROOT)
                     + family.substring(1).toLowerCase(Locale.ROOT)
-                    + " " + claude.group(2) + "." + claude.group(3);
+                    + " " + major;
+            return minor != null ? name + "." + minor : name;
         }
-        return model;
+        return base;
     }
 
     private static void addProvider(List<Provider> providers, JSONArray rows, String id,

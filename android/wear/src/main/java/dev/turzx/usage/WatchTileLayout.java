@@ -81,7 +81,9 @@ final class WatchTileLayout {
     private static final int STATUS_HEIGHT = 16;
     private static final int FIGURE_SP = 19;
     private static final int RESET_LIFT = 4;
-    private static final int SAVED_RESET_SP = 13;
+    // 12 sp, so "59m" in the last hour fits under the logo; at 13 sp it ellipsized to "59…". The
+    // tile font isn't monospace, and "m" is wider than the "d" or "h" of "99d" and "23h".
+    private static final int SAVED_RESET_SP = 12;
     private static final int LOGO = 22;
     private static final int COUNT = 14;
     private static final int COUNT_RING = 2;
@@ -158,7 +160,7 @@ final class WatchTileLayout {
             if (i > 0) {
                 content.addContent(space(0, ROW_GAP - EXPIRY_DROP));
             }
-            addUsageRows(content, providers.get(i), reading.stale());
+            addUsageRows(content, providers.get(i), reading.stale(), argonOnly);
         }
         String status = providers.stream().anyMatch(Provider::stale) && !reading.stale()
                 ? context.getString(dev.turzx.usage.wear.R.string.watch_quota_stale) : WatchText.status(context, reading);
@@ -172,13 +174,21 @@ final class WatchTileLayout {
                 .addContent(text(context.getString(label), HEADER_SP, R.color.text_secondary, false, false, 1)).build();
     }
 
-    private void addUsageRows(Column.Builder content, Provider provider, boolean cached) {
+    private void addUsageRows(Column.Builder content, Provider provider, boolean cached, boolean argonOnly) {
         // Grey bars for a provider the desktop couldn't read, or a reading the phone couldn't refresh.
         int color = provider.stale() || cached ? R.color.agent_idle : provider.color();
-        Quota first = provider.shortWindow() == null ? provider.argon() : provider.shortWindow();
+        Quota first = provider.shortWindow();
         Quota weekly = provider.weeklyWindow();
+        if (first == null && provider.argon() != null) {
+            if (argonOnly) {
+                first = provider.argon();
+            } else if (weekly == null) {
+                weekly = provider.argon();
+            }
+        }
         // Saved resets (Claude and Codex) show as a count on the logo, with the next expiry centred
-        // under it, level with the bars, as on the phone (ResetCredits).
+        // under the logo and its count, level with the bars, as on the phone (ResetCredits). That
+        // slot is as wide as the badge (LOGO_COLUMN - 1), and "59m" there clears the bar by 3 dp.
         boolean credits = ResetCredits.shown(provider, now);
         // The logo column spans both lines as two layers, the logo level with the percentages and
         // the expiry at the bottom, so the expiry isn't clipped to the bar line's 12 dp.
@@ -188,7 +198,7 @@ final class WatchTileLayout {
                         .addContent(credits ? creditBadge(provider) : logo(provider.name(), LOGO)).build());
         String expiry = credits ? ResetCredits.expiry(context, provider, now) : null;
         if (expiry != null) {
-            logoColumn.addContent(new Box.Builder().setWidth(scaledDp(LOGO + 2)).setHeight(expand())
+            logoColumn.addContent(new Box.Builder().setWidth(scaledDp(LOGO_COLUMN - 1)).setHeight(expand())
                     .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER).setVerticalAlignment(VERTICAL_ALIGN_BOTTOM)
                     .addContent(text(expiry, SAVED_RESET_SP,
                             ResetCredits.soon(provider, now) ? R.color.agent_waiting : R.color.credit, false, true, 1))
@@ -530,7 +540,10 @@ final class WatchTileLayout {
 
     /** " • high" with the bullet set smaller, as the phone and desktop draw it. */
     private LayoutElement effortTail(String tail, float size, int color) {
-        int dot = Math.max(0, tail.indexOf('•'));
+        int dot = tail.indexOf('•');
+        if (dot < 0 || dot + 1 >= tail.length()) {
+            return text(tail, Math.round(size), color, false, false, 1);
+        }
         FontStyle plain = new FontStyle.Builder().setSize(sp(size * scale)).setColor(argb(color)).build();
         FontStyle dotStyle = new FontStyle.Builder().setSize(sp(size * UsageSnapshot.Agent.WATCH_DOT_SCALE * scale))
                 .setColor(argb(color)).build();

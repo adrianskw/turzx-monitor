@@ -59,22 +59,24 @@ final class UsagePanel {
         CharSequence status;
         if (!reading.paired()) {
             status = context.getString(R.string.sample_data);
-        } else if (snapshot == null) {
+        } else if (snapshot == null || reading.updatedAt() <= 0) {
             status = context.getString(reading.stale() ? R.string.desktop_unavailable : R.string.connecting);
         } else if (reading.stale()) {
+            long shownAt = Math.min(reading.updatedAt(), now);
             CharSequence age = DateUtils.getRelativeTimeSpanString(
-                    reading.updatedAt(), now, DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE);
+                    shownAt, now, DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE);
             status = context.getString(R.string.cached_reading, age);
         } else if (snapshot.providers.isEmpty()) {
             status = context.getString(R.string.no_usage);
         } else if (snapshot.providers.stream().anyMatch(Provider::stale)) {
             status = context.getString(R.string.stale_usage);
         } else {
+            long shownAt = Math.min(reading.updatedAt(), now);
             int flags = DateUtils.FORMAT_SHOW_TIME;
-            if (!DateUtils.isToday(reading.updatedAt())) {
+            if (!DateUtils.isToday(shownAt)) {
                 flags |= DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_MONTH | DateUtils.FORMAT_NO_YEAR;
             }
-            String fetched = DateUtils.formatDateTime(context, reading.updatedAt(), flags);
+            String fetched = DateUtils.formatDateTime(context, shownAt, flags);
             status = context.getString(R.string.live_usage, fetched);
         }
         panel.setTextViewText(R.id.panel_status, status);
@@ -419,9 +421,13 @@ final class UsagePanel {
         return highlighted;
     }
 
-    private static String resetTime(Context context, int minutes) {
+    static String resetTime(Context context, int minutes) {
+        minutes = Math.max(0, minutes);
         if (minutes >= 24 * 60) {
             return context.getString(dev.turzx.usage.common.R.string.days_hours, minutes / (24 * 60), (minutes / 60) % 24);
+        }
+        if (minutes < 60) {
+            return context.getString(dev.turzx.usage.common.R.string.minutes_short, minutes);
         }
         return context.getString(dev.turzx.usage.common.R.string.hours_minutes, minutes / 60, minutes % 60);
     }

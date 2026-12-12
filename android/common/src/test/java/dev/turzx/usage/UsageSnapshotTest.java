@@ -314,6 +314,33 @@ public class UsageSnapshotTest {
     }
 
     @Test
+    public void modelLabelsStripOneMillionSuffixTwoPartClaudeAndVendorPrefixes() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        sessions.getJSONObject(0).put("model", "claude-opus-4-5[1m]");
+        sessions.getJSONObject(1).put("model", "gpt-6.2-astra[1m]");
+        sessions.getJSONObject(2).put("model", "claude-sonnet-4");
+        sessions.getJSONObject(3).put("model", "custom-model[1M]");
+        UsageSnapshot s = UsageSnapshot.parse(root.toString());
+        assertEquals("Opus 4.5", s.agents.get(0).model());
+        assertEquals("6.2 Astra", s.agents.get(1).model());
+        assertEquals("Sonnet 4", s.agents.get(2).model());
+        assertEquals("custom-model", s.agents.get(3).model());
+
+        sessions.getJSONObject(0).put("model", "claude-opus-4-20250514");
+        assertEquals("Opus 4", UsageSnapshot.parse(root.toString()).agents.get(0).model());
+    }
+
+    @Test
+    public void usageDiffersDetectsPacePercentChange() throws JSONException {
+        long now = 1_764_600_000L;
+        UsageSnapshot base = UsageSnapshot.parse(FEED);
+        JSONObject paceShift = new JSONObject(FEED);
+        paceShift.getJSONArray("usage").getJSONObject(0).getJSONObject("short").put("pace_percent", 82.0);
+        assertTrue(UsageSnapshot.usageDiffers(base, UsageSnapshot.parse(paceShift.toString()), now));
+    }
+
+    @Test
     public void usageDiffersDetectsStaleResetsExpiryAndResetThreshold() throws JSONException {
         long now = 1_764_600_000L;
         UsageSnapshot base = UsageSnapshot.parse(FEED);
