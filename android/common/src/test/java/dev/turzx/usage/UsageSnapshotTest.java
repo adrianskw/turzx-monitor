@@ -350,4 +350,73 @@ public class UsageSnapshotTest {
         UsageSnapshot postReset = UsageSnapshot.parse(resetRoot.toString());
         assertTrue(UsageSnapshot.usageDiffers(preReset, postReset, now));
     }
+
+    @Test
+    public void claudeRemoteIdParsingAndPhoneUrlGeneration() throws JSONException {
+        JSONObject root = new JSONObject(FEED);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        sessions.getJSONObject(0).put("remote_id", "session_01AbC_9-0");
+
+        UsageSnapshot bridged = UsageSnapshot.parse(root.toString());
+        assertEquals("session_01AbC_9-0", bridged.agents.get(0).remoteId());
+        assertEquals("https://claude.ai/code/session_01AbC_9-0", bridged.agents.get(0).phoneUrl());
+
+        // Null, missing, or unsafe remote_id values fall back to the Claude Code tab URL.
+        String[] unsafe = {null, "", "bad id", "../etc", "session_01?q=1", "session/sub", "a".repeat(129)};
+        for (String bad : unsafe) {
+            sessions.getJSONObject(0).put("remote_id", bad == null ? JSONObject.NULL : bad);
+            UsageSnapshot local = UsageSnapshot.parse(root.toString());
+            assertEquals("", local.agents.get(0).remoteId());
+            assertEquals("https://claude.ai/code", local.agents.get(0).phoneUrl());
+        }
+
+        sessions.getJSONObject(0).remove("remote_id");
+        UsageSnapshot unbridged = UsageSnapshot.parse(root.toString());
+        assertEquals("", unbridged.agents.get(0).remoteId());
+        assertEquals("https://claude.ai/code", unbridged.agents.get(0).phoneUrl());
+        assertTrue(UsageSnapshot.agentsDiffer(unbridged, bridged));
+        assertTrue(UsageSnapshot.agentsDiffer(bridged, unbridged));
+
+        assertEquals("https://claude.ai/code/session_01Direct",
+                Agent.phoneUrlFor(R.string.claude, "session_01Direct"));
+    }
+
+    @Test
+    public void missingOrUnrecognizedIdsKeepTheProviderDashboard() throws JSONException {
+        var local = UsageSnapshot.parse(FEED);
+        var root = new JSONObject(FEED);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        sessions.getJSONObject(1).put("remote_id", "task_OtherSource");
+        sessions.getJSONObject(2).put("remote_id", "session_01OtherSource");
+        var withIds = UsageSnapshot.parse(root.toString());
+        for (var snapshot : new UsageSnapshot[] {local, withIds}) {
+            assertEquals("https://chatgpt.com/codex", snapshot.agents.get(1).phoneUrl());
+            assertEquals("https://antigravity.google.com/", snapshot.agents.get(2).phoneUrl());
+            assertEquals("", snapshot.agents.get(1).remoteId());
+            assertEquals("", snapshot.agents.get(2).remoteId());
+            assertNull(snapshot.agents.get(3).phoneUrl());
+        }
+    }
+
+    @Test
+    public void codexThreadLinksDistinguishRowsWithTheSameTopic() throws JSONException {
+        var root = new JSONObject(FEED);
+        var sessions = root.getJSONObject("agents").getJSONArray("sessions");
+        var row = sessions.getJSONObject(1);
+        var sameTopic = new JSONObject(row.toString());
+        String firstId = "01900000-1234-7890-abcd-000000000001";
+        String secondId = "01900000-1234-7890-abcd-000000000002";
+        row.put("remote_id", firstId);
+        sameTopic.put("remote_id", secondId);
+        sessions.put(sameTopic);
+
+        var snapshot = UsageSnapshot.parse(root.toString());
+        assertEquals(snapshot.agents.get(1).topic(), snapshot.agents.get(4).topic());
+        assertEquals("codex://threads/" + firstId, snapshot.agents.get(1).phoneUrl());
+        assertEquals("codex://threads/" + secondId, snapshot.agents.get(4).phoneUrl());
+        row.put("remote_id", firstId + "?redirect=wrong");
+        var invalid = UsageSnapshot.parse(root.toString());
+        assertEquals("https://chatgpt.com/codex", invalid.agents.get(1).phoneUrl());
+        assertTrue(UsageSnapshot.agentsDiffer(snapshot, invalid));
+    }
 }

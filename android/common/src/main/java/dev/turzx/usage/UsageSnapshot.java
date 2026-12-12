@@ -23,6 +23,12 @@ import java.util.regex.Pattern;
 final class UsageSnapshot {
     private static final Pattern CLAUDE_MODEL = Pattern.compile(
             "^(opus|sonnet|haiku)[- ](\\d+)[.-](\\d+)(?:-\\d{8})?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REMOTE_ID = Pattern.compile("^[A-Za-z0-9_-]{1,128}$");
+    private static final Pattern CODEX_THREAD_ID = Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    private static final String CLAUDE_CODE_URL = "https://claude.ai/code";
+    private static final String CODEX_WEB_URL = "https://chatgpt.com/codex";
+    private static final String ANTIGRAVITY_WEB_URL = "https://antigravity.google.com/";
     record Quota(int label, int usedPercent, int fixedMinutes, long resetAt, int pacePercent) {
         boolean resetDue(long now) {
             return resetAt > 0 && resetAt <= now;
@@ -78,13 +84,40 @@ final class UsageSnapshot {
      * draw a fork (ic_fork) after the model, then the effort tail: "4 Neon ⑂ • high".
      */
     record Agent(int toolLabel, AgentState state, long since, long contextTokens,
-                 int contextPercent, String topic, String model, String effort, boolean orchestrator) {
+                 int contextPercent, String topic, String model, String effort,
+                 boolean orchestrator, String remoteId) {
         /**
          * The dot between model and effort is a bullet. The watch's font draws it large, so it is
          * set at this size there (a scaled-up middle dot would ride high instead); the phone's
          * font draws it small, so the app sets it bold (with its own effort_tail spacing).
          */
         static final float WATCH_DOT_SCALE = 0.8f;
+
+        static String sanitizeRemoteId(int toolLabel, String raw) {
+            if (raw == null) {
+                return "";
+            }
+            if (toolLabel == R.string.codex) {
+                return CODEX_THREAD_ID.matcher(raw).matches() ? raw : "";
+            }
+            return toolLabel == R.string.claude && REMOTE_ID.matcher(raw).matches() ? raw : "";
+        }
+
+        static String phoneUrlFor(int toolLabel, String remoteId) {
+            if (toolLabel == R.string.claude) {
+                String clean = sanitizeRemoteId(toolLabel, remoteId);
+                return clean.isEmpty() ? CLAUDE_CODE_URL : CLAUDE_CODE_URL + "/" + clean;
+            }
+            if (toolLabel == R.string.codex) {
+                String thread = sanitizeRemoteId(toolLabel, remoteId);
+                return thread.isEmpty() ? CODEX_WEB_URL : "codex://threads/" + thread;
+            }
+            return toolLabel == R.string.antigravity ? ANTIGRAVITY_WEB_URL : null;
+        }
+
+        String phoneUrl() {
+            return phoneUrlFor(toolLabel, remoteId);
+        }
 
         /** " • high" after the model (and its fork), the bullet at dotScale; "" without an effort. */
         CharSequence effortTail(Context context, float dotScale, boolean boldDot) {
@@ -159,9 +192,9 @@ final class UsageSnapshot {
                         null, 0, 0, false)
         ), Arrays.asList(
                 new Agent(R.string.codex, AgentState.WORKING, t - 240, 84_000,
-                        38, "Dashboard layout", "6.2 Astra", "xhigh", false),
+                        38, "Dashboard layout", "6.2 Astra", "xhigh", false, ""),
                 new Agent(R.string.antigravity, AgentState.IDLE, t - 1_500, 52_000,
-                        26, "Release notes", "4 Neon", "high", true)
+                        26, "Release notes", "4 Neon", "high", true, "")
         ), 2, t, false, new AgentCounts(1, 0, 1));
     }
 
@@ -203,7 +236,9 @@ final class UsageSnapshot {
                     session.isNull("topic") ? "" : session.optString("topic"),
                     modelLabel(session.isNull("model") ? "" : session.optString("model")),
                     session.isNull("effort") ? "" : session.optString("effort"),
-                    session.optBoolean("orchestrator")));
+                    session.optBoolean("orchestrator"),
+                    Agent.sanitizeRemoteId(tool,
+                            session.isNull("remote_id") ? "" : session.optString("remote_id", ""))));
         }
         AgentCounts summary = new AgentCounts(
                 activity.optInt("working", counts[AgentState.WORKING.ordinal()]),
@@ -290,7 +325,8 @@ final class UsageSnapshot {
     String watchAgentsSignature() {
         List<String> rows = new ArrayList<>(agents.size());
         for (Agent a : agents) {
-            rows.add(a.state().ordinal() + "|" + a.toolLabel() + "|" + a.topic() + "|" + a.model() + "|" + a.effort() + "|" + a.orchestrator());
+            rows.add(a.state().ordinal() + "|" + a.toolLabel() + "|" + a.topic() + "|" + a.model() + "|"
+                    + a.effort() + "|" + a.orchestrator() + "|" + a.remoteId());
         }
         rows.sort(String::compareTo);
         return (agentsStale ? "stale" : "live") + ":" + agentCount + ":"
