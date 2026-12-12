@@ -2,7 +2,10 @@ package dev.turzx.usage;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
+import dev.turzx.usage.UsageSnapshot.Agent;
+import dev.turzx.usage.UsageSnapshot.AgentState;
 import dev.turzx.usage.UsageSnapshot.Provider;
 import dev.turzx.usage.UsageSnapshot.Quota;
 import dev.turzx.usage.common.R;
@@ -12,6 +15,34 @@ import org.junit.Test;
 import java.util.List;
 
 public class UsagePanelLayoutTest {
+    @Test
+    public void pairedSameTitleRowsOpenTheirOwnConversations() {
+        String first = "01900000-1234-7890-abcd-000000000001";
+        String second = "01900000-1234-7890-abcd-000000000002";
+        assertEquals("codex://threads/" + first,
+                UsagePanel.agentOpenUrl(agent(R.string.codex, first), true, true));
+        assertEquals("codex://threads/" + second,
+                UsagePanel.agentOpenUrl(agent(R.string.codex, second), true, true));
+        assertEquals("https://claude.ai/code/session_01Example",
+                UsagePanel.agentOpenUrl(agent(R.string.claude, "session_01Example"), true, false));
+    }
+
+    @Test
+    public void phoneRowLinksUseAvailableDestinationsAndKeepSamplesInert() {
+        Agent codex = agent(R.string.codex, "01900000-1234-7890-abcd-000000000001");
+        assertNull(UsagePanel.agentOpenUrl(codex, false, true));
+        assertNull(UsagePanel.agentOpenUrl(agent(R.string.unknown_agent, ""), true, true));
+        assertEquals("https://chatgpt.com/codex", UsagePanel.agentOpenUrl(codex, true, false));
+        assertEquals("https://chatgpt.com/codex",
+                UsagePanel.agentOpenUrl(agent(R.string.codex, ""), true, true));
+        assertEquals("https://antigravity.google.com/",
+                UsagePanel.agentOpenUrl(agent(R.string.antigravity, ""), true, false));
+    }
+
+    private static Agent agent(int tool, String id) {
+        return new Agent(tool, AgentState.WORKING, 1, 0, -1, "Shared title", "", "", false, id);
+    }
+
     @Test
     public void providerRowsCountsArgonAsAnExtraRow() {
         Quota q = new Quota(R.string.short_window, 10, -1, 0L, -1);

@@ -4,6 +4,7 @@
     android:id="@+id/widget_agent"
     android:layout_width="match_parent"
     android:layout_height="@dimen/agent_row_compact_height"
+    android:foreground="?android:attr/selectableItemBackground"
     android:gravity="center_vertical"
     android:importantForAccessibility="yes"
     android:orientation="horizontal">

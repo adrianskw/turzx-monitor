@@ -27,6 +27,11 @@ Antigravity's orchestrator mode adds a fork after the model: "4 Neon ⑂ • hig
 sessions, the widget switches to one-line rows so it can show more of them. The
 summary counts working, possibly waiting, and idle sessions.
 
+Tap an agent row in the app or widget to open it on your phone. Codex and
+Claude open the selected conversation when a remote link is available.
+Antigravity opens its dashboard. A Codex row opens Codex Web when the phone has
+no handler for its thread link. Sample rows stay inactive.
+
 ## Build
 
 These modules build in the repository's one Gradle build, which lives in
@@ -64,7 +69,7 @@ Enter the six-digit pairing code when prompted. Use the port on the main
 
 Open **Turzx Usage** and press **Add 5 × 4 widget**, or add **Turzx Usage** from
 the launcher’s **Widgets** menu. Both paths request the same default size.
-Tap the widget to open the app.
+Tap the widget background to open the app, or tap an agent row to open that agent.
 
 ## Connect to the running desktop
 

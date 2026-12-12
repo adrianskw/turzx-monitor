@@ -1,9 +1,12 @@
 package dev.turzx.usage;
 
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Build;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -85,7 +88,7 @@ final class UsagePanel {
         }
         if (widget || reading.paired()) {
             addAgents(context, panel, snapshot, agentSpace(context, widgetHeight, providers, tall),
-                    now / 1000, widget, reading.stale());
+                    now / 1000, widget, reading.stale(), reading.paired());
         }
         return panel;
     }
@@ -174,7 +177,7 @@ final class UsagePanel {
     }
 
     private static void addAgents(Context context, RemoteViews panel, UsageSnapshot snapshot,
-                                  int height, long now, boolean widget, boolean cached) {
+                                  int height, long now, boolean widget, boolean cached, boolean paired) {
         panel.setViewVisibility(R.id.widget_agents, View.VISIBLE);
         panel.removeAllViews(R.id.agent_list);
         if (snapshot == null || snapshot.agentObservedAt == 0) {
@@ -220,10 +223,39 @@ final class UsagePanel {
                 : TextUtils.join(context.getString(R.string.agent_status_separator), activity);
         panel.setTextViewText(R.id.agents_summary, shown < total
                 ? context.getString(R.string.agent_row_overflow, count, total - shown) : count);
+        boolean codexThreads = paired && sessions.subList(0, shown).stream()
+                .filter(agent -> agent.toolLabel() == dev.turzx.usage.common.R.string.codex
+                        && !agent.remoteId().isEmpty())
+                .findFirst()
+                .map(agent -> openLink(agent.phoneUrl()).resolveActivity(context.getPackageManager()) != null)
+                .orElse(false);
         for (int index = 0; index < shown; index++) {
-            panel.addView(R.id.agent_list, agentView(context, sessions.get(index),
-                    stale ? observedAt : now, index < fullRows, stale));
+            Agent agent = sessions.get(index);
+            RemoteViews row = agentView(context, agent, stale ? observedAt : now, index < fullRows, stale);
+            String url = agentOpenUrl(agent, paired, codexThreads);
+            if (url != null) {
+                // Android includes the URI in PendingIntent identity. Titles and row order can change.
+                row.setOnClickPendingIntent(R.id.widget_agent, PendingIntent.getActivity(
+                        context, 0, openLink(url), PendingIntent.FLAG_IMMUTABLE));
+            }
+            panel.addView(R.id.agent_list, row);
         }
+    }
+
+    static String agentOpenUrl(Agent agent, boolean paired, boolean codexThreads) {
+        if (!paired) {
+            return null;
+        }
+        if (!codexThreads && agent.toolLabel() == dev.turzx.usage.common.R.string.codex) {
+            return Agent.phoneUrlFor(agent.toolLabel(), null);
+        }
+        return agent.phoneUrl();
+    }
+
+    private static Intent openLink(String url) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
 
     static int[] computeAgentRowCounts(int totalSessions, int maxRows, int height,
