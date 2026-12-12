@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,7 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.tiles.TileService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /** Full forecast: now, the next 12 hours and 7 days. Also asks for location the first time. */
@@ -58,9 +60,16 @@ fun ForecastScreen() {
     var forecast by remember { mutableStateOf<Forecast?>(null) }
     var status by remember { mutableStateOf("Loading…") }
     var permitted by remember { mutableStateOf(context.hasLocationPermission()) }
+    val pendingLocation = remember { AtomicReference<CancellationSignal?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose { pendingLocation.getAndSet(null)?.cancel() }
+    }
 
     fun refresh() = thread {
-        context.seedLocation {
+        status = "Loading…"
+        context.seedLocation(onSignal = { pendingLocation.set(it) }) {
+            pendingLocation.set(null)
             val f = Weather.get(context, force = true)
             forecast = f
             status = if (f == null) "Couldn't load the forecast" else ""
@@ -113,6 +122,15 @@ fun ForecastScreen() {
                     } else if (f == null) {
                         item { ListHeader { Text("Weather") } }
                         item { Text(status, textAlign = TextAlign.Center) }
+                        if (status.startsWith("Couldn't")) {
+                            item {
+                                Button(
+                                    onClick = { refresh() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Retry") },
+                                )
+                            }
+                        }
                     } else {
                         item { ListHeader { Text(label(f.code)) } }
                         item {
@@ -148,7 +166,7 @@ private fun ForecastRow(label: String, iconName: String, high: String, low: Stri
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(label, modifier = Modifier.weight(1f), style = style, maxLines = 1)
+        Text(label, modifier = Modifier.weight(1f), style = style, maxLines = 1, softWrap = false)
         WxIcon(iconName, 18)
         Text(
             if (rain >= 10) "$rain%" else "",
@@ -169,7 +187,10 @@ private fun WxIcon(name: String, size: Int) {
 
 /** Gets a fresh coarse fix (the activity is in the foreground, so this is allowed), then runs [then]. */
 @SuppressLint("MissingPermission")
-private fun Context.seedLocation(then: () -> Unit) {
+private fun Context.seedLocation(
+    onSignal: (CancellationSignal) -> Unit = {},
+    then: () -> Unit,
+) {
     val lm = getSystemService(LocationManager::class.java)
     val provider = listOf(LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
         .firstOrNull { lm?.isProviderEnabled(it) == true }
@@ -177,6 +198,7 @@ private fun Context.seedLocation(then: () -> Unit) {
     val app = applicationContext
     val done = AtomicBoolean(false)
     val signal = CancellationSignal()
+    onSignal(signal)
     val exec = Executors.newSingleThreadExecutor()
     val finish = {
         if (done.compareAndSet(false, true)) {

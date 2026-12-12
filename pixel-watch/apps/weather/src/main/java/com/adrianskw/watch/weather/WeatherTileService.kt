@@ -26,6 +26,7 @@ import androidx.wear.tiles.TileBuilders
 import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val RESOURCES_VERSION = "1"
 private const val FRESHNESS_MS = 30 * 60_000L
@@ -37,17 +38,35 @@ private const val RETRY_FRESHNESS_MS = 5 * 60_000L
  */
 class WeatherTileService : TileService() {
     private val io = Executors.newSingleThreadExecutor()
+    private val refreshing = AtomicBoolean(false)
 
     override fun onTileRequest(requestParams: RequestBuilders.TileRequest): ListenableFuture<TileBuilders.Tile> =
         CallbackToFutureAdapter.getFuture { done ->
-            io.execute {
-                runCatching { done.set(tile(requestParams)) }.onFailure { done.setException(it) }
+            val cached = Weather.cached(this)
+            val staleOrMissing = cached == null || !Weather.isFresh(cached)
+            runCatching { done.set(tile(requestParams, cached, staleOrMissing)) }
+                .onFailure { done.setException(it) }
+            if (staleOrMissing && refreshing.compareAndSet(false, true)) {
+                val app = applicationContext
+                io.execute {
+                    try {
+                        val updated = Weather.get(app)
+                        if (updated != null && (cached == null || updated.fetchedAt != cached.fetchedAt)) {
+                            getUpdater(app).requestUpdate(WeatherTileService::class.java)
+                        }
+                    } finally {
+                        refreshing.set(false)
+                    }
+                }
             }
             "weather tile"
         }
 
-    private fun tile(requestParams: RequestBuilders.TileRequest): TileBuilders.Tile {
-        val forecast = Weather.get(this)
+    private fun tile(
+        requestParams: RequestBuilders.TileRequest,
+        forecast: Forecast?,
+        staleOrMissing: Boolean,
+    ): TileBuilders.Tile {
         val open = launch(ComponentName(this, MainActivity::class.java))
         val layout = materialScope(this, requestParams.deviceConfiguration) {
             if (forecast == null) {
@@ -55,7 +74,7 @@ class WeatherTileService : TileService() {
                     titleSlot = { text("Weather".layoutString) },
                     mainSlot = {
                         text(
-                            (if (Weather.hasLocation(this@WeatherTileService)) "No connection" else "Tap to set location").layoutString,
+                            (if (Weather.hasLocation(this@WeatherTileService)) "Updating…" else "Tap to set location").layoutString,
                             typography = Typography.BODY_MEDIUM,
                             maxLines = 2,
                         )
@@ -63,8 +82,13 @@ class WeatherTileService : TileService() {
                     onClick = open,
                 )
             } else {
+                val heading = if (Weather.isTileStale(forecast)) {
+                    "Cached · ${label(forecast.code)}"
+                } else {
+                    label(forecast.code)
+                }
                 primaryLayout(
-                    titleSlot = { text(label(forecast.code).layoutString) },
+                    titleSlot = { text(heading.layoutString) },
                     mainSlot = { body(forecast) },
                     onClick = open,
                 )
@@ -72,7 +96,7 @@ class WeatherTileService : TileService() {
         }
         return TileBuilders.Tile.Builder()
             .setResourcesVersion(RESOURCES_VERSION)
-            .setFreshnessIntervalMillis(if (forecast == null) RETRY_FRESHNESS_MS else FRESHNESS_MS)
+            .setFreshnessIntervalMillis(if (staleOrMissing) RETRY_FRESHNESS_MS else FRESHNESS_MS)
             .setTileTimeline(TimelineBuilders.Timeline.fromLayoutElement(layout))
             .build()
     }
@@ -96,14 +120,16 @@ class WeatherTileService : TileService() {
         val days = f.days.drop(1).take(3).map {
             cell(dayLabel(it.date), icon(it.code), deg(it.high), deg(it.low))
         }
-        return column(
-            now,
-            spacer(height = dp(4f)),
-            row(*hours.toTypedArray(), width = expand()),
-            spacer(height = dp(4f)),
-            row(*days.toTypedArray(), width = expand()),
-            width = expand(),
-        )
+        val rows = mutableListOf<LayoutElement>(now)
+        if (hours.isNotEmpty()) {
+            rows += spacer(height = dp(4f))
+            rows += row(*hours.toTypedArray(), width = expand())
+        }
+        if (days.isNotEmpty()) {
+            rows += spacer(height = dp(4f))
+            rows += row(*days.toTypedArray(), width = expand())
+        }
+        return column(*rows.toTypedArray(), width = expand())
     }
 
     /** One forecast column: label, icon, temperature (days: high white, low grey). Equal widths, so columns line up. */

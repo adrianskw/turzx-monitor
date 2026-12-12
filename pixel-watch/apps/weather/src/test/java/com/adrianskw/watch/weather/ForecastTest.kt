@@ -36,6 +36,18 @@ class ForecastTest {
     private fun at(date: String, hour: Int) = Instant.ofEpochSecond(midnight(date) + hour * 3600L)
 
     @Test
+    fun cacheAgeHandlesClockRollbackAndBothRefreshBoundaries() {
+        val now = at("2026-12-06", 8).toEpochMilli()
+        val cached = Weather.parse(answer).copy(fetchedAt = Instant.ofEpochMilli(now))
+        assertEquals(false, Weather.isFresh(cached, now - 1))
+        assertEquals(true, Weather.isTileStale(cached, now - 1))
+        assertEquals(true, Weather.isFresh(cached, now + 20 * 60_000L - 1))
+        assertEquals(false, Weather.isFresh(cached, now + 20 * 60_000L))
+        assertEquals(false, Weather.isTileStale(cached, now + 24 * 3600_000L - 1))
+        assertEquals(true, Weather.isTileStale(cached, now + 24 * 3600_000L))
+    }
+
+    @Test
     fun anIncompleteRefreshKeepsTheLastRenderableForecastOnDisk() {
         var saved = ""
         Weather.cacheForecast(answer) { saved = it }
@@ -106,5 +118,19 @@ class ForecastTest {
         assertEquals(0, f.low)
         assertEquals(listOf(0), f.hours.map { it.temp })
         assertEquals("Thunderstorms", label(95))
+    }
+
+    @Test
+    fun parseUsesLocationTimezoneAndSurvivesMismatchedArrayLengths() {
+        val mismatched = JSONObject(answer)
+            .put("timezone", "America/New_York")
+        mismatched.getJSONObject("hourly").getJSONArray("temperature_2m").remove(1)
+        mismatched.getJSONObject("daily").getJSONArray("temperature_2m_min").remove(1)
+        val nyc = ZoneId.of("America/New_York")
+        val f = Weather.parse(mismatched.toString(), at("2026-12-05", 17))
+        assertEquals(1, f.hours.size)
+        assertEquals(1, f.days.size)
+        assertEquals(LocalDate.parse("2026-12-05"), f.days[0].date)
+        assertEquals(nyc, ZoneId.of("America/New_York"))
     }
 }
