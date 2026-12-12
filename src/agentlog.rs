@@ -83,6 +83,7 @@ pub struct Session {
     pub model: String,
     pub effort: String,
     pub orchestrator: bool, // Antigravity's orchestrator mode, shown with a fork
+    pub bridge_session_id: Option<String>, // Claude Code Remote Control bridge id
     pub title: String, // name given with /rename (Claude custom-title, Codex thread name)
     pub turn_open: bool,
     pub pending: Vec<(String, String)>, // tool calls with no result yet: call id -> tool name
@@ -135,6 +136,22 @@ impl Session {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default()
+    }
+
+    /// Codex names its JSONL logs rollout-<timestamp>-<thread UUID>.jsonl.
+    pub(crate) fn codex_thread_id(&self) -> Option<&str> {
+        if self.tool != "codex" || self.path.extension()? != "jsonl" {
+            return None;
+        }
+        let stem = self.path.file_stem()?.to_str()?.strip_prefix("rollout-")?;
+        let id = stem.get(stem.len().checked_sub(37)?..)?.strip_prefix('-')?;
+        id.bytes()
+            .enumerate()
+            .all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+            .then_some(id)
     }
 }
 
@@ -516,15 +533,34 @@ fn proc_start(pid: i64) -> Option<String> {
     rest.split_whitespace().nth(19).map(String::from)
 }
 
-/// Session ids of running Claude Code processes (their registry, checked against /proc so
-/// a crashed process or a reused pid doesn't count), or None without a registry to go by.
-fn live_claude() -> Option<HashSet<String>> {
-    let registry = claude_registry();
-    if !registry.is_dir() || !Path::new("/proc").is_dir() {
+fn normalize_claude_bridge_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = match trimmed.strip_prefix("https://claude.ai/code/") {
+        Some(rest) => rest.split(['?', '#', '/']).next().unwrap_or(""),
+        None => trimmed,
+    };
+    (!candidate.is_empty()
+        && candidate.len() <= 128
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| candidate.to_string())
+}
+
+/// Session ids and optional remote-control bridge ids of running Claude Code processes
+/// (their registry, checked against /proc so a crashed process or a reused pid doesn't count).
+fn parse_claude_registry<F>(
+    registry: &Path,
+    mut proc_start_for: F,
+) -> Option<HashMap<String, Option<String>>>
+where
+    F: FnMut(i64) -> Option<String>,
+{
+    if !registry.is_dir() {
         return None;
     }
-    let mut ids = HashSet::new();
-    for entry in std::fs::read_dir(&registry).ok()?.flatten() {
+    let mut ids: HashMap<String, Option<String>> = HashMap::new();
+    for entry in std::fs::read_dir(registry).ok()?.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") && entry.file_name() != ".json" {
             continue;
@@ -544,7 +580,7 @@ fn live_claude() -> Option<HashSet<String>> {
         let (Some(pid), Some(session)) = (pid, info.get("sessionId")) else {
             continue;
         };
-        let Some(start) = proc_start(pid) else {
+        let Some(start) = proc_start_for(pid) else {
             continue;
         };
         let recorded = info
@@ -552,10 +588,29 @@ fn live_claude() -> Option<HashSet<String>> {
             .map(py_str)
             .unwrap_or_else(|| start.clone());
         if recorded == start {
-            ids.insert(py_str(session));
+            let bridge = info
+                .get("bridgeSessionId")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_claude_bridge_id);
+            ids.entry(py_str(session))
+                .and_modify(|existing| {
+                    if existing.is_none() {
+                        *existing = bridge.clone();
+                    }
+                })
+                .or_insert(bridge);
         }
     }
     Some(ids)
+}
+
+/// Session ids of running Claude Code processes (their registry, checked against /proc so
+/// a crashed process or a reused pid doesn't count), or None without a registry to go by.
+fn live_claude() -> Option<HashMap<String, Option<String>>> {
+    if !Path::new("/proc").is_dir() {
+        return None;
+    }
+    parse_claude_registry(&claude_registry(), proc_start)
 }
 
 fn procs() -> Vec<PathBuf> {
@@ -1414,10 +1469,11 @@ impl Inner {
             Err(_) => (self.codex_names, self.codex_index) = (HashMap::new(), None),
         }
         for s in self.sessions.iter_mut().filter(|s| s.tool == "codex") {
-            // rollout-<date>T<time>-<thread id>.jsonl
-            let stem: Vec<char> = s.stem().chars().collect();
-            let id: String = stem[stem.len().saturating_sub(36)..].iter().collect();
-            s.title = self.codex_names.get(&id).cloned().unwrap_or_default();
+            s.title = s
+                .codex_thread_id()
+                .and_then(|id| self.codex_names.get(id))
+                .cloned()
+                .unwrap_or_default();
         }
     }
 }
@@ -1540,19 +1596,31 @@ impl TokenLog {
                 .collect()
         };
         // Sessions whose process has exited drop out (after a short grace), not after `minutes`.
-        let needs_check = |tool| live.iter().any(|s| s.tool == tool && now - s.mtime >= LIVE_GRACE);
-        let claude = needs_check("claude").then(live_claude).flatten();
-        let codex = needs_check("codex").then(open_codex).flatten();
+        // Always read live_claude when any Claude session is active so fresh ones get bridge ids.
+        let claude = live.iter().any(|s| s.tool == "claude").then(live_claude).flatten();
+        let codex = live
+            .iter()
+            .any(|s| s.tool == "codex" && now - s.mtime >= LIVE_GRACE)
+            .then(open_codex)
+            .flatten();
         live.retain(|s| {
             now - s.mtime < LIVE_GRACE
                 || match s.tool.as_str() {
-                    "claude" => claude.as_ref().is_none_or(|c| c.contains(&s.stem())),
+                    "claude" => claude.as_ref().is_none_or(|c| c.contains_key(&s.stem())),
                     "codex" => codex
                         .as_ref()
                         .is_none_or(|c| c.contains(s.path.to_string_lossy().as_ref())),
                     _ => true,
                 }
         });
+        for s in &mut live {
+            if s.tool == "claude" {
+                s.bridge_session_id = claude
+                    .as_ref()
+                    .and_then(|m| m.get(&s.stem()))
+                    .and_then(|b| b.clone());
+            }
+        }
         let clears: Vec<_> = live
             .iter()
             .filter_map(|s| s.cleared_at.map(|at| (s.path.clone(), at)))
@@ -1959,5 +2027,61 @@ mod tests {
         assert_eq!(agy_context(&too_big), None);
         let valid = pb_bytes(9, &pb_bytes(10, &[pb_int(1, 12345), pb_int(4, 1_000_000)].concat()));
         assert_eq!(agy_context(&valid), Some((12345, Some(1_000_000))));
+    }
+
+    #[test]
+    fn normalize_and_parse_claude_registry_extracts_safe_bridge_ids() {
+        assert_eq!(
+            normalize_claude_bridge_id("session_01AbC_2-3").as_deref(),
+            Some("session_01AbC_2-3")
+        );
+        assert_eq!(
+            normalize_claude_bridge_id("  https://claude.ai/code/session_01XyZ?tab=1#top  ")
+                .as_deref(),
+            Some("session_01XyZ")
+        );
+        assert_eq!(normalize_claude_bridge_id(""), None);
+        assert_eq!(normalize_claude_bridge_id("https://claude.ai/code/"), None);
+        assert_eq!(normalize_claude_bridge_id("session with spaces"), None);
+        assert_eq!(normalize_claude_bridge_id("../escape"), None);
+        assert_eq!(normalize_claude_bridge_id(&"a".repeat(129)), None);
+
+        let dir = std::env::temp_dir().join(format!("turzx-claude-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("100.json"),
+            r#"{"pid":100,"procStart":"11","sessionId":"s-one","bridgeSessionId":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("101.json"),
+            r#"{"pid":101,"procStart":"22","sessionId":"s-one","bridgeSessionId":"session_01Live"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("102.json"),
+            r#"{"pid":102,"procStart":"stale","sessionId":"s-dead","bridgeSessionId":"session_01Dead"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("103.json"),
+            r#"{"pid":103,"procStart":"44","sessionId":"s-local"}"#,
+        )
+        .unwrap();
+
+        let parsed = parse_claude_registry(&dir, |pid| match pid {
+            100 => Some("11".into()),
+            101 => Some("22".into()),
+            102 => Some("33".into()),
+            103 => Some("44".into()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(parsed.get("s-one"), Some(&Some("session_01Live".into())));
+        assert!(!parsed.contains_key("s-dead"));
+        assert_eq!(parsed.get("s-local"), Some(&None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -163,7 +163,7 @@ fn evaluate_agents(
     }
     state.pending_waiting_since = None;
 
-    if current.states != state.last_state.states {
+    if current.states != state.last_state.states || current.bridges != state.last_state.bridges {
         let since = *state.pending_routine_since.get_or_insert(now);
         if now.saturating_duration_since(since) >= ROUTINE_DEBOUNCE {
             state.pending_routine_since = None;
@@ -923,6 +923,7 @@ mod tests {
         let s1 = AgentFeedState {
             waiting: vec![a.clone()],
             states: vec![(a.clone(), "possibly_waiting")],
+            ..Default::default()
         };
         assert_eq!(evaluate_agents(&mut st, s1.clone(), t0), None);
         assert_eq!(
@@ -941,6 +942,7 @@ mod tests {
                 (a.clone(), "working"),
                 (b.clone(), "possibly_waiting"),
             ],
+            ..Default::default()
         };
         let t1 = t0 + Duration::from_secs(5);
         assert_eq!(evaluate_agents(&mut st, s2.clone(), t1), None);
@@ -963,6 +965,7 @@ mod tests {
         let s1 = AgentFeedState {
             waiting: vec![],
             states: vec![(a.clone(), "working")],
+            ..Default::default()
         };
         {
             let mut g = shared.wait.lock().unwrap();
@@ -1153,5 +1156,34 @@ mod tests {
         let json: Value = serde_json::from_str(body).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["epoch"], "test-epoch");
+    }
+
+    #[test]
+    fn bridge_change_triggers_routine_revision_bump() {
+        let mut st = WaitState::new("e-bridge".into());
+        let t0 = Instant::now();
+        let a = PathBuf::from("/tmp/c1.jsonl");
+        let base = AgentFeedState {
+            waiting: vec![],
+            states: vec![(a.clone(), "working")],
+            bridges: vec![],
+        };
+        assert_eq!(evaluate_agents(&mut st, base.clone(), t0), None);
+        assert_eq!(
+            evaluate_agents(&mut st, base, t0 + ROUTINE_DEBOUNCE),
+            Some(AgentUpdate::RoutineHeld { rev: 1 })
+        );
+
+        let bridged = AgentFeedState {
+            waiting: vec![],
+            states: vec![(a.clone(), "working")],
+            bridges: vec![(a, "session_01Live".into())],
+        };
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(evaluate_agents(&mut st, bridged.clone(), t1), None);
+        assert_eq!(
+            evaluate_agents(&mut st, bridged, t1 + ROUTINE_DEBOUNCE),
+            Some(AgentUpdate::RoutineHeld { rev: 2 })
+        );
     }
 }

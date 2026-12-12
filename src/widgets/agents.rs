@@ -177,10 +177,25 @@ impl Tail {
     }
 }
 
+/// Returns the Claude Remote Control bridge id if well-formed and safe to place in a URL path.
+fn claude_bridge_id(agent: &Session) -> Option<&str> {
+    (agent.tool == "claude")
+        .then_some(agent.bridge_session_id.as_deref())
+        .flatten()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AgentFeedState {
     pub(crate) waiting: Vec<PathBuf>,
     pub(crate) states: Vec<(PathBuf, &'static str)>,
+    pub(crate) bridges: Vec<(PathBuf, String)>,
 }
 
 #[derive(Default)]
@@ -219,6 +234,7 @@ impl Agents {
         let now = self.now(&s);
         let mut waiting = Vec::new();
         let mut states = Vec::with_capacity(s.active.len());
+        let mut bridges = Vec::new();
         for agent in &s.active {
             let status = if self.session_waiting(&s, agent) {
                 waiting.push(agent.path.clone());
@@ -229,10 +245,18 @@ impl Agents {
                 "working"
             };
             states.push((agent.path.clone(), status));
+            if let Some(id) = claude_bridge_id(agent) {
+                bridges.push((agent.path.clone(), id.to_owned()));
+            }
         }
         waiting.sort();
         states.sort();
-        AgentFeedState { waiting, states }
+        bridges.sort();
+        AgentFeedState {
+            waiting,
+            states,
+            bridges,
+        }
     }
 
     pub(crate) fn phone_agents(&self) -> serde_json::Value {
@@ -303,6 +327,7 @@ impl Agents {
                         .collect::<String>()
                 })
             };
+            let remote_id = agent.codex_thread_id().or_else(|| claude_bridge_id(agent));
             sessions.push(json!({
                 "tool": agent.tool,
                 "topic": topic,
@@ -313,6 +338,7 @@ impl Agents {
                 "orchestrator": agent.orchestrator,
                 "context_tokens": context,
                 "context_percent": context_pct,
+                "remote_id": remote_id,
             }));
         }
         // Give the phone a stable per-process identity for the waiting set, even when two
@@ -1836,6 +1862,60 @@ mod tests {
         a.state.lock().unwrap().active[54].path = PathBuf::from("/tmp/s54-moved.jsonl");
         let key2 = a.phone_agents()["waiting_key"].as_str().unwrap().to_string();
         assert_ne!(key1, key2);
+    }
+
+    #[test]
+    fn phone_agents_exports_valid_codex_and_claude_ids_and_tracks_claude_bridges() {
+        let a = make_agents("working_seconds = 60");
+        let now = 5000.0;
+        let mut claude_bridged = Session::new("claude", PathBuf::from("/tmp/c1.jsonl"));
+        claude_bridged.cwd = "/work/app".into();
+        claude_bridged.bridge_session_id = Some("session_01Live".into());
+        claude_bridged.mtime = now - 5.0;
+
+        let mut claude_unsafe = Session::new("claude", PathBuf::from("/tmp/c2.jsonl"));
+        claude_unsafe.cwd = "/work/app2".into();
+        claude_unsafe.bridge_session_id = Some("bad/id".into());
+        claude_unsafe.mtime = now - 5.0;
+
+        let mut claude_local = Session::new("claude", PathBuf::from("/tmp/c3.jsonl"));
+        claude_local.cwd = "/work/app3".into();
+        claude_local.mtime = now - 5.0;
+
+        let thread_id = "01900000-1234-7890-abcd-000000000001";
+        let mut codex = Session::new(
+            "codex",
+            PathBuf::from(format!("/tmp/rollout-2026-12-11T19-00-00-{thread_id}.jsonl")),
+        );
+        codex.cwd = "/work/app4".into();
+        codex.bridge_session_id = Some("session_01Ignored".into());
+        codex.mtime = now - 5.0;
+        let mut invalid_codex = Session::new(
+            "codex",
+            PathBuf::from("/tmp/rollout-2026-12-11T19-00-00-01900000_1234-7890-abcd-000000000001.jsonl"),
+        );
+        invalid_codex.mtime = now - 5.0;
+
+        {
+            let mut st = a.state.lock().unwrap();
+            st.preview_now = Some(now);
+            st.observed_at = Some(now);
+            st.active = vec![claude_bridged, claude_unsafe, claude_local, codex, invalid_codex];
+        }
+
+        let feed = a.phone_agents();
+        let rows = feed["sessions"].as_array().unwrap();
+        assert_eq!(rows[0]["remote_id"], "session_01Live");
+        assert!(rows[1]["remote_id"].is_null());
+        assert!(rows[2]["remote_id"].is_null());
+        assert_eq!(rows[3]["remote_id"], thread_id);
+        assert!(rows[4]["remote_id"].is_null());
+
+        let state = a.phone_state();
+        assert_eq!(
+            state.bridges,
+            vec![(PathBuf::from("/tmp/c1.jsonl"), "session_01Live".into())]
+        );
     }
 
     #[test]
