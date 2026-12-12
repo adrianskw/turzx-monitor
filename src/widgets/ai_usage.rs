@@ -58,14 +58,17 @@ fn quota_percent(used: f64) -> i64 {
     pyround(used).clamp(0.0, limit) as i64
 }
 
-/// '4h36m' / '6d04h' / '12m' -> seconds.
-pub fn parse_duration(text: &str) -> Option<f64> {
+fn parse_duration_and_res(text: &str) -> Option<(f64, f64)> {
     let b = text.as_bytes();
     let (mut i, mut total, mut found) = (0, 0.0, false);
+    let mut res: f64 = 86400.0;
     while i < b.len() {
         if !b[i].is_ascii_digit() {
             i += 1;
             continue;
+        }
+        if i > 0 && b[i - 1] == b'-' {
+            return None;
         }
         let mut j = i;
         while j < b.len() && b[j].is_ascii_digit() {
@@ -85,22 +88,16 @@ pub fn parse_duration(text: &str) -> Option<f64> {
         if !total.is_finite() {
             return None;
         }
+        res = res.min(unit);
         found = true;
         i = j + 1;
     }
-    (found && total.is_finite()).then_some(total)
+    (found && total.is_finite()).then_some((total, res))
 }
 
-/// The step of a countdown's last unit: "6d23h" counts in hours, "4h59m" in minutes, "12m30s" and
-/// "17999s" in seconds. The CLIs truncate, so the true time left is under the parsed value plus
-/// this.
-fn reset_resolution(text: &str) -> f64 {
-    match text.trim_end().bytes().rev().find(|b| b"dhms".contains(b)) {
-        Some(b'd') => 86400.0,
-        Some(b'h') => 3600.0,
-        Some(b'm') => 60.0,
-        _ => 1.0,
-    }
+/// '4h36m' / '6d04h' / '12m' -> seconds.
+pub fn parse_duration(text: &str) -> Option<f64> {
+    parse_duration_and_res(text).map(|(secs, _)| secs)
 }
 
 /// Normalize the CLI's countdown to at most 5 chars, never seconds: 55m, 4h55m, 6d01h.
@@ -125,6 +122,17 @@ pub fn reset_text(reset: &str) -> String {
 
 fn not_started(reset: &str) -> bool {
     parse_duration(reset).is_none() && reset.trim().to_lowercase().starts_with("not")
+}
+
+fn format_expiry_caption(r: f64) -> String {
+    let r = r.max(0.0);
+    if r <= 59.0 * 60.0 {
+        format!("{}m", (r / 60.0).ceil().clamp(1.0, 59.0) as u64)
+    } else if r <= 23.0 * 3600.0 {
+        format!("{}h", (r / 3600.0).ceil().clamp(1.0, 23.0) as u64)
+    } else {
+        format!("{}d", (r / 86400.0).ceil().clamp(1.0, 99.0) as u64)
+    }
 }
 
 /// The countdown to draw: an unused window hasn't started its clock, so it shows the
@@ -168,7 +176,7 @@ fn hours_span(
         s.parse().map_err(|_| err())
     };
     let (start, end) = (num(a)?, num(b)?);
-    if start > 24 || end > 36 || start == end || (end > 24 && (end <= start || end - start > 24)) {
+    if start >= 24 || end > 36 || start == end || (end > 24 && (end <= start || end - start > 24)) {
         return Err(err());
     }
     Ok((start, if end > start { end } else { end + 24 }))
@@ -250,20 +258,39 @@ impl WorkWeek {
 
     /// Percent of the window's weight elapsed at `now` (unix), given seconds to its reset.
     fn pace(&self, now: f64, remaining: f64) -> f64 {
-        if !remaining.is_finite() || remaining < 0.0 {
+        if !now.is_finite() || !remaining.is_finite() {
+            return 0.0;
+        }
+        if remaining <= 0.0 {
             return 100.0;
         }
+        if remaining >= WEEK {
+            return 0.0;
+        }
         let end = now + remaining;
+        if !end.is_finite() {
+            return 0.0;
+        }
         let start = end - WEEK;
         let (mut done, mut total) = (0.0, 0.0);
         let mut at = start;
-        while at < end {
+        for _ in 0..172 {
+            if at >= end {
+                break;
+            }
             // local-time hour chunks, weighted at their midpoints (DST-safe)
             let local = from_ts(at);
-            let hour = local.date().and_hms_opt(local.hour(), 0, 0).unwrap() + TimeDelta::hours(1);
-            let mut nxt = end.min(local_ts(&hour));
+            let next_hour = local
+                .date()
+                .and_hms_opt(local.hour(), 0, 0)
+                .map(|h| local_ts(&(h + TimeDelta::hours(1))))
+                .unwrap_or(at + 3600.0);
+            let mut nxt = end.min(next_hour);
             if nxt <= at {
                 nxt = end.min(at + 3600.0);
+            }
+            if nxt <= at {
+                break;
             }
             let w = self.weight(&from_ts((at + nxt) / 2.0)) * (nxt - at);
             total += w;
@@ -401,11 +428,35 @@ struct CodexReading {
     inventory: Option<ResetInventory>,
 }
 
+/// The clocks at the point a provider's reset timestamps become relative durations.
+#[derive(Clone, Copy)]
+struct ReadingTime {
+    wall: f64,
+    monotonic: f64,
+}
+
+struct Reading<T> {
+    value: T,
+    at: ReadingTime,
+}
+
+type FetchResult<T> = Result<Reading<T>, String>;
+type AntigravityUsage = (Value, Option<(i64, String)>);
+
+fn read_at_current_time<T>(parse: impl FnOnce(f64) -> Result<T, String>) -> FetchResult<T> {
+    let at = ReadingTime {
+        wall: now(),
+        monotonic: mono(),
+    };
+    let value = parse(at.wall)?;
+    Ok(Reading { value, at })
+}
+
 /// Codex's own app server (`codex app-server`, JSON-RPC over stdio) reports the account's
 /// limits and saved resets with the CLI's login; nothing here sees the login itself.
 /// `details` asks for each saved reset's expiry too, a separate backend lookup, so it's only
 /// asked for every few minutes.
-fn fetch_codex(cmd: &str, details: bool) -> Result<CodexReading, String> {
+fn fetch_codex(cmd: &str, details: bool) -> FetchResult<CodexReading> {
     let request = |id: u32, method: &str, params: serde_json::Value| {
         serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
             .to_string()
@@ -439,7 +490,8 @@ fn fetch_codex(cmd: &str, details: bool) -> Result<CodexReading, String> {
     if reply.get("error").is_some() {
         return Err("RpcError".into());
     }
-    parse_codex_limits(key(&reply, "result")?, now(), details)
+    let result = key(&reply, "result")?;
+    read_at_current_time(|at| parse_codex_limits(result, at, details))
 }
 
 fn parse_codex_limits(
@@ -513,11 +565,11 @@ fn claude_limits_path() -> Option<std::path::PathBuf> {
 /// Claude's 5h and 7d limits as Claude Code last saw them. They change only through use, so an
 /// old reading stays right until a window resets (then it reads unused), except for use on
 /// claude.ai, which shows up at Claude Code's next reply.
-fn fetch_claude() -> Result<Value, String> {
+fn fetch_claude() -> FetchResult<Value> {
     let path = claude_limits_path().ok_or("KeyError")?;
     let text = std::fs::read_to_string(path).map_err(|_| "no Claude Code reading".to_string())?;
     let data: serde_json::Value = serde_json::from_str(&text).map_err(json_err)?;
-    parse_claude_limits(&data, now())
+    read_at_current_time(|at| parse_claude_limits(&data, at))
 }
 
 /// Claude's saved resets from `scripts/claude_resets.py`, which asks claude.ai with the
@@ -543,7 +595,7 @@ fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, Strin
         };
         let used = key(w, "used_percentage")?.as_f64().ok_or("TypeError")?;
         let end = key(w, "resets_at")?.as_f64().ok_or("TypeError")?;
-        if !used.is_finite() || !end.is_finite() {
+        if !used.is_finite() || !end.is_finite() || end <= 0.0 {
             return Err("ValueError".into());
         }
         if end <= at {
@@ -552,7 +604,7 @@ fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, Strin
                 // the next one ended Tue 18:00 a week later, though first used hours after):
                 // count down to the next boundary instead of freezing at the full week.
                 let next = end + WEEK * ((at - end) / WEEK).floor() + WEEK;
-                return Ok((0, format!("{}s", (next - at) as i64)));
+                return Ok((0, format!("{}s", (next - at).clamp(0.0, WEEK) as i64)));
             }
             return Ok((0, "not started".into())); // the 5h window starts with the next reply
         }
@@ -574,7 +626,7 @@ fn parse_claude_limits(data: &serde_json::Value, at: f64) -> Result<Value, Strin
 /// Fetch Gemini and Argon quota pools together; third-party model quotas are excluded.
 /// Returns `(primary_usage, argon_7d)` where `argon_7d` is `Some((pct, reset))` when both
 /// the shared Gemini pool and a weekly Argon pool are reported.
-fn fetch_agy(cmd: &str) -> Result<(Value, Option<(i64, String)>), String> {
+fn fetch_agy(cmd: &str) -> FetchResult<AntigravityUsage> {
     // A lapsed login makes agy open a Google sign-in tab even in print mode; with no
     // display and BROWSER failing, it just errors and the card shows it as stale.
     let mut env: Vec<(String, String)> = std::env::vars()
@@ -596,10 +648,10 @@ fn fetch_agy(cmd: &str) -> Result<(Value, Option<(i64, String)>), String> {
         tmp.to_str(),
     )?;
     let v: serde_json::Value = serde_json::from_str(&out).map_err(json_err)?;
-    parse_agy_pools(&v)
+    read_at_current_time(|at| parse_agy_pools(&v, at))
 }
 
-fn parse_agy_pools(v: &serde_json::Value) -> Result<(Value, Option<(i64, String)>), String> {
+fn parse_agy_pools(v: &serde_json::Value, at: f64) -> Result<AntigravityUsage, String> {
     let groups = key(key(key(v, "command")?, "data")?, "groups")?
         .as_array()
         .ok_or("TypeError")?;
@@ -609,14 +661,14 @@ fn parse_agy_pools(v: &serde_json::Value) -> Result<(Value, Option<(i64, String)
             let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
             name.starts_with("Gemini") && !name.contains("Argon")
         })
-        .and_then(|g| parse_agy_group(g).ok());
+        .and_then(|g| parse_agy_group(g, at).ok());
     let argon = groups
         .iter()
         .find(|g| {
             let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
             name.starts_with("Gemini") && name.contains("Argon")
         })
-        .and_then(|g| parse_agy_group(g).ok());
+        .and_then(|g| parse_agy_group(g, at).ok());
 
     match (gemini, argon) {
         (Some(gemini_usage), Some(Value::Usage(_, argon_seven, _, argon_r7))) => {
@@ -629,7 +681,7 @@ fn parse_agy_pools(v: &serde_json::Value) -> Result<(Value, Option<(i64, String)
     }
 }
 
-fn parse_agy_group(group: &serde_json::Value) -> Result<Value, String> {
+fn parse_agy_group(group: &serde_json::Value, at: f64) -> Result<Value, String> {
     let mut found: HashMap<&str, (i64, String)> = HashMap::new();
     for b in key(group, "buckets")?.as_array().ok_or("TypeError")? {
         let win = match b.get("window").and_then(|w| w.as_str()) {
@@ -650,10 +702,10 @@ fn parse_agy_group(group: &serde_json::Value) -> Result<Value, String> {
         let reset = if left >= 1.0 {
             "not started".to_string() // an untouched window's reset just trails the clock
         } else {
-            let at = key(b, "reset_time")?.as_str().ok_or("AttributeError")?;
-            let ends = chrono::DateTime::parse_from_rfc3339(at).map_err(|_| "ValueError")?;
+            let reset_time = key(b, "reset_time")?.as_str().ok_or("AttributeError")?;
+            let ends = chrono::DateTime::parse_from_rfc3339(reset_time).map_err(|_| "ValueError")?;
             let ends = ends.timestamp() as f64 + ends.timestamp_subsec_micros() as f64 / 1e6;
-            format!("{}s", ((ends - now()) as i64).max(0))
+            format!("{}s", ((ends - at) as i64).max(0))
         };
         found.insert(win, (quota_percent(100.0 * (1.0 - left)), reset));
     }
@@ -687,12 +739,12 @@ impl AiUsage {
                     if reset == NO_WINDOW {
                         return serde_json::Value::Null;
                     }
-                    // The latest time the truncated countdown allows, so the phone and watch, which
-                    // round down, read what this screen reads: "4h59m" the moment a window starts,
-                    // never "5h00m" (a full window is the unstarted one).
+                    // Use the last whole second below the truncated countdown's upper bound.
                     let reset_at = updated
-                        .zip(parse_duration(reset))
-                        .map(|(base, seconds)| base + seconds + reset_resolution(reset) - 1.0);
+                        .zip(parse_duration_and_res(reset))
+                        .map(|(base, (seconds, resolution))| {
+                            base.ceil() + seconds + resolution - 1.0
+                        });
                     json!({
                         "used_percent": pct.clamp(0, 100),
                         "reset_at": reset_at,
@@ -735,14 +787,20 @@ impl AiUsage {
     pub fn new(opts: Opts) -> Result<AiUsage, String> {
         let interval = interval(&opts, DEFAULT_USAGE_INTERVAL)?;
         let names: Vec<&str> = Self::provider_names().collect();
-        let err = || format!("providers must be a nonempty list of: {}", names.join(", "));
+        let err = || {
+            format!(
+                "providers must be a nonempty unique list of: {}",
+                names.join(", ")
+            )
+        };
+        let mut seen = HashSet::new();
         let providers: Vec<String> = match opts.get("providers") {
             None => names.iter().map(|s| s.to_string()).collect(),
             Some(toml::Value::Array(a)) if !a.is_empty() => a
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| names.contains(s))
+                        .filter(|s| names.contains(s) && seen.insert(*s))
                         .map(String::from)
                         .ok_or_else(err)
                 })
@@ -796,6 +854,31 @@ impl AiUsage {
     /// resets = "soon": the countdown only matters within 1 h (5h window) or 1 day (7d).
     fn show_reset(reset: &str, window: &str) -> bool {
         parse_duration(reset).is_some_and(|r| r <= if window == "5h" { 3600.0 } else { 86400.0 })
+    }
+
+    /// Countdown string adjusted for time elapsed since the provider reading was fetched.
+    fn remaining_reset<'a>(
+        &self,
+        s: &State,
+        p: &str,
+        reset: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        if reset == NO_WINDOW || not_started(reset) {
+            return std::borrow::Cow::Borrowed(reset);
+        }
+        let elapsed = s.preview_elapsed.unwrap_or_else(|| {
+            let m = mono();
+            (m - s.fetched.get(p).copied().unwrap_or(m)).max(0.0)
+        });
+        if elapsed <= 0.0 {
+            return std::borrow::Cow::Borrowed(reset);
+        }
+        match parse_duration(reset) {
+            Some(rem) => {
+                std::borrow::Cow::Owned(format!("{}s", (rem - elapsed).max(0.0).floor() as i64))
+            }
+            None => std::borrow::Cow::Borrowed(reset),
+        }
     }
 
     fn freshness_text(&self, s: &State, p: &str) -> Option<String> {
@@ -934,11 +1017,12 @@ impl AiUsage {
                 let ty = cy - size_of(pct_f) * 0.62;
                 let c = Self::pct_color(d, pct, pace);
                 d.text_right(pct_right, ty, &pct_text(pct as f64), pct_f, c);
-                if !soon_mode || Self::show_reset(reset, win) {
+                let live_reset = self.remaining_reset(s, p, reset);
+                if !soon_mode || Self::show_reset(&live_reset, win) {
                     d.text_right(
                         reset_right,
                         cy - size_of(reset_f) * 0.62,
-                        &shown_reset(reset, win),
+                        &shown_reset(&live_reset, win),
                         reset_f,
                         muted,
                     );
@@ -1145,14 +1229,7 @@ impl AiUsage {
                     );
                 }
                 if let Some(r) = seconds {
-                    let (unit, span) = if r >= 86400.0 {
-                        ("d", 86400.0)
-                    } else if r >= 3600.0 {
-                        ("h", 3600.0)
-                    } else {
-                        ("m", 60.0)
-                    };
-                    let caption = format!("{}{unit}", (r / span).ceil().clamp(1.0, 99.0) as u64);
+                    let caption = format_expiry_caption(r);
                     d.text_right(
                         tick_x(shown - 1) - RESET_CAPTION_GAP,
                         head - (sy0 + sy1) / 2.0,
@@ -1232,11 +1309,12 @@ impl AiUsage {
                     d.rectangle(mx - 1.0, by - 2.0, mx, by + bh + 1.0, text);
                 }
                 // an unused window hasn't started its clock: show the full span it will get
-                if not_started(reset)
+                let live_reset = self.remaining_reset(s, p, reset);
+                if not_started(&live_reset)
                     || self.opts.str_or("resets", "always") != "soon"
-                    || Self::show_reset(reset, win)
+                    || Self::show_reset(&live_reset, win)
                 {
-                    let countdown = shown_reset(reset, win);
+                    let countdown = shown_reset(&live_reset, win);
                     let width = small.length(&countdown);
                     let text_y = cy - (sy0 + sy1) / 2.0;
                     if width <= reset_w {
@@ -1284,11 +1362,14 @@ impl AiUsage {
             }
             let c = Self::pct_color(d, pct, pace);
             d.text_right(w - 77.0, y - 2.0, &pct_text(pct as f64), &bold(17.0), c);
-            if self.opts.str_or("resets", "always") != "soon" || Self::show_reset(reset, label) {
+            let live_reset = self.remaining_reset(s, p, reset);
+            if self.opts.str_or("resets", "always") != "soon"
+                || Self::show_reset(&live_reset, label)
+            {
                 d.text_right(
                     w - 13.0,
                     y,
-                    &shown_reset(reset, label),
+                    &shown_reset(&live_reset, label),
                     &regular(12.0),
                     muted,
                 );
@@ -1298,70 +1379,110 @@ impl AiUsage {
             d.text(82.0, h - 17.0, &age, &regular(11.0), yellow);
         }
     }
-    fn refresh(&self, read_codex: impl Fn(&str, bool) -> Result<CodexReading, String>) {
-        for p in &self.providers {
-            let cmd = provider(p).2;
-            let mut agy_argon = None;
-            let mut codex = None;
-            let mut claude_resets = None;
-            // Expiry details can cost a separate backend call, so poll them less often.
-            let details_due = if matches!(p.as_str(), "claude" | "codex") {
-                let m = mono();
-                let mut s = self.state.lock().unwrap();
-                let due = s.reset_tried.get(p).is_none_or(|t| m - t >= RESET_INVENTORY_INTERVAL);
-                if due {
-                    s.reset_tried.insert(p.clone(), m);
-                }
-                due
-            } else {
-                false
+    fn refresh(
+        &self,
+        read_codex: impl FnOnce(&str, bool) -> FetchResult<CodexReading>,
+        read_agy: impl FnOnce(&str) -> FetchResult<AntigravityUsage> + Send,
+    ) {
+        let (claude_due, codex_due) = {
+            let at = mono();
+            let s = self.state.lock().unwrap();
+            let details_due = |p: &str| {
+                s.reset_tried
+                    .get(p)
+                    .is_none_or(|t| at - t >= RESET_INVENTORY_INTERVAL)
             };
-            let result = match p.as_str() {
-                "agy" => fetch_agy(cmd).map(|(usage, argon)| {
-                    agy_argon = Some(argon);
-                    usage
-                }),
-                "codex" => read_codex(cmd, details_due).map(|reading| {
-                    codex = Some((reading.credits, reading.inventory));
-                    reading.usage
-                }),
-                _ => {
-                    if details_due {
-                        claude_resets = fetch_claude_resets();
-                    }
-                    fetch_claude()
-                }
-            };
-            let mut s = self.state.lock().unwrap();
-            if let Some(argon) = agy_argon {
-                s.agy_argon = argon;
-            }
-            if let Some(inventory) = claude_resets {
-                s.reset_inventory.insert(p.clone(), inventory);
-            }
-            if let Some((credits, inventory)) = codex {
-                s.reset_credits = credits;
-                if let Some(inventory) = inventory {
-                    s.reset_inventory.insert(p.clone(), inventory);
-                } else if credits.is_none() {
-                    s.reset_inventory.remove(p);
-                }
-            }
+            (details_due("claude"), details_due("codex"))
+        };
+        let has = |p: &str| self.providers.iter().any(|name| name == p);
+        let (claude, agy, codex) = std::thread::scope(|scope| {
+            let claude = has("claude").then(|| {
+                scope.spawn(|| {
+                    let resets = claude_due.then(fetch_claude_resets).flatten();
+                    (claude_due, resets, fetch_claude())
+                })
+            });
+            let agy = has("agy").then(|| scope.spawn(|| read_agy(provider("agy").2)));
+            let codex = has("codex").then(|| read_codex(provider("codex").2, codex_due));
+            let claude = claude.map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| (false, None, Err("worker panicked".into())))
+            });
+            let agy = agy.map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err("worker panicked".into()))
+            });
+            (claude, agy, codex)
+        });
+
+        let apply_result = |s: &mut State, p: &str, result: FetchResult<Value>| {
             match result {
-                Ok(v) => {
-                    s.data.insert(p.clone(), v);
-                    s.fetched.insert(p.clone(), mono());
-                    s.updated_at.insert(p.clone(), now());
+                Ok(Reading { value, at }) => {
+                    s.data.insert(p.to_string(), value);
+                    s.fetched.insert(p.to_string(), at.monotonic);
+                    s.updated_at.insert(p.to_string(), at.wall);
                     s.errors.remove(p);
                 }
                 Err(e) => {
                     // keep the last good value visible on transient failures
                     if !matches!(s.data.get(p), Some(Value::Usage(..))) {
-                        s.data.insert(p.clone(), Value::Text(format!("error: {e}")));
+                        s.data
+                            .insert(p.to_string(), Value::Text(format!("error: {e}")));
                     }
-                    s.errors.insert(p.clone());
+                    s.errors.insert(p.to_string());
                 }
             }
+        };
+
+        let attempt_mono = mono();
+        let mut s = self.state.lock().unwrap();
+        if let Some((due, resets, usage)) = claude {
+            if due {
+                s.reset_tried.insert("claude".into(), attempt_mono);
+            }
+            if let Some(inventory) = resets {
+                s.reset_inventory.insert("claude".into(), inventory);
+            }
+            apply_result(&mut s, "claude", usage);
+        }
+        if let Some(outcome) = agy {
+            let result = outcome.map(
+                |Reading {
+                     value: (usage, argon),
+                     at,
+                 }| {
+                    s.agy_argon = argon;
+                    Reading { value: usage, at }
+                },
+            );
+            apply_result(&mut s, "agy", result);
+        }
+        if let Some(reading) = codex {
+            let result = reading.map(|Reading { value: codex, at }| {
+                if codex_due {
+                    s.reset_tried.insert("codex".into(), attempt_mono);
+                }
+                s.reset_credits = codex.credits;
+                if let Some(inventory) = codex.inventory {
+                    s.reset_inventory.insert("codex".into(), inventory);
+                } else if codex.credits.is_none_or(|c| c == 0) {
+                    s.reset_inventory.remove("codex");
+                } else if let Some(c) = codex.credits
+                    && s.reset_inventory
+                        .get("codex")
+                        .and_then(|inv| inv.active_grants(at.wall))
+                        .is_none_or(|(rem, _)| rem != c)
+                {
+                    s.reset_tried.remove("codex");
+                }
+                Reading {
+                    value: codex.usage,
+                    at,
+                }
+            });
+            apply_result(&mut s, "codex", result);
         }
     }
 }
@@ -1376,7 +1497,7 @@ impl Widget for AiUsage {
     }
 
     fn update(&self) {
-        self.refresh(fetch_codex);
+        self.refresh(fetch_codex, fetch_agy);
     }
 
     fn sample(&self) {
@@ -1489,13 +1610,14 @@ impl Widget for AiUsage {
                 }
                 let c = Self::pct_color(d, pct, pace);
                 d.text_right(pct_right, ry, &pct_text(pct as f64), &fb, c);
+                let live_reset = self.remaining_reset(&s, p, reset);
                 if !soon_mode {
-                    d.text_right(w - pad, ry, &shown_reset(reset, win), &f, muted);
-                } else if Self::show_reset(reset, win) {
+                    d.text_right(w - pad, ry, &shown_reset(&live_reset, win), &f, muted);
+                } else if Self::show_reset(&live_reset, win) {
                     d.text_right(
                         bx + bw,
                         ry + 22.0,
-                        &format!("resets {}", reset_text(reset)),
+                        &format!("resets {}", reset_text(&live_reset)),
                         &bold(13.0),
                         yellow,
                     );
@@ -1511,6 +1633,76 @@ impl Widget for AiUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refresh_codex(
+        usage: &AiUsage,
+        read: impl FnOnce(&str, bool) -> Result<CodexReading, String>,
+    ) {
+        usage.refresh(
+            |cmd, details| read_at_current_time(|_| read(cmd, details)),
+            |_| unreachable!("test uses only Codex"),
+        );
+    }
+
+    #[test]
+    fn parallel_refresh_keeps_each_providers_reset_deadline() {
+        use serde_json::json;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let usage = AiUsage::new(Opts("providers = ['codex', 'agy']".parse().unwrap())).unwrap();
+        let slow = ReadingTime {
+            wall: 1_800_000_000.25,
+            monotonic: mono(),
+        };
+        let fast = ReadingTime {
+            wall: slow.wall - 42.0,
+            monotonic: slow.monotonic - 42.0,
+        };
+        let deadline = fast.wall as i64 + 3620;
+        let reset_time = chrono::DateTime::from_timestamp(deadline, 0)
+            .unwrap()
+            .to_rfc3339();
+        let (codex_ready, wait_for_codex) = mpsc::channel();
+        usage.refresh(
+            |_, details| {
+                let value = parse_codex_limits(
+                    &json!({"rateLimits": {"primary": {"usedPercent": 25, "resetsAt": deadline}}}),
+                    fast.wall,
+                    details,
+                )?;
+                codex_ready.send(()).unwrap();
+                Ok(Reading { value, at: fast })
+            },
+            move |_| {
+                // Advance the slower provider's clock without sleeping in the test.
+                wait_for_codex.recv_timeout(Duration::from_secs(5)).unwrap();
+                let value = parse_agy_pools(&json!({"command": {"data": {"groups": [
+                    {"name": "Gemini Models", "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.75, "reset_time": reset_time}
+                    ]},
+                    {"name": "Gemini 4 Argon", "buckets": [
+                        {"window": "weekly", "remaining_fraction": 0.75, "reset_time": reset_time}
+                    ]}
+                ]}}}), slow.wall)?;
+                Ok(Reading { value, at: slow })
+            },
+        );
+
+        let rows = usage.phone_usage();
+        assert_eq!(rows[0]["observed_at"].as_f64(), Some(fast.wall));
+        assert_eq!(rows[1]["observed_at"].as_f64(), Some(slow.wall));
+        for reset in [&rows[0]["short"], &rows[1]["short"], &rows[1]["argon"]] {
+            assert_eq!(reset["reset_at"].as_f64(), Some(deadline as f64));
+        }
+        let state = usage.state.lock().unwrap();
+        assert_eq!(state.fetched["codex"], fast.monotonic);
+        assert_eq!(state.fetched["agy"], slow.monotonic);
+        let Value::Usage(_, _, reset, _) = &state.data["codex"] else {
+            panic!("expected Codex usage");
+        };
+        assert!(parse_duration(&usage.remaining_reset(&state, "codex", reset)).unwrap() <= 3578.0);
+    }
 
     #[test]
     fn provider_rounding_preserves_the_exhaustion_boundary() {
@@ -1540,7 +1732,7 @@ mod tests {
                 "window": "5h", "remaining_fraction": 1.0 - used / 100.0,
                 "reset_time": "2099-01-01T00:00:00Z"
             }]});
-            assert_eq!(short_used(parse_agy_group(&agy).unwrap()), expected);
+            assert_eq!(short_used(parse_agy_group(&agy, 1000.0).unwrap()), expected);
         }
     }
 
@@ -1621,8 +1813,9 @@ mod tests {
         // The feed's reset time is the latest the truncated text allows, so rounding down
         // reproduces the text.
         for (text, resolution) in [("4h59m", 60.0), ("6d23h", 3600.0), ("12m30s", 1.0), ("17999s", 1.0)] {
-            assert_eq!(reset_resolution(text), resolution, "{text}");
-            let latest = parse_duration(text).unwrap() + resolution - 1.0;
+            let (seconds, actual_resolution) = parse_duration_and_res(text).unwrap();
+            assert_eq!(actual_resolution, resolution, "{text}");
+            let latest = seconds + resolution - 1.0;
             assert_eq!(reset_text(&format!("{latest}s")), reset_text(text), "{text}");
         }
     }
@@ -1687,7 +1880,7 @@ mod tests {
                 {"window": "weekly", "remaining_fraction": 1.0}
             ]}
         ]}}});
-        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let (usage, argon) = parse_agy_pools(&response, 1000.0).unwrap();
         let Value::Usage(_, _, _, r7) = usage else {
             panic!("usage expected")
         };
@@ -1710,7 +1903,7 @@ mod tests {
         let snapshot = || usage.phone_usage().remove(0);
         let saved = serde_json::json!({"available": 1, "next_expiry_at": expiry});
 
-        usage.refresh(|_, details| {
+        refresh_codex(&usage, |_, details| {
             assert!(details);
             Ok(CodexReading {
                 usage: quota(),
@@ -1718,19 +1911,22 @@ mod tests {
                 inventory: Some(inventory()),
             })
         });
-        assert_eq!(snapshot()["saved_resets"], saved);
-        assert_eq!(snapshot()["stale"], false);
+        let first = snapshot();
+        assert_eq!(first["saved_resets"], saved);
+        assert_eq!(first["stale"], false);
 
-        usage.refresh(|_, details| {
+        refresh_codex(&usage, |_, details| {
             assert!(!details);
             Err("RpcError".into())
         });
         let stale = snapshot();
         assert_eq!(stale["stale"], true);
         assert_eq!(stale["short"]["used_percent"], 12);
+        assert_eq!(stale["short"]["reset_at"], first["short"]["reset_at"]);
+        assert_eq!(stale["observed_at"], first["observed_at"]);
         assert_eq!(stale["saved_resets"], saved);
 
-        usage.refresh(|_, details| {
+        refresh_codex(&usage, |_, details| {
             assert!(!details);
             Ok(CodexReading {
                 usage: quota(),
@@ -1741,7 +1937,7 @@ mod tests {
         assert_eq!(snapshot()["stale"], false);
         assert_eq!(snapshot()["saved_resets"], saved);
 
-        usage.refresh(|_, _| {
+        refresh_codex(&usage, |_, _| {
             Ok(CodexReading {
                 usage: quota(),
                 credits: None,
@@ -1924,8 +2120,8 @@ print(json.dumps({"id": request["id"], "result": {
         let count_only = fetch_codex(command, false);
         let with_details = fetch_codex(command, true);
         fs::remove_file(executable).unwrap();
-        assert_eq!(count_only.unwrap().credits, Some(1));
-        assert_eq!(with_details.unwrap().credits, Some(2));
+        assert_eq!(count_only.unwrap().value.credits, Some(1));
+        assert_eq!(with_details.unwrap().value.credits, Some(2));
     }
 
     #[test]
@@ -2020,7 +2216,7 @@ print(json.dumps({"id": request["id"], "result": {
                 {"window": "weekly", "remaining_fraction": 0.78, "reset_time": "2099-01-03T00:00:00Z"}
             ]}
         ]}}});
-        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let (usage, argon) = parse_agy_pools(&response, 1000.0).unwrap();
         let Value::Usage(five, seven, r5, r7) = usage else {
             panic!("expected usage");
         };
@@ -2039,7 +2235,7 @@ print(json.dumps({"id": request["id"], "result": {
                 {"window": "weekly", "remaining_fraction": 0.7, "reset_time": "2099-01-01T00:00:00Z"}
             ]}
         ]}}});
-        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let (usage, argon) = parse_agy_pools(&response, 1000.0).unwrap();
         let Value::Usage(five, seven, r5, r7) = usage else {
             panic!("expected usage");
         };
@@ -2058,7 +2254,7 @@ print(json.dumps({"id": request["id"], "result": {
                 {"window": "5h", "remaining_fraction": 0.8, "reset_time": "2099-01-01T00:00:00Z"}
             ]}
         ]}}});
-        let (usage, argon) = parse_agy_pools(&response).unwrap();
+        let (usage, argon) = parse_agy_pools(&response, 1000.0).unwrap();
         let Value::Usage(five, _, r5, _) = usage else {
             panic!("expected usage");
         };
@@ -2086,5 +2282,86 @@ print(json.dumps({"id": request["id"], "result": {
     fn reset_text_formats_ten_plus_days_cleanly() {
         assert_eq!(reset_text("10d5h"), "10d05h");
         assert_eq!(reset_text("0m"), "0m");
+    }
+
+    #[test]
+    fn audit_hardening_guards_pace_loop_negatives_rollover_countdowns_and_codex_retries() {
+        assert_eq!(parse_duration("-5m"), None);
+        assert_eq!(parse_duration("4h-5m"), None);
+        assert!(hours_span(Some(&toml::Value::String("24-6".into())), "9-18", "work_hours").is_err());
+
+        let dup_opts = Opts("providers = ['claude', 'claude']".parse().unwrap());
+        assert!(AiUsage::new(dup_opts).is_err());
+
+        let zero_end = serde_json::json!({
+            "seven_day": {"used_percentage": 10.0, "resets_at": 0.0}
+        });
+        assert!(parse_claude_limits(&zero_end, 1000.0).is_err());
+
+        let ww = WorkWeek::new(&Opts(Default::default())).unwrap();
+        assert_eq!(ww.pace(f64::NAN, 3600.0), 0.0);
+        assert_eq!(ww.pace(1_700_000_000.0, f64::INFINITY), 0.0);
+        assert_eq!(ww.pace(1_700_000_000.0, -10.0), 100.0);
+        assert_eq!(ww.pace(1_700_000_000.0, WEEK * 10.0), 0.0);
+
+        assert_eq!(format_expiry_caption(59.0 * 60.0), "59m");
+        assert_eq!(format_expiry_caption(59.0 * 60.0 + 1.0), "1h");
+        assert_eq!(format_expiry_caption(23.0 * 3600.0), "23h");
+        assert_eq!(format_expiry_caption(23.0 * 3600.0 + 1.0), "1d");
+
+        let usage = AiUsage::new(Opts("providers = ['codex']".parse().unwrap())).unwrap();
+        usage.sample();
+        {
+            let mut state = usage.state.lock().unwrap();
+            state.preview_elapsed = Some(120.0);
+            let live = usage.remaining_reset(&state, "codex", "1h17m");
+            assert_eq!(shown_reset(&live, "5h"), "1h15m");
+            assert_eq!(usage.remaining_reset(&state, "codex", "not started").as_ref(), "not started");
+        }
+
+        // Failed Codex detail poll must retry details=true on the next poll, and reconcile on mismatch.
+        let retry_usage = AiUsage::new(Opts("providers = ['codex']".parse().unwrap())).unwrap();
+        refresh_codex(&retry_usage, |_, details| {
+            assert!(details);
+            Err("RpcError".into())
+        });
+        refresh_codex(&retry_usage, |_, details| {
+            assert!(details, "failed detail poll must retry details=true");
+            Ok(CodexReading {
+                usage: Value::Usage(10, 20, "4h00m".into(), "6d00h".into()),
+                credits: Some(1),
+                inventory: Some(ResetInventory {
+                    observed_at: now(),
+                    grants: vec![ResetGrant {
+                        count: 1,
+                        expires_at: Some(now() + 3600.0),
+                    }],
+                }),
+            })
+        });
+        // Credit count jumped 1 -> 2 without inline inventory: marks reset_tried stale for next poll.
+        refresh_codex(&retry_usage, |_, details| {
+            assert!(!details);
+            Ok(CodexReading {
+                usage: Value::Usage(10, 20, "4h00m".into(), "6d00h".into()),
+                credits: Some(2),
+                inventory: None,
+            })
+        });
+        assert!(!retry_usage.state.lock().unwrap().reset_tried.contains_key("codex"));
+        refresh_codex(&retry_usage, |_, details| {
+            assert!(details, "count mismatch must trigger expiry reconciliation");
+            Ok(CodexReading {
+                usage: Value::Usage(10, 20, "4h00m".into(), "6d00h".into()),
+                credits: Some(2),
+                inventory: Some(ResetInventory {
+                    observed_at: now(),
+                    grants: vec![ResetGrant {
+                        count: 2,
+                        expires_at: Some(now() + 3600.0),
+                    }],
+                }),
+            })
+        });
     }
 }

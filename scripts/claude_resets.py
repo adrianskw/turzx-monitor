@@ -4,9 +4,9 @@
 Claude Code's status line carries Claude's limits but not its saved resets, and Anthropic's API
 shows them only to a known app, so this asks claude.ai the way its usage page does: with the
 signed-in browser's cookies. It reads Chrome's (or Chromium's/Brave's) cookie store, decrypts
-the claude.ai cookies with the key the browser keeps in the desktop keyring (`secret-tool`,
-`openssl`), and sends them to claude.ai with `curl` (fed on stdin, so no cookie shows in a
-process list).
+the claude.ai cookies with the key the browser keeps in the desktop keyring (`secret-tool`;
+the AES decryption runs in this script, so the key never appears in a process list), and sends
+them to claude.ai with `curl` (fed on stdin, so no cookie shows in a process list either).
 
 Prints one line of JSON: {"observed_at": t, "grants": [{"count": n, "expires_at": t|null}]}.
 Only counts and timestamps leave this script; cookies, the key and the organization stay in it.
@@ -76,8 +76,94 @@ def run(args, stdin=None, timeout=10):
 
 
 def keyring_password(application):
-    out = run(["secret-tool", "lookup", "application", application])
+    try:
+        out = run(["secret-tool", "lookup", "application", application])
+    except (OSError, subprocess.SubprocessError):
+        return None
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def _mul(a, b):
+    out = 0
+    while b:
+        if b & 1:
+            out ^= a
+        a, b = _xtime(a), b >> 1
+    return out
+
+
+def _tables():
+    """AES's S-box and inverse S-box, built from GF(2^8) inverses (FIPS-197 5.1.1)."""
+    exp, log, x = [0] * 255, [0] * 256, 1
+    for i in range(255):
+        exp[i], log[x] = x, i
+        x ^= _xtime(x)  # times 3, a generator of the field
+    sbox = [0x63] * 256
+    for a in range(1, 256):
+        b = exp[(255 - log[a]) % 255]
+        rot = [((b << n) | (b >> (8 - n))) & 0xFF for n in range(1, 5)]
+        sbox[a] = b ^ rot[0] ^ rot[1] ^ rot[2] ^ rot[3] ^ 0x63
+    inverse = [0] * 256
+    for a, b in enumerate(sbox):
+        inverse[b] = a
+    return sbox, inverse
+
+
+SBOX, INV_SBOX = _tables()
+MUL9, MUL11, MUL13, MUL14 = ([_mul(a, k) for a in range(256)] for k in (9, 11, 13, 14))
+
+
+def _round_keys(key):
+    """The 11 round keys of AES-128, each 16 bytes in column order."""
+    words, rcon = [list(key[i:i + 4]) for i in range(0, 16, 4)], 1
+    for i in range(4, 44):
+        t = list(words[i - 1])
+        if i % 4 == 0:
+            t = [SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        words.append([a ^ b for a, b in zip(words[i - 4], t)])
+    return [sum(words[4 * r:4 * r + 4], []) for r in range(11)]
+
+
+def _decrypt_block(block, keys):
+    """One AES-128 block through the inverse cipher; byte i is row i % 4, column i // 4."""
+    s = [a ^ b for a, b in zip(block, keys[10])]
+    for rnd in range(9, -1, -1):
+        s = [INV_SBOX[s[r + 4 * ((i // 4 - r) % 4)]] for i in range(16) for r in [i % 4]]
+        s = [a ^ b for a, b in zip(s, keys[rnd])]
+        if rnd:
+            mixed = []
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c:c + 4]
+                mixed += [MUL14[a0] ^ MUL11[a1] ^ MUL13[a2] ^ MUL9[a3],
+                          MUL9[a0] ^ MUL14[a1] ^ MUL11[a2] ^ MUL13[a3],
+                          MUL13[a0] ^ MUL9[a1] ^ MUL14[a2] ^ MUL11[a3],
+                          MUL11[a0] ^ MUL13[a1] ^ MUL9[a2] ^ MUL14[a3]]
+            s = mixed
+    return bytes(s)
+
+
+def aes128_cbc_decrypt(key, iv, body):
+    """AES-128-CBC with PKCS#7 padding, or None if the body or its padding is malformed.
+
+    In-process on purpose: handing the key to `openssl -K` would show it in the process list.
+    """
+    if len(key) != 16 or len(iv) != 16 or not body or len(body) % 16:
+        return None
+    keys, previous, plain = _round_keys(key), iv, bytearray()
+    for i in range(0, len(body), 16):
+        block = body[i:i + 16]
+        plain += bytes(a ^ b for a, b in zip(_decrypt_block(block, keys), previous))
+        previous = block
+    pad = plain[-1]
+    if not 1 <= pad <= 16 or plain[-pad:] != bytes([pad]) * pad:
+        return None
+    return bytes(plain[:-pad])
 
 
 def decrypt(blob, keys, host, db_version):
@@ -86,11 +172,9 @@ def decrypt(blob, keys, host, db_version):
     key = keys.get(prefix)
     if key is None or not body:
         return None
-    out = run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", key.hex(), "-iv", "20" * 16],
-              stdin=body)
-    if out.returncode != 0:
+    plain = aes128_cbc_decrypt(key, b" " * 16, body)
+    if plain is None:
         return None
-    plain = out.stdout
     if db_version >= 24:  # newer stores prefix the value with SHA-256 of the host
         if plain[:32] != hashlib.sha256(host.encode()).digest():
             return None
@@ -107,12 +191,20 @@ def browser_cookies():
     stores = []
     for folder, app, product in BROWSERS:
         for path in (config / folder).glob("*/Cookies"):
-            stores.append((path.stat().st_mtime, path, app, product))
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            stores.append((mtime, path, app, product))
     for _, path, app, product in sorted(stores, reverse=True):
         with tempfile.TemporaryDirectory() as tmp:  # the browser keeps the store locked
             copy = Path(tmp) / "Cookies"
             try:
                 shutil.copyfile(path, copy)
+                for suffix in ("-wal", "-shm"):
+                    sibling = Path(str(path) + suffix)
+                    if sibling.exists():
+                        shutil.copyfile(sibling, Path(str(copy) + suffix))
                 db = sqlite3.connect(copy)
                 try:
                     version = db.execute("select value from meta where key='version'").fetchone()
@@ -144,7 +236,10 @@ def browser_cookies():
 def browser_version(product):
     for cmd in ("google-chrome-stable", "chromium", "brave"):
         if shutil.which(cmd):
-            out = run([cmd, "--version"])
+            try:
+                out = run([cmd, "--version"])
+            except (OSError, subprocess.SubprocessError):
+                continue
             for word in out.stdout.decode(errors="replace").split():
                 if word[:1].isdigit():
                     return word.split(".")[0]

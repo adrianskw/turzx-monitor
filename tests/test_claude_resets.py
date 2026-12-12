@@ -55,6 +55,28 @@ class Cookies(unittest.TestCase):
         self.assertIsNone(decrypt(new, keys, "other.ai", 24))
         self.assertIsNone(decrypt(b"v10" + b"x" * 16, keys, host, 24))
 
+    def test_the_key_never_reaches_a_subprocess(self):
+        # Regression: the key went to `openssl -K <hex>`, readable by anyone via `ps`.
+        key = hashlib.pbkdf2_hmac("sha1", b"secret", b"saltysalt", 1, 16)
+        blobs = {n: b"v11" + self.encrypt(key, bytes(range(n))) for n in (0, 1, 15, 16, 17, 47)}
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("subprocess")), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("subprocess")):
+            for n, blob in blobs.items():
+                self.assertEqual(decrypt(blob, {b"v11": key}, ".claude.ai", 20),
+                                 bytes(range(n)).decode(), n)
+
+    def test_aes_matches_the_standard_and_rejects_bad_input(self):
+        from claude_resets import _decrypt_block, _round_keys, aes128_cbc_decrypt
+        key = bytes(range(16))  # FIPS-197 appendix C.1
+        cipher = bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+        self.assertEqual(_decrypt_block(cipher, _round_keys(key)).hex(),
+                         "00112233445566778899aabbccddeeff")
+        good = self.encrypt(key, b"cookie")
+        self.assertEqual(aes128_cbc_decrypt(key, b" " * 16, good), b"cookie")
+        self.assertIsNone(aes128_cbc_decrypt(key, b" " * 16, good[:-1]))  # not whole blocks
+        self.assertIsNone(aes128_cbc_decrypt(bytes(16), b" " * 16, good))  # wrong key: bad padding
+        self.assertIsNone(aes128_cbc_decrypt(key, b" " * 16, b""))
+
 
 class Hardening(unittest.TestCase):
     def test_curl_header_escaping_and_crlf_rejection(self):
@@ -93,6 +115,30 @@ class Hardening(unittest.TestCase):
                                    return_value=({"sessionKey": "x", "lastActiveOrg": bad_org}, "Chrome")):
                 with self.assertRaises(ValueError):
                     claude_resets.fetch()
+
+    def test_wal_cookies_are_copied_when_main_db_header_alone_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            profile = cfg / "google-chrome" / "Default"
+            profile.mkdir(parents=True)
+            db_path = profile / "Cookies"
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("create table meta(key text, value text)")
+            conn.execute("create table cookies(host_key text, name text, value text, encrypted_value blob)")
+            conn.commit()
+            conn.execute("insert into meta values('version', '20')")
+            conn.execute("insert into cookies values('.claude.ai', 'sessionKey', 'sk-test', x'')")
+            conn.execute("insert into cookies values('.claude.ai', 'lastActiveOrg', 'org-1', x'')")
+            conn.commit()  # data lives in Cookies-wal until checkpoint
+            try:
+                with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(cfg)}), \
+                        mock.patch.object(claude_resets, "keyring_password", return_value=None):
+                    jar, product = claude_resets.browser_cookies()
+                self.assertEqual(jar, {"sessionKey": "sk-test", "lastActiveOrg": "org-1"})
+                self.assertEqual(product, "Chrome")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
