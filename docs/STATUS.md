@@ -2,26 +2,20 @@
 
 The live picture: what runs today, what's open, what hasn't been checked. Rewrite entries in
 place as things change (this is not a history; that's [LOG.md](LOG.md)). See [MAP.md](MAP.md)
-for the system map and task router. Last updated 2026-12-09.
+for the system map and task router, and [HANDOFF.md](HANDOFF.md) for the current agent handoff log. Last updated 2026-12-11.
 
 ## Running now
 
 | Part | State |
 |---|---|
-| **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout. Running the build from 2026-12-08 21:35 (commit `a78b201` plus the Claude weekly-reset fix, since committed as `53031f0`). Usage from `codex app-server` (with saved resets), Claude Code's status line (`scripts/claude_statusline.py`) plus claude.ai saved resets (`scripts/claude_resets.py`), and `agy -p /usage`. No dropped partial updates since the framing change of 2026-12-06 16:59, across about 39 hours of screen time (before: 700–1,150 a day). The screen drops off USB while the session is locked and reconnects on unlock. |
-| **Phone feed** (`src/companion.rs`) | Serving the phone over Tailscale with push: `/v1/wait` holds and releases appear in `$XDG_STATE_HOME/turzx/events.log` through today. |
-| **Phone app** (`android/app`, 0.5.2) | On the S26 Ultra since 2026-12-06 19:15: red `99%` for exhausted quotas, desktop push on (polling is the fallback). |
-| **Watch companion** (`android/wear`, 0.5.2) | On the Pixel Watch 5 since 2026-12-06: Usage and Agents tiles, and the waiting-agent complication on Still. |
+| **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout (pruned inert keys, `forecast` `stale = "icon"`). Running the 2026-12-11 release build on `/dev/ttyACM0` and serving the feed on Tailscale port 8640. The feed exports `remote_id` for Codex threads and Claude Remote Control sessions. Usage from `codex app-server`, `scripts/claude_statusline.py` + `scripts/claude_resets.py`, and `agy -p /usage`. Zero dropped partial updates since 2026-12-06 16:59. |
+| **Phone feed** (`src/companion.rs`) | Serving the phone over Tailscale with push: `/v1/wait` holds and releases appear in `$XDG_STATE_HOME/turzx/events.log` (now wakes routine push revisions on Claude `bridgeSessionId` changes). |
+| **Phone app** (`android/app`, 0.5.2) | On the S26 Ultra since 2026-12-11 17:59. The installed build relays the Codex thread UUID in its cached reading. The phone routes Codex thread links to ChatGPT and Claude Code links to Claude. |
+| **Watch companion** (`android/wear`, 0.5.2) | Updated in place on the Pixel Watch 5 at 19:49 PST on 2026-12-11. The Agents tile opens detail cards for Claude, Codex and Antigravity. Claude can open the bridged session, Codex the selected conversation, and Antigravity its dashboard. |
 | **Still face** (`pixel-watch/watchfaces/still`) | The only face, installed 2026-12-04. Top to bottom: next alarm (a waiting agent covers it), date, weather, time, next event; the bottom stays clear for the system's activity chip. Notes: [still/README.md](../pixel-watch/watchfaces/still/README.md). |
-| **Watch tiles** (`pixel-watch/apps`) | Health (tile 1) and Weather (tile 2) from 2026-12-04, then Usage and Agents. Launcher isn't installed. |
+| **Watch tiles** (`pixel-watch/apps`) | Health (tile 1) and Weather (tile 2) from 2026-12-04, then Usage and Agents; 2026-12-09 audit fixes built (`Health` midnight sleep carryover, proportional step intervals & HR accuracy filter; `Weather` cache-first non-blocking tile, unit cache check & >24h stale indicator) installed 2026-12-10 18:50 (permissions kept). Launcher isn't installed. |
 
-**Committed 2026-12-09, not yet built or installed** (all suites pass with them):
-- Claude's weekly reset rolls on to the same time next week instead of freezing (the desktop
-  half is already running).
-- From Antigravity on 2026-12-09: the status-line helper keeps an expired weekly reset until a
-  newer one arrives; a layout reload applies the dim level and with `follow_session = false`
-  wakes a locked screen; `widgets::make` lost an unused argument; the Weather app caches only
-  a forecast it could parse.
+A physical watch tap opened the selected Codex conversation on the phone. The cleanup build includes the follow-up Claude cache and quota timing fixes. Device installs have their own timestamps above. [Handoff](HANDOFF.md) · [Tests](TESTING.md)
 
 ## Open, most useful first
 
@@ -34,10 +28,11 @@ for the system map and task router. Last updated 2026-12-09.
 2. **Face and tile weather disagree.** Still reads the system's weather; the Weather tile
    reads Open-Meteo (once 68° vs 62°). Fix: give `apps/weather` a complication source and
    point Still's weather row at it. Waiting on the user's choice.
-3. **Health recording after a day of wear.** The 2026-12-04 fixes (`lastMove` from 40-step
-   buckets and activity changes, the midnight bucket, `BootReceiver` `goAsync()`) are on the
-   watch. Confirm `lastMove` fires on real walks (`HealthRecorder` tag), the HR chart scale,
-   and the wake-up reset.
+3. **Health recording after a day of wear.** The 2026-12-04 and 2026-12-09 fixes (`lastMove`
+   from 40-step buckets and activity changes, proportional multi-bucket step intervals, HR
+   accuracy filtering, midnight sleep carryover, `BootReceiver` safety) are built and tested.
+   Install and confirm `lastMove` fires on real walks (`HealthRecorder` tag), the HR chart scale,
+   and the wake-up reset on the watch.
 4. **Health detail screen.** Tapping the tile opens only setup; a screen with bigger HR and
    step charts would answer "plot over time".
 5. **Phone timers on the face.** Only the watch's own Clock timers reach it (as the system
@@ -63,3 +58,4 @@ for the system map and task router. Last updated 2026-12-09.
 - An event with a second line on Still.
 - Still dropping expired waiting data at the 25-minute `TimeRange` during Doze
   ([PLAN-push.md](PLAN-push.md) step 2).
+- Live Claude **Open on phone** handoff from the real Pixel Watch `AgentsTile` (`RemoteActivityHelper` -> `com.anthropic.claude`) on the S26 Ultra.

@@ -6,12 +6,14 @@ it dims during the screensaver and turns off when you lock.
 
 ![compact5 layout](docs/compact5.png)
 
+For a walkthrough from each data source to the desktop, phone and watch, see [Runtime logic](docs/LOGIC.md).
+
 Design notes, protocol quirks and the reasoning behind the visual rules are in
 [docs/DESIGN.md](docs/DESIGN.md). The repo map and task router are in
 [docs/MAP.md](docs/MAP.md); what runs today and what's open in
 [docs/STATUS.md](docs/STATUS.md); what changed, in [docs/LOG.md](docs/LOG.md); and the full
 doc index in [docs/README.md](docs/README.md). Test commands and coverage are in
-[docs/TESTING.md](docs/TESTING.md), and the 2026-12-06 technical audit is in
+[docs/TESTING.md](docs/TESTING.md), and the 2026-12-09 technical audit is in
 [docs/AUDIT.md](docs/AUDIT.md).
 
 The dashboard is implemented in Rust (`src/`). The original Python implementation and
@@ -180,7 +182,7 @@ Only pixels that changed since the last draw are sent to the screen.
   The reading changes after each Claude Code reply; claude.ai use shows up at the next one.
 - `scripts/claude_resets.py` reads Claude's saved resets from claude.ai with the signed-in
   browser's cookies (Chrome, Chromium or Brave; key from the desktop keyring via `secret-tool`,
-  decrypted with `openssl`, sent with `curl` on stdin). Standard library only; it prints only
+  decrypted in the script so the key never shows in a process list, sent with `curl` on stdin). Standard library only; it prints only
   counts and expiry times. All Python suites: `/usr/bin/python3 -m unittest discover tests -v`.
 
 ## Code map

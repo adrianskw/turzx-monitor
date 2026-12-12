@@ -3,8 +3,10 @@
 Start with `docs/STATUS.md` (what runs, what's open, what's unchecked) and `docs/MAP.md`
 (repo map, data flow, task router and audit tracker), then `README.md` for usage and
 `docs/DESIGN.md` for protocol quirks, architecture and the visual rules (digit caps,
-right-alignment, exact-width bars). When you finish something, rewrite the affected lines of
-`docs/STATUS.md` and add a line to `docs/LOG.md`.
+right-alignment, exact-width bars). Check `docs/HANDOFF.md` for the latest session handoff.
+When you finish something, rewrite the affected lines of `docs/STATUS.md`, add a line to
+`docs/LOG.md`, and always write/update the concrete action log, changed files, checks run, and
+next steps in `docs/HANDOFF.md` for handoff to another agent.
 
 Add new automated tests for every bug fix and new feature. Regression tests should reproduce
 the bug and pass with the fix. Feature tests should exercise the new behavior through its

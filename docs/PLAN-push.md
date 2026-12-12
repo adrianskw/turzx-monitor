@@ -69,7 +69,7 @@ a watch-side exact alarm for the old waiting linger, and its complication refres
 is 15 minutes.
 
 The phone records the last successful Data Layer enqueue for deduplication. A slow enqueue
-callback cannot move the recorded baseline backward. Device receipt is measured separately.
+callback cannot move the recorded baseline backward. The phone also orders calls to enqueue the shared Wear data item, so a delayed sender cannot replace a newer unpair or fresh reading. Device receipt is measured separately.
 [Phone cache and publisher](../android/app/src/main/java/dev/turzx/usage/DesktopData.java) ·
 [Watch listener](../android/wear/src/main/java/dev/turzx/usage/WatchSnapshotListener.java)
 

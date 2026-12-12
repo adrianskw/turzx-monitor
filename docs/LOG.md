@@ -6,16 +6,19 @@ something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the f
 ## 2026-12-11
 
 - Added **Open on phone** to the Agents tile. Claude and Codex can open the selected session, and Antigravity opens its dashboard. Verified a Codex conversation handoff on the physical watch and phone. [Setup](../android/README.md#pixel-watch-setup)
+- Consolidated the desktop, mobile, and watch audit fixes into focused commits. The Claude cache now accepts valid replies after non-object transcript records and preserves the newer reply timestamp when usage is unchanged. Companion quota deadlines keep the whole-second boundary when providers are sampled between seconds. [Verification](TESTING.md) · [Device state](STATUS.md)
+
+## 2026-12-10
+
+- Claude Code cache entries use the session’s last reply time so an idle session cannot replace a newer reading after a redraw. The desktop projects the last known weekly boundary forward until Claude reports a newer one.
+- Saved reset expiry shows minutes in the last hour on the phone, widget, and watch. The watch slot fits `59m` at 12 sp with 3 dp clearance from the bars.
+- Shutdown cancels subprocess waits and bounds worker joins. A long-poll request supersedes only an older wait from the same client.
 
 ## 2026-12-09
 
-- Documentation pass. `MAP.md` now has a code map (every Rust file, Android and watch module
-  and script with its lines, tests and role) in place of the audit tracker; `STATUS.md` lists
-  what each device runs today, with the history moved here. Fixed drift: `big_pct` (gone) in
-  README and DESIGN, Python-era driver safety text, network smoothing (2 samples), the push
-  plan still saying "not yet installed", test counts (213: 120 Rust, 36 Python, 57 JVM).
-  Refreshed `docs/*.png`. The framing fix has dropped no partial updates in about 39 hours of
-  screen time.
+- Hardened agent parsing, atomic theme reload, session detection, USB rendering, quota refresh, Android snapshot ordering, and standalone watch app caches. [Audit findings and tests](AUDIT.md)
+- Stamped quota readings when each provider reply was parsed so slow providers could finish without shifting the others’ reset timers. Added a regression with a 42-second gap.
+- Removed the browser key from the saved-reset helper’s process arguments and handled browser SQLite WAL and SHM files. [Saved resets helper](../scripts/claude_resets.py)
 
 ## 2026-12-08
 

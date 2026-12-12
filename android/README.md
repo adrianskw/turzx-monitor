@@ -97,8 +97,8 @@ sends quota and agent summaries, including session labels. Provider credentials,
 full filesystem paths, and transcripts stay on the desktop.
 
 The desktop checks all three providers' quotas about once a minute by default.
-Saved reset inventory is checked separately every five minutes. The app,
-widget, and watch share one snapshot refresh, one minute by default. Drag the
+Saved reset inventory is checked separately every five minutes. The app and widget share a phone cache, and the watch receives updates from it.
+In polling mode the default interval is one minute. Drag the
 **Update every** slider in the phone app to choose 1, 2, 5, 10, 15 or 30
 minutes, or an hour, for all three. Tap the refresh icon to request an
 immediate update. Cached readings stay

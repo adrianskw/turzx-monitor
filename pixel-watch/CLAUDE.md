@@ -48,7 +48,7 @@ load the matching one first.
 
 - Everything runs through mise (`mise exec -- …`): JDK 21, Gradle 9.9, `ANDROID_HOME=~/Android/Sdk`,
   AGP 9.5 with built-in Kotlin (don't apply `kotlin-android`). Versions are in
-  `gradle/libs.versions.toml`. compileSdk 37; faces are WFF v4, minSdk 36.
+  `gradle/libs.versions.toml`. compileSdk 37.2 (`minorApiLevel = 2`); faces are WFF v4, minSdk 36.
 - The watch: Pixel Watch 5 LTE (`wisteria_lte`), API 37, 480×480 px at 320 dpi, already paired.
   `watch connect` finds it over mDNS while Wireless debugging is on. If that fails, ask the
   user to turn on Settings → Developer options → Wireless debugging. A new computer needs
@@ -87,7 +87,8 @@ watch ambient on; watch shot NAME-aod; watch ambient off   # every face change
   with fixed number columns.
 - **Health:** Health Connect is null on the watch (no sleep, HRV, SpO2 or resting HR).
   `PlatformHealthSources` and Health Services 1.1.0 work (`flushAsync()` forces a delivery).
-  Background HR needs `READ_HEALTH_DATA_IN_BACKGROUND`; a fresh install needs the
+  Background HR needs `BODY_SENSORS_BACKGROUND` on API 33–35 or
+  `READ_HEALTH_DATA_IN_BACKGROUND` on API 36+; a fresh install needs the
   permissions again (the app asks, or `pm grant`). Fitbit offers complications for HR,
   steps, AZM, readiness and more.
 - **Weather location:** coarse plus background location. Never print or commit the user's

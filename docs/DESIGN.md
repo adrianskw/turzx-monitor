@@ -218,6 +218,11 @@ These come from iterating on the real panel. Keep them when adding widgets.
   `scripts/claude_statusline.py` saves them to `~/.cache/turzx/claude-limits.json`.
   A partial status line keeps the last reading for each missing window until that
   window expires. A fresh window reading replaces the cached one, including 0% usage.
+  Every open Claude Code session runs the command and reports what it heard with its own
+  last reply, so a session idle since last night redraws with last night's numbers. Each
+  reading is dated by its session's last reply (the newest assistant entry in its
+  transcript or its subagents'), and a reading older than the cached one for a window is
+  dropped. A newer reading always wins, lower or not (a server-side or saved reset).
   The weekly window runs on a fixed schedule (Tuesday 18:00 local, seen 2026-12-08: the
   next window ended exactly a week on, though first used 3.5 hours later). So when a
   cached weekly reset passes, the card shows 0% and counts down to the same time next week;
@@ -260,8 +265,9 @@ These come from iterating on the real panel. Keep them when adding widgets.
   temperature and a high/low/humidity column on top, and 5 hourly columns
   below, each stacking hour, icon and temperature. Side-by-side icon and
   temperature was too cramped at 75 px per column. It
-  reuses the `Clock` and `Weather` classes, and runs the weather fetch on its
-  own thread so a slow HTTP call never delays the clock tick. The hourly list
+  reuses the `Clock` and `Weather` classes; when displaying a ticking clock it fetches weather on
+  a background thread so HTTP never delays the second tick (`show = "weather"` polls synchronously
+  on the worker pool at the weather interval). The hourly list
   has no divider line; spacing separates it.
 
 - **agents.** Reads only new bytes from Claude Code and Codex session logs every 5 s
@@ -323,8 +329,8 @@ To prevent long-running memory growth:
   across updates (bounded by one 800×480 frame).
 - `src/text.rs` frees FreeType faces (`FT_Done_Face`) in `Drop for Font`.
 - Font and icon caches in `src/theme.rs` are capped (128 fonts, 64 icons, 256
-  faded icons), and `src/agentlog.rs` clears and shrinks its session/event
-  buffers at local midnight.
+  faded icons), and `src/agentlog.rs` zeroes daily totals at local midnight while
+  preserving active sessions, file offsets, and elapsed events.
 - `src/app.rs` runs an hourly `malloc_trim(0)` and exits cleanly for systemd to
   restart if anonymous RSS ever exceeds 400 MB.
 
