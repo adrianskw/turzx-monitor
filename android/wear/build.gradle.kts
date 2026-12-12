@@ -25,6 +25,8 @@ android {
 
 dependencies {
     implementation(project(":android:common"))
+    implementation(libs.wear)
+    implementation(libs.wear.remote.interactions)
     implementation(libs.wear.tiles)
     implementation(libs.wear.protolayout)
     implementation(libs.concurrent.futures)

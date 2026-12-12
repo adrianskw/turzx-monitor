@@ -18,6 +18,12 @@ import static androidx.wear.protolayout.LayoutElementBuilders.VERTICAL_ALIGN_TOP
 
 import android.content.Context;
 
+import androidx.wear.protolayout.ActionBuilders.AndroidActivity;
+import androidx.wear.protolayout.ActionBuilders.AndroidBooleanExtra;
+import androidx.wear.protolayout.ActionBuilders.AndroidIntExtra;
+import androidx.wear.protolayout.ActionBuilders.AndroidLongExtra;
+import androidx.wear.protolayout.ActionBuilders.AndroidStringExtra;
+import androidx.wear.protolayout.ActionBuilders.LaunchAction;
 import androidx.wear.protolayout.ActionBuilders.LoadAction;
 import androidx.wear.protolayout.DimensionBuilders.DpProp;
 import androidx.wear.protolayout.LayoutElementBuilders.Box;
@@ -266,7 +272,7 @@ final class WatchTileLayout {
             if (i > 0) {
                 content.addContent(space(0, ROW_GAP));
             }
-            content.addContent(agentRow(sessions.get(i), stale, elapsedAt));
+            content.addContent(agentRow(sessions.get(i), i, stale, elapsedAt));
         }
         int hidden = snapshot.agentCount - shown;
         String status = hidden > 0 ? context.getString(dev.turzx.usage.wear.R.string.watch_agent_overflow, hidden)
@@ -355,7 +361,7 @@ final class WatchTileLayout {
     }
 
     /** The topic and model share a left edge, with elapsed time right-aligned like the quota resets. */
-    private Row agentRow(Agent agent, boolean stale, long observedAt) {
+    private Row agentRow(Agent agent, int index, boolean stale, long observedAt) {
         int textWidth = ROW_WIDTH - LOGO_COLUMN;
         int ink = WatchText.vendorInk(context, agent.toolLabel());
         LayoutElement model = new Text.Builder().setText(WatchText.model(context, agent))
@@ -394,12 +400,58 @@ final class WatchTileLayout {
                         TEXT_ALIGN_START))
                 .addContent(detail.build());
         int color = stale ? R.color.agent_idle : agent.state().color;
-        return new Row.Builder().setWidth(scaledDp(ROW_WIDTH)).setHeight(scaledDp(ROW_HEIGHT))
+        var row = new Row.Builder().setWidth(scaledDp(ROW_WIDTH)).setHeight(scaledDp(ROW_HEIGHT))
                 .setVerticalAlignment(VERTICAL_ALIGN_TOP)
                 .addContent(new Box.Builder().setWidth(scaledDp(LOGO_COLUMN)).setHeight(scaledDp(FIGURE_LINE))
                         .setHorizontalAlignment(HORIZONTAL_ALIGN_START)
                         .setVerticalAlignment(VERTICAL_ALIGN_CENTER).addContent(badge(agent.toolLabel(), color)).build())
-                .addContent(description.build()).build();
+                .addContent(description.build());
+        if (agent.phoneUrl() != null) {
+            row.setModifiers(new Modifiers.Builder()
+                    .setClickable(openAgentClick(agent, index, stale, observedAt))
+                    .setSemantics(new Semantics.Builder()
+                            .setContentDescription(context.getString(
+                                    dev.turzx.usage.wear.R.string.watch_agent_row_open_description,
+                                    context.getString(agent.toolLabel()),
+                                    WatchText.topic(context, agent)))
+                            .build())
+                    .build());
+        }
+        return row.build();
+    }
+
+    private Clickable openAgentClick(Agent agent, int index, boolean stale, long observedAt) {
+        var activity = new AndroidActivity.Builder()
+                .setPackageName(context.getPackageName())
+                .setClassName(AgentActionActivity.class.getName())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_TOOL,
+                        new AndroidStringExtra.Builder()
+                                .setValue(AgentActionActivity.toolName(agent.toolLabel())).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_TOPIC,
+                        new AndroidStringExtra.Builder().setValue(agent.topic()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_STATE,
+                        new AndroidStringExtra.Builder().setValue(agent.state().name()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_SINCE,
+                        new AndroidLongExtra.Builder().setValue(agent.since()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_OBSERVED_AT,
+                        new AndroidLongExtra.Builder().setValue(observedAt).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_STALE,
+                        new AndroidBooleanExtra.Builder().setValue(stale).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_MODEL,
+                        new AndroidStringExtra.Builder().setValue(agent.model()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_EFFORT,
+                        new AndroidStringExtra.Builder().setValue(agent.effort()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_ORCHESTRATOR,
+                        new AndroidBooleanExtra.Builder().setValue(agent.orchestrator()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_CONTEXT_PERCENT,
+                        new AndroidIntExtra.Builder().setValue(agent.contextPercent()).build())
+                .addKeyToExtraMapping(AgentActionActivity.EXTRA_REMOTE_ID,
+                        new AndroidStringExtra.Builder().setValue(agent.remoteId()).build())
+                .build();
+        return new Clickable.Builder()
+                .setId("agent_" + index)
+                .setOnClick(new LaunchAction.Builder().setAndroidActivity(activity).build())
+                .build();
     }
 
     /** The tool's logo with a small state dot on its lower right, ringed in the page colour. */

@@ -3,6 +3,10 @@
 What changed and what was learned, newest first, one line each. Add an entry when you finish
 something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the full detail.
 
+## 2026-12-11
+
+- Added **Open on phone** to the Agents tile. Claude and Codex can open the selected session, and Antigravity opens its dashboard. Verified a Codex conversation handoff on the physical watch and phone. [Setup](../android/README.md#pixel-watch-setup)
+
 ## 2026-12-09
 
 - Documentation pass. `MAP.md` now has a code map (every Rust file, Android and watch module

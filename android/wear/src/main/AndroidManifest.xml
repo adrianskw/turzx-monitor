@@ -15,6 +15,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name="dev.turzx.usage.AgentActionActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:excludeFromRecents="true" />
         <service android:name="dev.turzx.usage.UsageTile" android:exported="true"
             android:label="@string/usage_tile" android:description="@string/usage_tile_description"
             android:icon="@drawable/ic_turzx" android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">

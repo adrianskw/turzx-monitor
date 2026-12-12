@@ -151,8 +151,16 @@ changes (Tailscale addresses don't), run pairing again and reconnect the app.
 The Wear OS companion adds two tiles to the watch carousel.
 **Turzx Usage** shows 5-hour and weekly usage, reset countdowns, weekly pace, and
 saved reset credits. **Turzx Agents** shows the highest-priority agent topics,
-status, and elapsed time, with a "+N more" count when they don't all fit. Tapping
-either tile asks the phone to fetch from the desktop right away (repeated taps
+status, and elapsed time, with a "+N more" count when they don't all fit. Tap a
+Claude, Codex, or Antigravity row for the detail card and **Open on phone**.
+
+| Agent | Opens on the phone |
+|---|---|
+| Claude | The active remote session when a bridge ID is available, otherwise the Claude Code tab |
+| Codex | The selected conversation in ChatGPT when its host is available through Codex Remote. A reading without a valid thread ID opens Codex Web. [Remote connections](https://learn.chatgpt.com/docs/remote-connections) |
+| Antigravity | The browser dashboard. Sign in with the same Google account and select the connected instance. An interactive `agy` session can also print a direct conversation link when you enable its Remote Control. [Antigravity Remote Control](https://antigravity.google/docs/remote-control/) |
+
+Tapping elsewhere on either tile asks the phone to fetch from the desktop right away (repeated taps
 within 10 seconds share one fetch). (The full-screen agent list is
 disabled for now: after it had been opened, the Agents tile could come back black.)
 

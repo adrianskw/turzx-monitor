@@ -33,4 +33,13 @@
     <string name="complication_waiting">Turzx waiting agent</string>
     <string name="complication_waiting_one">%1$s waiting</string>
     <string name="watch_context_description">%1$d%% of context used</string>
+    <string name="watch_open_on_phone">Open on phone</string>
+    <string name="watch_opening_on_phone">Opening…</string>
+    <string name="watch_phone_unavailable">Phone unavailable</string>
+    <string name="watch_open_remote_session">Remote session</string>
+    <string name="watch_open_code_tab">Claude Code tab</string>
+    <string name="watch_open_codex_web">Codex Web</string>
+    <string name="watch_open_codex_thread">Codex conversation</string>
+    <string name="watch_open_antigravity_web">Antigravity dashboard</string>
+    <string name="watch_agent_row_open_description">%1$s, %2$s, open on phone</string>
 </resources>
