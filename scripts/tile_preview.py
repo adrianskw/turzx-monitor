@@ -63,59 +63,60 @@ def provider(pid, short, weekly, resets=0, expiry_in=None):
             "saved_resets": saved, "short": short, "weekly": weekly}
 
 
-def session(tool, topic, status, since_min, model, effort, orchestrator=False):
+def session(tool, topic, status, since_min, model, effort, orchestrator=False, remote_id=None):
     return {"tool": tool, "topic": topic, "status": status, "since": time.time() - since_min * 60,
             "model": model, "effort": effort, "orchestrator": orchestrator,
-            "context_percent": 40, "context_tokens": 120000}
+            "context_percent": 40, "context_tokens": 120000, "remote_id": remote_id}
 
 
 SCENARIOS = {
     # What a normal afternoon looks like.
-    "typical": ("UsageTile", [
+    "typical": lambda: ("UsageTile", [
         provider("claude", quota(18, 2 * H + 47 * 60), quota(47, 21 * H), 1, 10 * D - 60),
         provider("codex", quota(2, 4 * H + 45 * 60), quota(24, 5 * D + 15 * H), 3, 17 * H),
         provider("agy", quota(0, 5 * H, unstarted=True), quota(19, 2 * D + 2 * H)),
     ], []),
     # Widest text everywhere: three ticks, two-digit percentages, the longest reset times.
-    "widest": ("UsageTile", [
+    "widest": lambda: ("UsageTile", [
         provider("claude", quota(88, 4 * H + 59 * 60), quota(88, 6 * D + 23 * H), 3, 99 * D - 60),
         provider("codex", quota(88, 4 * H + 59 * 60), quota(88, 6 * D + 23 * H), 3, 23 * H - 60),
         provider("agy", quota(88, 4 * H + 59 * 60), quota(88, 6 * D + 23 * H)),
     ], []),
     # An exhausted window beside a genuine 99%, with a reset expiring within the hour.
-    "maxed": ("UsageTile", [
+    "maxed": lambda: ("UsageTile", [
         provider("claude", quota(100, 1 * H + 5 * 60), quota(100, 2 * D), 2, 30 * 60),
         provider("codex", quota(100, 4 * H + 59 * 60), quota(99, 6 * D + 23 * H), 3, 59 * 60),
         provider("agy", quota(100, 4 * H + 59 * 60), quota(100, 6 * D + 23 * H)),
     ], []),
     # Without Antigravity.
-    "two": ("UsageTile", [
+    "two": lambda: ("UsageTile", [
         provider("claude", quota(18, 2 * H + 47 * 60), quota(47, 21 * H), 1, 10 * D - 60),
         provider("codex", quota(2, 4 * H + 45 * 60), quota(24, 5 * D + 15 * H), 3, 17 * H),
     ], []),
-    "agents": ("AgentsTile", [
+    "agents": lambda: ("AgentsTile", [
         provider("claude", quota(18, 2 * H), quota(47, 21 * H)),
     ], [
-        session("claude", "turzx-5in-display", "working", 12, "opus-5-5", "high"),
+        session("claude", "turzx-5in-display", "working", 12, "opus-5-5", "high",
+                remote_id="session_01PreviewBridge"),
         session("codex", "pipeline-v3", "idle", 40, "gpt-6.2-astra", "xhigh"),
         session("agy", "notes", "idle", 90, "gemini-4-neon", "xhigh", True),  # widest model line
     ]),
-    "agents-busy": ("AgentsTile", [], [
+    "agents-busy": lambda: ("AgentsTile", [], [
         session("codex", "Review the mobile sync and preferred notification settings",
                 "possibly_waiting", 5, "gpt-6.2-astra", "xhigh"),
         session("claude", "Summarize the test results and open issues", "working", 67, "opus-5-5", "high"),
         session("agy", "Compare all the watch preview scenarios", "working", 722, "gemini-4-hydrogen", "high"),
         session("codex", "Follow up on the wear app", "idle", 85, "gpt-6.2-astra", "low"),
     ]),
-    "agents-one": ("AgentsTile", [], [
+    "agents-one": lambda: ("AgentsTile", [], [
         session("claude", "Polish the tile spacing", "working", 19, "opus-5-5", "high"),
     ]),
 }
-SCENARIOS["agents-two"] = ("AgentsTile", [], SCENARIOS["agents"][2][:2])
-SCENARIOS["agents-idle"] = ("AgentsTile", [], [
-    dict(agent, status="idle") for agent in SCENARIOS["agents-busy"][2]
+SCENARIOS["agents-two"] = lambda: ("AgentsTile", [], SCENARIOS["agents"]()[2][:2])
+SCENARIOS["agents-idle"] = lambda: ("AgentsTile", [], [
+    dict(agent, status="idle") for agent in SCENARIOS["agents-busy"]()[2]
 ])
-SCENARIOS["agents-empty"] = ("AgentsTile", [], [])
+SCENARIOS["agents-empty"] = lambda: ("AgentsTile", [], [])
 
 
 def run(*args, check=True, **kw):
@@ -173,7 +174,7 @@ def watch_idle(minutes):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return  # another watcher is already on it
-        while EMU in run("adb", "devices").stdout and ours():
+        while emulator_online() and ours():
             try:  # the latest run's --idle wins over the one this watcher started with
                 minutes = float(LAST_RUN.read_text() or minutes)
                 idle = time.time() - LAST_RUN.stat().st_mtime
@@ -318,30 +319,40 @@ def main():
             adb("emu", "kill", check=False)
         return
     scenarios = args.scenarios or list(SCENARIOS)
+    unknown = [name for name in scenarios if name not in SCENARIOS]
+    if unknown:
+        sys.exit(f"unknown scenario(s): {', '.join(unknown)} (valid: {', '.join(SCENARIOS)})")
     global VERBOSE
     VERBOSE = args.verbose
     OUT.mkdir(parents=True, exist_ok=True)
     LAST_RUN.touch()  # a waiting idle watcher leaves the emulator up for this run
-    if not args.no_build:
-        mise("./gradlew", "-q", ":android:wear:assembleDebug")
-    ensure_emulator()
-    install(APK)
-    for name in scenarios:
-        LAST_RUN.touch()
-        tile, usage, sessions = SCENARIOS[name]
-        png = render(name, tile, usage, sessions)
-        print(png.relative_to(ROOT))
-        worst, spot, outside, top, bottom = analyze(png)
-        flag = "" if worst <= SAFE_DP else f"  ** {outside} px beyond {SAFE_DP} dp"
-        print(f"    furthest ink {worst:.1f} dp at {spot}{flag}")
-        flag = "" if top >= TOP_CLEARANCE_DP and bottom >= BOTTOM_CLEARANCE_DP else "  ** icon clearance too small"
-        print(f"    clear space {top:.1f} dp above, {bottom:.1f} dp below{flag}")
-    LAST_RUN.write_text(str(args.idle))
-    if args.stop or args.idle <= 0:
-        if ours():
-            adb("emu", "kill", check=False)
-    else:
-        start_idle_watcher(args.idle)
+    failed_clearance = False
+    try:
+        if not args.no_build:
+            mise("./gradlew", "-q", ":android:wear:assembleDebug")
+        ensure_emulator()
+        install(APK)
+        for name in scenarios:
+            LAST_RUN.touch()
+            tile, usage, sessions = SCENARIOS[name]()
+            png = render(name, tile, usage, sessions)
+            print(png.relative_to(ROOT))
+            worst, spot, outside, top, bottom = analyze(png)
+            if worst > SAFE_DP or top < TOP_CLEARANCE_DP or bottom < BOTTOM_CLEARANCE_DP:
+                failed_clearance = True
+            flag = "" if worst <= SAFE_DP else f"  ** {outside} px beyond {SAFE_DP} dp"
+            print(f"    furthest ink {worst:.1f} dp at {spot}{flag}")
+            flag = "" if top >= TOP_CLEARANCE_DP and bottom >= BOTTOM_CLEARANCE_DP else "  ** icon clearance too small"
+            print(f"    clear space {top:.1f} dp above, {bottom:.1f} dp below{flag}")
+    finally:
+        LAST_RUN.write_text(str(args.idle))
+        if args.stop or args.idle <= 0:
+            if ours():
+                adb("emu", "kill", check=False)
+        else:
+            start_idle_watcher(args.idle)
+    if failed_clearance:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

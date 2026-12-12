@@ -52,8 +52,10 @@ def serials():
         parts = line.split()
         if len(parts) < 2 or parts[1] != "device":
             continue
-        is_watch = b"watch" in adb(parts[0], "shell", "getprop", "ro.build.characteristics")
-        if is_watch:
+        props = adb(parts[0], "shell", "getprop", "ro.build.characteristics").strip()
+        if not props:
+            continue
+        if b"watch" in props:
             watch = watch or parts[0]
         else:
             phone = phone or parts[0]
@@ -132,20 +134,20 @@ def summary(events):
         codes = {}
         for e in serves:
             codes[e[3].get("status", "?")] = codes.get(e[3].get("status", "?"), 0) + 1
-        out.append(f"desktop  {len(serves)} snapshot requests {codes}; serve time {spread([num(e[3], 'ms') for e in serves], 'ms', 1)}")
+        out.append(f"desktop  {len(serves)} snapshot requests {dict(sorted(codes.items()))}; serve time {spread([num(e[3], 'ms') for e in serves], 'ms', 1)}")
     waits = by("desktop", "wait")
     if waits:
         reasons = {}
         for e in waits:
             r = e[3].get("released_by", "?")
             reasons[r] = reasons.get(r, 0) + 1
-        out.append(f"         {len(waits)} held waits {reasons}; hold {spread([num(e[3], 'held_ms') for e in waits])}")
+        out.append(f"         {len(waits)} held waits {dict(sorted(reasons.items()))}; hold {spread([num(e[3], 'held_ms') for e in waits])}")
     bumps = by("desktop", "bump", "hold", "release")
     if bumps:
         kinds = {}
         for e in bumps:
             kinds[e[2]] = kinds.get(e[2], 0) + 1
-        out.append(f"         revision events: {kinds}")
+        out.append(f"         revision events: {dict(sorted(kinds.items()))}")
 
     phone_waits = by("phone", "wait.ok", "wait.fail")
     fetches = by("phone", "fetch.ok", "fetch.fail")
@@ -164,7 +166,7 @@ def summary(events):
         out.append(f"         gap between fetches: {spread(gaps)}")
         out.append(f"         fetch time: {spread([num(e[3], 'ms') for e in fetches], 'ms', 1)}")
         out.append(f"         agent data age at fetch: {spread([num(e[3], 'agents_lag_ms') for e in fetches])}")
-        out.append(f"         by source: {sources}")
+        out.append(f"         by source: {dict(sorted(sources.items()))}")
         if late:
             worst = sorted(late, key=lambda p: p[1][0] - p[0][0], reverse=True)[:5]
             out.append(f"         {len(late)} gaps over {1.5 * interval / 1000:.0f}s; longest:")

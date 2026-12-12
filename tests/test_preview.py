@@ -51,10 +51,18 @@ class PreviewScriptTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"keep-me")
             self.assertEqual(list(root.glob(".*.tmp")), [])
 
-            for bad in (["--live", "0"], ["--zoom", "0"], ["--crop", "1,2,0,4"]):
+            for bad in (["--live", "0"], ["--live", "nan"], ["--zoom", "0"], ["--crop", "1,2,0,4"]):
                 with mock.patch.object(sys, "argv", ["preview.py", "-c", str(cfg), *bad]):
                     with self.assertRaises(SystemExit):
                         preview.main()
+
+            def fake_render(_layout, target, _live):
+                Image.new("RGB", (20, 10), (10, 20, 30)).save(target, format="PNG")
+
+            with mock.patch.object(preview, "render", side_effect=fake_render), \
+                    mock.patch.object(sys, "argv", ["preview.py", "-c", str(cfg), "-o", str(out), "--crop", "15,0,10,5"]):
+                with self.assertRaisesRegex(SystemExit, "outside image bounds"):
+                    preview.main()
 
     def test_show_escapes_regex_metacharacters_in_path(self):
         path = Path("/tmp/foo.bar[1].png")

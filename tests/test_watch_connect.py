@@ -134,3 +134,32 @@ esac
         self.assertIn(":apps:health:assembleDebug", mise_log)
         adb_log = (self.root / "adb_calls").read_text()
         self.assertIn("dev.turzx.health/dev.turzx.health.HealthTileService", adb_log)
+
+        # Calling `watch tile` via relative path from parent dir still finds scripts/watch.
+        r_rel = subprocess.run(["bash", f"{self.root.name}/scripts/watch", "tile", "apps/health", "HealthTileService"],
+                               cwd=self.root.parent, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+
+        # Missing WFF version exits cleanly with an error instead of crashing silently.
+        (manifest_dir / "AndroidManifest.xml").write_text("<manifest/>")
+        r_bad_mem = subprocess.run(["bash", str(self.script), "memory", "watchfaces/still"],
+                                   cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(r_bad_mem.returncode, 0)
+        self.assertIn("can't read the WFF version", r_bad_mem.stderr)
+
+    def test_mdns_identity_persists_across_ip_endpoint_and_trailing_dots(self):
+        self.serial.write_text(WATCH_NAME + ".")
+        result = self.connect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / ".watch-mdns").read_text().strip(), WATCH_NAME)
+        self.assertEqual(self.serial.read_text().strip(), WATCH_ENDPOINT)
+        # Next connect on a new port finds the watch via .watch-mdns even though .watch-serial is an IP.
+        new_endpoint = "192.0.2.10:23456"
+        self.devices.write_text(f"{PHONE_NAME}\tdevice\n")
+        (self.root / "mdns").write_text(
+            f"phone. _adb-tls-connect._tcp {PHONE_ENDPOINT}\n"
+            f"watch. _adb-tls-connect._tcp {new_endpoint}\n")
+        (self.root / "connected").write_text(f"{new_endpoint}\tdevice\n")
+        result2 = self.connect()
+        self.assertEqual(result2.returncode, 0, result2.stderr)
+        self.assertEqual(self.serial.read_text().strip(), new_endpoint)

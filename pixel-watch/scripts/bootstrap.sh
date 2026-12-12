@@ -6,13 +6,17 @@ cd "$(dirname "$0")/.."
 
 SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 CMDLINE_ZIP="commandlinetools-linux-15859902_latest.zip"
-API="37.0"
-IMAGE="system-images;android-${API};android-wear-signed;x86_64"
+COMPILE_API="37.2"
+IMAGE_API="37.0"
+IMAGE="system-images;android-${IMAGE_API};android-wear-signed;x86_64"
 AVD="pw5"
 
 echo "==> JDK + Gradle (mise)"
 mise trust -q
 mise install
+
+tmp=""
+trap 'rm -rf "$tmp"' EXIT
 
 SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
 if [[ ! -x "$SM" ]]; then
@@ -22,14 +26,13 @@ if [[ ! -x "$SM" ]]; then
     unzip -q "$tmp/tools.zip" -d "$tmp"
     mkdir -p "$SDK/cmdline-tools"
     mv "$tmp/cmdline-tools" "$SDK/cmdline-tools/latest"
-    rm -rf "$tmp"
 fi
 
 echo "==> Android SDK licenses (read and answer each prompt)"
 mise exec -- "$SM" --licenses
 
 echo "==> SDK packages"
-mise exec -- "$SM" --install "platforms;android-${API}" "build-tools;37.0.0" "emulator" "$IMAGE"
+mise exec -- "$SM" --install "platforms;android-${COMPILE_API}" "platform-tools" "build-tools;37.0.0" "emulator" "$IMAGE"
 
 if ! mise exec -- avdmanager list avd -c | grep -qx "$AVD"; then
     echo "==> Wear OS emulator '$AVD'"

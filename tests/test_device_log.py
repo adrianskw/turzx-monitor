@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -77,3 +78,13 @@ class DeviceLog(unittest.TestCase):
         out = "\n".join(device_log.summary(events))
         self.assertIn("'direct': 1", out)
         self.assertIn("median -0.1s, p95 0.1s, max 0.1s (n=2)", out)
+
+    def test_empty_getprop_device_is_not_misclassified_as_phone(self):
+        listing = "List of devices attached\ndead-dev device\nphone-1 device\nwatch-1 device\n"
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(device_log.subprocess, "run",
+                             return_value=SimpleNamespace(stdout=listing)), \
+                patch.object(device_log, "adb", side_effect=[
+                    b"", b"default\n", b"nosdcard,watch\n",
+                ]):
+            self.assertEqual(device_log.serials(), ("phone-1", "watch-1"))

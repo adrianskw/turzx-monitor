@@ -34,8 +34,13 @@ def main():
         parser.error("the pairing directory must be accessible only to its owner")
 
     listen = f"{address}:{args.port}"
+    required = ("certificate.der", "private.der", "token", "listen")
     marker = directory / "listen"
-    if not marker.exists() or marker.read_text().strip() != listen:
+    existing_ok = (
+        all((directory / name).is_file() for name in required)
+        and marker.read_text().strip() == listen
+    )
+    if not existing_ok:
         with tempfile.TemporaryDirectory(dir=directory) as workdir:
             work = Path(workdir)
             key = work / "key.pem"
@@ -56,7 +61,11 @@ def main():
             token.write_text(secrets.token_hex(32) + "\n")
             config.write_text(listen + "\n")
             for path in (cert, private, token, config):
+                os.chmod(path, 0o600)
                 path.replace(directory / path.name)
+    for name in required:
+        if (directory / name).stat().st_mode & 0o077:
+            os.chmod(directory / name, 0o600)
 
     token = (directory / "token").read_text().strip()
     cert = base64.urlsafe_b64encode((directory / "certificate.der").read_bytes()).decode()

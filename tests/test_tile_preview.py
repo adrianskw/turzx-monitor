@@ -85,3 +85,31 @@ class PreviewEmulator(unittest.TestCase):
             tile_preview.main()
         mise.assert_not_called()
         self.assertIn(call("emu", "kill", check=False), adb.call_args_list)
+
+    def test_unknown_scenarios_fail_before_build_and_clearance_violations_exit_nonzero(self):
+        with patch.object(sys, "argv", ["tile_preview.py", "no-such-scenario"]), \
+                patch.object(tile_preview, "mise") as mise, \
+                patch.object(tile_preview, "ensure_emulator") as emu:
+            with self.assertRaisesRegex(SystemExit, "unknown scenario"):
+                tile_preview.main()
+        mise.assert_not_called()
+        emu.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "tile-typical.png"
+            png.write_bytes(b"png")
+            avd = SimpleNamespace(returncode=0, stdout="turzx-preview\nOK\n")
+            with patch.object(tile_preview, "ROOT", Path(tmp)), \
+                    patch.object(tile_preview, "OUT", Path(tmp)), \
+                    patch.object(tile_preview, "LAST_RUN", Path(tmp) / ".last-run"), \
+                    patch.object(tile_preview, "mise"), \
+                    patch.object(tile_preview, "ensure_emulator"), \
+                    patch.object(tile_preview, "install"), \
+                    patch.object(tile_preview, "render", return_value=png), \
+                    patch.object(tile_preview, "analyze", return_value=(120.0, (10, 10), 4, 30.0, 60.0)), \
+                    patch.object(tile_preview, "adb", return_value=avd), \
+                    patch.object(sys, "argv", ["tile_preview.py", "--no-build", "--idle", "0", "typical"]), \
+                    patch("builtins.print"):
+                with self.assertRaises(SystemExit) as ctx:
+                    tile_preview.main()
+                self.assertEqual(ctx.exception.code, 1)

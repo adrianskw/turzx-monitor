@@ -8,3 +8,4 @@ captures/
 /tools/wff/
 /shots/
 .watch-serial
+.watch-mdns

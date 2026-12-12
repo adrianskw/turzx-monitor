@@ -60,14 +60,20 @@ case "$cmd" in
             # The phone may advertise too: use the saved watch; with none saved, the only device.
             mapfile -t found < <(adb mdns services | awk '$2=="_adb-tls-connect._tcp" {print $1, $3}')
             saved="$(cat .watch-serial 2>/dev/null || true)"
+            saved="${saved%.}"
+            saved_mdns="$(cat .watch-mdns 2>/dev/null || true)"
+            saved_mdns="${saved_mdns%.}"
             pick=""
             for f in "${found[@]}"; do
-                if [[ "${f%% *}._adb-tls-connect._tcp" == "$saved" || "${f#* }" == "$saved" ]]; then
+                svc="${f%% *}"
+                svc="${svc%.}"
+                mdns_name="${svc}._adb-tls-connect._tcp"
+                if [[ "$mdns_name" == "$saved" || "$mdns_name" == "$saved_mdns" || "${f#* }" == "$saved" ]]; then
                     pick="$f"
                     break
                 fi
             done
-            [[ -z "$pick" && -z "$saved" && ${#found[@]} -eq 1 ]] && pick="${found[0]}"
+            [[ -z "$pick" && -z "$saved" && -z "$saved_mdns" && ${#found[@]} -eq 1 ]] && pick="${found[0]}"
             if [[ -z "$pick" ]]; then
                 if [[ ${#found[@]} -eq 0 ]]; then
                     echo "Watch not found on the network. Is Wireless debugging on?" >&2
@@ -76,11 +82,14 @@ case "$cmd" in
                 fi
                 exit 1
             fi
-            name="${pick%% *}._adb-tls-connect._tcp"
+            svc="${pick%% *}"
+            svc="${svc%.}"
+            name="${svc}._adb-tls-connect._tcp"
             endpoint="${pick#* }"
             if ! connected "$name" && ! connected "$endpoint"; then
                 timeout 20 adb connect "$endpoint" >/dev/null
             fi
+            echo "$name" > .watch-mdns
             if ! connected "$name"; then
                 # a manual connect is listed under IP:PORT rather than the mDNS name
                 connected "$endpoint" || { echo "Couldn't connect to $name." >&2; exit 1; }
@@ -106,14 +115,14 @@ case "$cmd" in
         a install -r "$(apk_of "$1")" ;;
     face)
         # Build, install and activate a watch face module.
-        "$0" install "$1"
+        "$ROOT/scripts/watch" install "$1"
         a shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE \
             --es operation set-watchface --es watchFaceId "$(app_id "$1")" ;;
     tile)
         # watch tile apps/health HealthTileService
         # Re-adds the tile (forces a fresh layout; the carousel caches old ones),
         # puts it first, and swipes to it. show-tile isn't supported on Wear OS 7.
-        "$0" install "$1"
+        "$ROOT/scripts/watch" install "$1"
         id="$(app_id "$1")"
         for op in remove-tile add-tile; do
             a shell am broadcast -a com.google.android.wearable.app.DEBUG_SURFACE \
@@ -123,7 +132,7 @@ case "$cmd" in
         a shell input keyevent KEYCODE_BACK; sleep 1
         a shell input swipe 420 240 60 240 250; sleep 2 ;;
     run)
-        "$0" install "$1"
+        "$ROOT/scripts/watch" install "$1"
         a shell monkey -p "$(app_id "$1")" -c android.intent.category.LAUNCHER 1 >/dev/null ;;
     validate)
         # WFF XSD validation. Version defaults to the manifest's format version.
@@ -133,7 +142,8 @@ case "$cmd" in
         mise exec -- java -jar tools/wff/wff-validator.jar "$ver" "$mod"/src/main/res/raw/*.xml ;;
     memory)
         mod="$1"
-        ver="$(grep -zoP 'watchface.format.version"\s+android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml" | tr -d '\0')"
+        ver="$(grep -zoP 'watchface.format.version"\s+android:value="\K[0-9]+' "$mod/src/main/AndroidManifest.xml" | tr -d '\0' || true)"
+        [ -n "$ver" ] || { echo "can't read the WFF version from $mod's manifest" >&2; exit 1; }
         mise exec -- "$ROOT/gradlew" -q "$(gradle_path "$mod"):assembleRelease"
         mise exec -- java -jar tools/wff/memory-footprint.jar --watch-face "$(ls -t "$mod"/build/outputs/apk/release/*.apk | head -1)" \
             --schema-version "$ver" --ambient-limit-mb 10 --active-limit-mb 100 ;;

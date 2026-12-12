@@ -11,6 +11,7 @@ changes on disk, so every later render shows up in that same window.
 """
 
 import argparse
+import math
 import os
 import re
 import subprocess
@@ -79,7 +80,7 @@ def main() -> None:
     layout = args.config or LAYOUTS / f"{args.layout}.toml"
     if not layout.exists():
         raise SystemExit(f"layout not found: {layout}")
-    if args.live is not None and args.live <= 0:
+    if args.live is not None and (not math.isfinite(args.live) or args.live <= 0):
         raise SystemExit("--live needs a positive number of seconds")
     if args.zoom < 1:
         raise SystemExit("--zoom must be >= 1")
@@ -104,6 +105,11 @@ def main() -> None:
 
             with Image.open(tmp_out) as img:
                 if crop_box:
+                    x0, y0, x1, y1 = crop_box
+                    if x0 < 0 or y0 < 0 or x1 > img.width or y1 > img.height:
+                        raise SystemExit(
+                            f"--crop {args.crop} outside image bounds {img.width}x{img.height}"
+                        )
                     img = img.crop(crop_box)
                 if args.zoom > 1:
                     img = img.resize(

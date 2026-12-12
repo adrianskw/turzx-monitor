@@ -49,6 +49,18 @@ class PhonePairTests(unittest.TestCase):
             self.assertTrue(third.startswith("https://100.64.1.9:9443#"))
             self.assertNotEqual(third.split("#", 1)[1], first.split("#", 1)[1])
 
+            # Deleting token regenerates pairing files even if listen matches.
+            (pair_dir / "token").unlink()
+            os.chmod(pair_dir / "listen", 0o644)
+            stdout4 = io.StringIO()
+            with mock.patch.object(sys, "argv", ["phone_pair.py", "100.64.1.9", "--port", "9443", "--directory", str(pair_dir)]), \
+                    mock.patch("sys.stdout", stdout4):
+                phone_pair.main()
+            self.assertEqual(stat.S_IMODE((pair_dir / "token").stat().st_mode) & 0o077, 0)
+            self.assertEqual(stat.S_IMODE((pair_dir / "listen").stat().st_mode) & 0o077, 0)
+            fourth = stdout4.getvalue().strip().splitlines()[-1]
+            self.assertNotEqual(fourth.split("#", 1)[1], third.split("#", 1)[1])
+
     def test_rejects_bad_addresses_and_ports(self):
         with tempfile.TemporaryDirectory() as tmp:
             for args in (
