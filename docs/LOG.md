@@ -5,6 +5,8 @@ something; keep [STATUS.md](STATUS.md) current alongside it. `git log` has the f
 
 ## 2026-12-11
 
+- Reviewed the day's commits one by one, then put the current builds on the desktop and watch. [Handoff](HANDOFF.md#review-and-deployment)
+- Agent rows in the phone app and home-screen widget open the selected conversation or provider dashboard. Added routing tests and verified both Codex tap paths on the S26 Ultra. [Phone setup](../android/README.md)
 - Added **Open on phone** to the Agents tile. Claude and Codex can open the selected session, and Antigravity opens its dashboard. Verified a Codex conversation handoff on the physical watch and phone. [Setup](../android/README.md#pixel-watch-setup)
 - Consolidated the desktop, mobile, and watch audit fixes into focused commits. The Claude cache now accepts valid replies after non-object transcript records and preserves the newer reply timestamp when usage is unchanged. Companion quota deadlines keep the whole-second boundary when providers are sampled between seconds. [Verification](TESTING.md) · [Device state](STATUS.md)
 

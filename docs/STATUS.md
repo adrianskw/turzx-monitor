@@ -8,10 +8,10 @@ for the system map and task router, and [HANDOFF.md](HANDOFF.md) for the current
 
 | Part | State |
 |---|---|
-| **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout (pruned inert keys, `forecast` `stale = "icon"`). Running the 2026-12-11 release build on `/dev/ttyACM0` and serving the feed on Tailscale port 8640. The feed exports `remote_id` for Codex threads and Claude Remote Control sessions. Usage from `codex app-server`, `scripts/claude_statusline.py` + `scripts/claude_resets.py`, and `agy -p /usage`. Zero dropped partial updates since 2026-12-06 16:59. |
+| **Desktop screen** (`src/`, `turzx` user service) | `compact5` layout (pruned inert keys, `forecast` `stale = "icon"`). Running the current release build since 2026-12-11 21:06 on `/dev/ttyACM0` and serving the feed on Tailscale port 8640. The feed exports `remote_id` for Codex threads and Claude Remote Control sessions. Usage from `codex app-server`, `scripts/claude_statusline.py` + `scripts/claude_resets.py`, and `agy -p /usage`. Zero dropped partial updates since 2026-12-06 16:59. |
 | **Phone feed** (`src/companion.rs`) | Serving the phone over Tailscale with push: `/v1/wait` holds and releases appear in `$XDG_STATE_HOME/turzx/events.log` (now wakes routine push revisions on Claude `bridgeSessionId` changes). |
-| **Phone app** (`android/app`, 0.5.2) | On the S26 Ultra since 2026-12-11 17:59. The installed build relays the Codex thread UUID in its cached reading. The phone routes Codex thread links to ChatGPT and Claude Code links to Claude. |
-| **Watch companion** (`android/wear`, 0.5.2) | Updated in place on the Pixel Watch 5 at 19:49 PST on 2026-12-11. The Agents tile opens detail cards for Claude, Codex and Antigravity. Claude can open the bridged session, Codex the selected conversation, and Antigravity its dashboard. |
+| **Phone app** (`android/app`, 0.5.2) | Updated on the S26 Ultra on 2026-12-11. Agent rows open provider links from the app and widget. Both tap paths opened the selected live Codex conversation in ChatGPT on the phone. |
+| **Watch companion** (`android/wear`, 0.5.2) | Updated in place on the Pixel Watch 5 at 21:07 PST on 2026-12-11. The Agents tile opens detail cards for Claude, Codex and Antigravity. Claude can open the bridged session, Codex the selected conversation, and Antigravity its dashboard. |
 | **Still face** (`pixel-watch/watchfaces/still`) | The only face, installed 2026-12-04. Top to bottom: next alarm (a waiting agent covers it), date, weather, time, next event; the bottom stays clear for the system's activity chip. Notes: [still/README.md](../pixel-watch/watchfaces/still/README.md). |
 | **Watch tiles** (`pixel-watch/apps`) | Health (tile 1) and Weather (tile 2) from 2026-12-04, then Usage and Agents; 2026-12-09 audit fixes built (`Health` midnight sleep carryover, proportional step intervals & HR accuracy filter; `Weather` cache-first non-blocking tile, unit cache check & >24h stale indicator) installed 2026-12-10 18:50 (permissions kept). Launcher isn't installed. |
 
@@ -30,9 +30,9 @@ A physical watch tap opened the selected Codex conversation on the phone. The cl
    point Still's weather row at it. Waiting on the user's choice.
 3. **Health recording after a day of wear.** The 2026-12-04 and 2026-12-09 fixes (`lastMove`
    from 40-step buckets and activity changes, proportional multi-bucket step intervals, HR
-   accuracy filtering, midnight sleep carryover, `BootReceiver` safety) are built and tested.
-   Install and confirm `lastMove` fires on real walks (`HealthRecorder` tag), the HR chart scale,
-   and the wake-up reset on the watch.
+   accuracy filtering, midnight sleep carryover, `BootReceiver` safety) have been
+   on the watch since 2026-12-10. Confirm on real walks that `lastMove` fires (`HealthRecorder`
+   tag), then check the HR chart scale and the wake-up reset.
 4. **Health detail screen.** Tapping the tile opens only setup; a screen with bigger HR and
    step charts would answer "plot over time".
 5. **Phone timers on the face.** Only the watch's own Clock timers reach it (as the system
@@ -59,3 +59,4 @@ A physical watch tap opened the selected Codex conversation on the phone. The cl
 - Still dropping expired waiting data at the 25-minute `TimeRange` during Doze
   ([PLAN-push.md](PLAN-push.md) step 2).
 - Live Claude **Open on phone** handoff from the real Pixel Watch `AgentsTile` (`RemoteActivityHelper` -> `com.anthropic.claude`) on the S26 Ultra.
+- Tapping a Claude agent row in the phone app or widget (both checks so far were Codex rows).
