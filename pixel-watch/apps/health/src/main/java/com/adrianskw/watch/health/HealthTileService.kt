@@ -204,8 +204,8 @@ internal fun sedentarySummary(
     val plus = if (day.lastMove > 0) "" else "+"
     val stillMin = maxOf(0, ((nowMillis - from) / 60_000).toInt())
     val still = when {
-        day.since == 0L -> "Collecting data…"
         day.asleep -> "Asleep"
+        day.since == 0L -> "Collecting data…"
         stillMin < 5 && plus.isEmpty() -> "Moving"
         stillMin < 60 -> "Still ${stillMin}m$plus"
         else -> "Still ${stillMin / 60}h ${stillMin % 60}m$plus"

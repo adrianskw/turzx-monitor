@@ -43,8 +43,50 @@ data class Day(
 ) {
     /** Adds a step batch ending at [end] (epoch ms) to bucket [b]; a full bucket is moving. */
     fun addSteps(b: Int, n: Int, end: Long) {
+        if (n <= 0) return
         steps[b] += n
         if (steps[b] >= MOVE_STEPS) lastMove = maxOf(lastMove, end)
+    }
+
+    /** Distributes a step interval proportionally across 15-minute buckets; returns true if any bucket was on [date]. */
+    fun addStepInterval(
+        start: Instant,
+        end: Instant,
+        n: Int,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        if (n <= 0) return false
+        if (!end.isAfter(start)) {
+            val b = bucketOf(end, date, zone) ?: return false
+            addSteps(b, n, end.toEpochMilli())
+            return true
+        }
+        val totalMs = (end.toEpochMilli() - start.toEpochMilli()).toDouble()
+        var cursor = start
+        var assigned = 0
+        var touchedToday = false
+        while (cursor.isBefore(end)) {
+            val zdt = cursor.atZone(zone)
+            var nextBoundary = zdt.withSecond(0).withNano(0)
+                .plusMinutes((15 - (zdt.minute % 15)).toLong())
+                .toInstant()
+            if (!nextBoundary.isAfter(cursor)) nextBoundary = cursor.plusSeconds(15 * 60)
+            val segEnd = if (nextBoundary.isBefore(end)) nextBoundary else end
+            val segMs = segEnd.toEpochMilli() - cursor.toEpochMilli()
+            val part = if (!segEnd.isBefore(end)) {
+                n - assigned
+            } else {
+                Math.round(n * (segMs / totalMs)).toInt().coerceIn(0, n - assigned)
+            }
+            val b = bucketOf(cursor, date, zone)
+            if (b != null) {
+                if (part > 0) addSteps(b, part, segEnd.toEpochMilli())
+                touchedToday = true
+            }
+            assigned += part
+            cursor = segEnd
+        }
+        return touchedToday
     }
 
     fun hourSteps(h: Int) = (h * 4 until h * 4 + 4).sumOf { steps[it] }
@@ -68,12 +110,19 @@ object HealthLog {
     private const val PREFS = "log"
     private val zone get() = ZoneId.systemDefault()
 
+    internal fun resolveDay(previous: Day?, today: LocalDate): Day =
+        when {
+            previous?.date == today -> previous
+            previous?.date == today.minusDays(1) -> Day(today, asleep = previous.asleep)
+            else -> Day(today)
+        }
+
     @Synchronized
     fun today(context: Context): Day {
         val today = LocalDate.now(zone)
         val json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("day", null)
         val day = json?.let { runCatching { decode(JSONObject(it)) }.getOrNull() }
-        return if (day?.date == today) day else Day(today)
+        return resolveDay(day, today)
     }
 
     @Synchronized

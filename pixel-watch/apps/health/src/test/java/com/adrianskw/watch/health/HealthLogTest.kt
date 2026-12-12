@@ -105,5 +105,36 @@ class HealthLogTest {
             listOf("android.permission.ACTIVITY_RECOGNITION", "android.permission.health.READ_HEART_RATE"),
             tilePermissionsForSdk(36),
         )
+        assertEquals(null, backgroundPermissionForSdk(32))
+        assertEquals("android.permission.BODY_SENSORS_BACKGROUND", backgroundPermissionForSdk(34))
+        assertEquals("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND", backgroundPermissionForSdk(36))
+    }
+
+    @Test
+    fun resolveDayCarriesYesterdayAsleepAcrossMidnightAndSplitsStepIntervalsAcrossHours() {
+        val yesterday = LocalDate.parse("2026-12-05")
+        val today = LocalDate.parse("2026-12-06")
+        val sleeping = Day(yesterday, asleep = true)
+        val rolled = HealthLog.resolveDay(sleeping, today)
+        assertEquals(today, rolled.date)
+        assertEquals(true, rolled.asleep)
+
+        val staleDay = Day(yesterday.minusDays(2), asleep = true)
+        assertEquals(false, HealthLog.resolveDay(staleDay, today).asleep)
+
+        val day = Day(today)
+        day.addSteps(10, 0, 1_000L)
+        day.addSteps(10, -5, 1_000L)
+        assertEquals(0, day.steps[10])
+
+        val touched = day.addStepInterval(
+            at("2026-12-06", "09:45", -8),
+            at("2026-12-06", "10:15", -8),
+            200,
+            la,
+        )
+        assertEquals(true, touched)
+        assertEquals(100, day.hourSteps(9))
+        assertEquals(100, day.hourSteps(10))
     }
 }

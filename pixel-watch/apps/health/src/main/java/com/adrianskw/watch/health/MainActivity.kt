@@ -47,7 +47,7 @@ fun SetupScreen() {
         missing = context.missingPermissions()
         context.startRecording()
         TileService.getUpdater(context.applicationContext).requestUpdate(HealthTileService::class.java)
-        if (missing.isEmpty() && !background) askBackground.launch(BACKGROUND_PERMISSION)
+        if (missing.isEmpty() && !background) BACKGROUND_PERMISSION?.let { askBackground.launch(it) }
     }
     val day = remember { HealthLog.today(context) }
     val listState = rememberTransformingLazyColumnState()
@@ -74,7 +74,11 @@ fun SetupScreen() {
                         item {
                             Button(
                                 onClick = {
-                                    if (missing.isNotEmpty()) ask.launch(missing.toTypedArray()) else askBackground.launch(BACKGROUND_PERMISSION)
+                                    if (missing.isNotEmpty()) {
+                                        ask.launch(missing.toTypedArray())
+                                    } else {
+                                        BACKGROUND_PERMISSION?.let { askBackground.launch(it) }
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 label = { Text("Allow") },

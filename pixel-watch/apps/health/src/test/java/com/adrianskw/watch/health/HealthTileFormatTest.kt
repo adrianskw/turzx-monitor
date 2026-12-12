@@ -22,6 +22,10 @@ class HealthTileFormatTest {
         assertEquals(SedentarySummary("Asleep  ·  0 of 2 hrs active", warn = false),
             sedentarySummary(asleep, millis(10), 10, ZoneOffset.UTC))
 
+        val midnightAsleep = Day(date, since = 0L, asleep = true)
+        assertEquals(SedentarySummary("Asleep", warn = false),
+            sedentarySummary(midnightAsleep, millis(0, 5), 0, ZoneOffset.UTC))
+
         val moving = Day(date, since = millis(8), lastMove = millis(10, 12))
         assertEquals(SedentarySummary("Moving  ·  0 of 2 hrs active", warn = false),
             sedentarySummary(moving, millis(10, 15), 10, ZoneOffset.UTC))
