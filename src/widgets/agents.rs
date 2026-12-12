@@ -75,10 +75,16 @@ fn model_label(s: &Session) -> String {
             .join(" ")
     };
     // Claude: "opus-5-5" or "opus-5-5-20260101" or "opus-4-20250514" -> "Opus 5.5" / "Opus 4"
-    let base_model = m.strip_suffix("[1m]").unwrap_or(m);
+    let base_model = m
+        .strip_suffix("[1m]")
+        .or_else(|| m.strip_suffix("[1M]"))
+        .unwrap_or(m);
     let parts: Vec<&str> = base_model.split('-').collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit());
     if !parts.is_empty() && matches!(parts[0], "opus" | "sonnet" | "haiku") {
+        if parts.len() == 2 && digits(parts[1]) {
+            return format!("{} {}", words(parts[0]), parts[1]);
+        }
         if parts.len() >= 3
             && digits(parts[1])
             && digits(parts[2])
@@ -91,9 +97,12 @@ fn model_label(s: &Session) -> String {
             return format!("{} {}", words(parts[0]), parts[1]);
         }
     }
-    match ["gpt-", "gemini-"].iter().find_map(|p| m.strip_prefix(p)) {
+    match ["gpt-", "gemini-"]
+        .iter()
+        .find_map(|p| base_model.strip_prefix(p))
+    {
         Some(rest) => words(rest),
-        None => m.into(),
+        None => base_model.into(),
     }
 }
 
@@ -384,9 +393,9 @@ impl Agents {
         {
             return Err("row_height must be a positive integer".into());
         }
-        if matches!(opts.get("max_rows"), Some(v) if !matches!(v, toml::Value::Integer(n) if *n >= 0))
+        if matches!(opts.get("max_rows"), Some(v) if !matches!(v, toml::Value::Integer(n) if *n > 0))
         {
-            return Err("max_rows must be a nonnegative integer".into());
+            return Err("max_rows must be a positive integer".into());
         }
         // "auto": Claude Code's autoCompactWindow from ~/.claude/settings.json (compaction
         // fires there, so that is the usable window), else 1M
@@ -587,7 +596,7 @@ impl Agents {
             t.muted,
         );
 
-        let rows = ((h - y - 50.0) / 32.0).floor() as i64;
+        let rows = (((h - y - 50.0) / 32.0).floor() as i64).max(1);
         let f = regular(20.0);
         if st.active.is_empty() {
             d.text(pad, y + 50.0, "no active agents", &f, t.muted);
@@ -657,7 +666,7 @@ impl Agents {
         let (name_f, sub_f) = (bold(18.0), regular(14.0));
         let rings = self.opts.truthy("cache_ring", false);
         let row_h = 36.0;
-        let rows = ((h - 2.0 * y + 4.0) / row_h).floor() as i64;
+        let rows = (((h - 2.0 * y + 4.0) / row_h).floor() as i64).max(1);
         if st.active.is_empty() {
             d.text(
                 left,
@@ -892,8 +901,8 @@ impl Agents {
         }
         let now_mono = util::mono();
         let mut cached = self.settings.lock().unwrap();
-        if cached.0.is_none() && now_mono < cached.2 {
-            return None;
+        if now_mono < cached.2 {
+            return cached.1;
         }
         let path = claude_settings();
         let read = || -> Option<(i128, Option<i64>)> {
@@ -988,8 +997,10 @@ impl Agents {
             (c.to_string(), t.muted)
         };
         d.text_right(right, cy - (c0 + c1) / 2.0, &caption, &cap_f, cap_color);
-        let end = right - cap_f.length("spin up another?") - 16.0; // the caption's widest
-        let length = 14.0 + (end - left - 14.0) * grown.min(1.0);
+        let cap_w = cap_f.length(&caption).max(cap_f.length("spin up another?"));
+        let end = right - cap_w - 16.0;
+        let span = (end - left - 14.0).max(0.0);
+        let length = 14.0 + span * grown.min(1.0);
         let leaf = blend(t.green, t.yellow, (grown - 1.0).clamp(0.0, 1.0)); // yellows over its 2nd stint
         let stem = blend(t.card, leaf, 0.7);
         let wave = |x: f64| cy + 3.0 * ((x - left) / 17.0).sin();
@@ -1170,7 +1181,7 @@ impl Agents {
             let tops = spread(pad, h - pad, &groups, None, 2.0, None);
             if vine {
                 let span = tops[0][1] as f64 + heights[1] - tops[0][0] as f64;
-                let vine_x = left + (px(span).clamp(1, BIG_ICON) + px(14.0 * k)) as f64;
+                let vine_x = Self::big_text_x(left, span, k);
                 self.draw_vine(d, st, vine_x, right, tops[0][3] as f64, vine_h);
             }
             for (s, g) in st.active[..n].iter().zip(&tops) {
@@ -1193,7 +1204,7 @@ impl Agents {
             let block_tops = even(y, bottom, &heights);
             if let Some(vy) = vine_y {
                 let span = block_tops[1] + heights[1] - block_tops[0];
-                let vine_x = left + (px(span).clamp(1, BIG_ICON) + px(14.0 * k)) as f64;
+                let vine_x = Self::big_text_x(left, span, k);
                 self.draw_vine(d, st, vine_x, right, vy, vine_h);
             }
             self.draw_big(
@@ -1220,6 +1231,10 @@ impl Agents {
                 &even(y + i * half, y + (i + 1.0) * half, &heights),
             );
         }
+    }
+
+    fn big_text_x(left: f64, span: f64, k: f64) -> f64 {
+        left + (px(span).clamp(1, BIG_ICON) + px(14.0 * k)) as f64
     }
 
     /// (name, mid, mid bold, bar, bar gap) for draw_big at scale k.
@@ -1266,7 +1281,7 @@ impl Agents {
         let icon = px(span).clamp(1, BIG_ICON);
         d.icon(left, px(tops[0] + (span - icon as f64) / 2.0) as f64, &s.tool, icon, 1.0);
         self.status(d, st, right, ny, s, &name_f);
-        let text_x = left + (icon + px(14.0 * k)) as f64;
+        let text_x = Self::big_text_x(left, span, k);
         let name_right = right - self.status_width(st, s, &name_f) - 14.0;
         let name_color = if self.opts.truthy("context_colors", false) {
             self.context_color(&t, s)
@@ -1354,7 +1369,7 @@ impl Agents {
         let mut row_h = base_h as f64;
         let name_f = font(px(row_h * 0.64) as f64, &self.name_weight);
         let tok_f = regular(px(row_h * 0.57) as f64);
-        let rows = ((h - 2.0 * y + 6.0) / row_h).floor() as i64;
+        let rows = (((h - 2.0 * y + 6.0) / row_h).floor() as i64).max(1);
         if n == 0 {
             d.text(
                 left,
@@ -1365,11 +1380,11 @@ impl Agents {
             );
             return;
         }
-        let cap = o.int("max_rows", rows); // e.g. 5: at most 5 sessions, or 4 + "+N more"
-        let shown = if n as i64 <= cap.min(rows) {
+        let cap = o.int("max_rows", rows).clamp(1, rows); // e.g. 5: at most 5 sessions, or 4 + "+N more"
+        let shown = if n as i64 <= cap {
             &st.active[..]
         } else {
-            head(&st.active, cap.min(rows) - 1)
+            head(&st.active, cap - 1)
         };
         let more_row = (shown.len() < n) as usize;
         if o.truthy("spread", false) {
@@ -1491,16 +1506,18 @@ impl Agents {
                 more += &format!(" · {n} agents");
             }
             let ry = row_y[shown.len()];
-            d.text(left + 36.0, ry, &more, &name_f, t.muted);
+            let more_x = left + 36.0;
+            d.text(more_x, ry, &more, &name_f, t.muted);
             if o.truthy("summary", false) {
-                self.draw_summary(d, st, status_right, ry, &name_f);
+                let min_x = more_x + name_f.length(&more) + 12.0;
+                self.draw_summary(d, st, status_right, min_x, ry, &name_f);
             }
         }
     }
 
     /// Right side of the "+N more" row, over all sessions: how many are working (green
     /// dot), then how many run each tool, e.g. "✳ 5  ⌨ 3  ● 2".
-    fn draw_summary(&self, d: &mut D, st: &State, right: f64, y: f64, f: &Font) {
+    fn draw_summary(&self, d: &mut D, st: &State, right: f64, min_x: f64, y: f64, f: &Font) {
         let t = d.t.clone();
         let now = self.now(st);
         let working = st
@@ -1511,6 +1528,10 @@ impl Agents {
         let mut x = right;
         if working > 0 {
             let n = working.to_string();
+            let next_x = x - f.length(&n) - 7.0 - f.length(DOT);
+            if next_x < min_x {
+                return;
+            }
             d.text_right(x, y, &n, f, t.text);
             x -= f.length(&n) + 7.0;
             d.text_right(x, y, DOT, f, t.green);
@@ -1522,8 +1543,12 @@ impl Agents {
                 continue;
             }
             let n = count.to_string();
+            let icon_x = x - f.length(&n) - 26.0;
+            if icon_x < min_x {
+                break;
+            }
             d.text_right(x, y, &n, f, t.text);
-            x -= f.length(&n) + 26.0;
+            x = icon_x;
             d.icon(x, y + 2.0, tool, 20, 1.0);
             x -= 16.0;
         }
@@ -1737,6 +1762,9 @@ mod tests {
         assert_eq!(label("opus-5-5-20260101"), "Opus 5.5");
         assert_eq!(label("claude-opus-4-20250514"), "Opus 4");
         assert_eq!(label("claude-opus-4-5[1m]"), "Opus 4.5");
+        assert_eq!(label("claude-sonnet-4"), "Sonnet 4");
+        assert_eq!(label("gpt-6.2-astra[1m]"), "6.2 Astra");
+        assert_eq!(label("other-model[1M]"), "other-model");
         assert_eq!(label("gpt-6.2-astra"), "6.2 Astra");
         assert_eq!(label("gemini-4-hydrogen"), "4 Hydrogen");
         assert_eq!(label("gemini-3.8-flash"), "3.8 Flash");
@@ -1964,5 +1992,11 @@ mod tests {
         let mut dim = Image::rgb(800, 208, [0, 0, 0]);
         dense.draw(&mut D::on(&mut dim, false), 800, 208);
         assert!(dim.data.iter().any(|&v| v > 0));
+
+        assert!(Agents::new(Opts(toml::from_str("max_rows = 0").unwrap())).is_err());
+        let narrow = make_agents("stats = \"none\"\nrows = \"single\"\nsummary = true\nmax_rows = 1");
+        narrow.sample();
+        let mut n_im = Image::rgb(120, 50, [0, 0, 0]);
+        narrow.draw(&mut D::on(&mut n_im, false), 120, 50);
     }
 }

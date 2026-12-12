@@ -20,7 +20,7 @@
 //! how many widgets show token data.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +33,7 @@ pub const MAX_RATE_MINUTES: f64 = 1440.0;
 const LIVE_GRACE: f64 = 60.0; // seconds a session with no live process stays listed (a run just ending)
 const EVENT_SECONDS: f64 = MAX_RATE_MINUTES * 60.0;
 const FINGERPRINT_BYTES: u64 = 256;
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const INTERRUPTED: &str = "[Request interrupted by user";
 const CLEAR: &str = "<command-name>/clear</command-name>";
 const CLEAR_SLACK: f64 = 10.0; // seconds between /clear and the replaced log's last write
@@ -448,11 +449,14 @@ fn turn_update(
         Some(Value::String(s)) => s.clone(),
         _ => blocks
             .iter()
-            .map(|c| py_str(c.get("text").unwrap_or(&Value::String(String::new()))))
+            .filter_map(|c| {
+                let t = py_str(c.get("text").unwrap_or(&Value::String(String::new())));
+                (!t.is_empty()).then_some(t)
+            })
             .collect::<Vec<_>>()
             .join(" "),
     };
-    if kind == Some("user") && text.starts_with(INTERRUPTED) {
+    if kind == Some("user") && text.trim_start().starts_with(INTERRUPTED) {
         (s.turn_open, s.pending) = (false, Vec::new());
     } else if prompt {
         (s.turn_open, s.pending) = (true, Vec::new());
@@ -715,9 +719,20 @@ fn agy_plan_execute(note: &str) -> bool {
 
 /// App annotations can have more protobuf fields after the quoted title on the same line.
 fn agy_title(note: &str) -> Option<String> {
-    let value = note.lines().find_map(|line| {
-        line.trim_start().strip_prefix("title")?.trim_start().strip_prefix(':')
-    })?.trim_start();
+    let value = note
+        .lines()
+        .find_map(|line| {
+            for (idx, _) in line.match_indices("title") {
+                let prefix_ok = idx == 0 || line.as_bytes()[idx - 1].is_ascii_whitespace();
+                if prefix_ok
+                    && let Some(rest) = line[idx + "title".len()..].trim_start().strip_prefix(':')
+                {
+                    return Some(rest);
+                }
+            }
+            None
+        })?
+        .trim_start();
     if let Some(Ok(title)) = serde_json::Deserializer::from_str(value)
         .into_iter::<String>()
         .next()
@@ -885,6 +900,9 @@ fn varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     for _ in 0..10 {
         let byte = *buf.get(*i)?;
         *i += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         if shift < 64 {
             v |= ((byte & 0x7F) as u64) << shift;
         }
@@ -1127,6 +1145,58 @@ fn glob_jsonl(root: &Path, depth: usize) -> Vec<PathBuf> {
         .collect()
 }
 
+fn read_bounded_line<R: BufRead>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<(usize, bool, bool)>> {
+    out.clear();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((total > 0).then_some((total, false, truncated)));
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(buf.len(), |p| p + 1);
+        let content_len = nl.unwrap_or(buf.len());
+        if out.len() < cap {
+            let room = cap - out.len();
+            let copy = content_len.min(room);
+            out.extend_from_slice(&buf[..copy]);
+            if content_len > room {
+                truncated = true;
+            }
+        } else if content_len > 0 {
+            truncated = true;
+        }
+        total += take;
+        r.consume(take);
+        if nl.is_some() {
+            return Ok(Some((total, true, truncated)));
+        }
+    }
+}
+
+/// Process each complete record before reading the next. Return the byte offset
+/// after the final newline so a partial last record can be retried on append.
+fn visit_complete_lines(
+    reader: &mut impl BufRead,
+    cap: usize,
+    mut visit: impl FnMut(&[u8]),
+) -> std::io::Result<u64> {
+    let mut line = Vec::new();
+    let mut committed = 0;
+    while let Some((bytes, true, truncated)) = read_bounded_line(reader, &mut line, cap)? {
+        committed += bytes as u64;
+        if !truncated {
+            visit(&line);
+        }
+    }
+    Ok(committed)
+}
+
 impl Inner {
     fn session(&mut self, tool: &str, path: &Path) -> usize {
         if let Some(i) = self.index.get(path) {
@@ -1145,10 +1215,8 @@ impl Inner {
         };
         let Ok(stat) = f.metadata() else { return false };
         let identity = (stat.dev(), stat.ino());
-        let mut replaced = s.identity.is_some()
-            && (Some(identity) != s.identity
-                || stat.size() < s.offset
-                || (stat.size() == s.size && ctime_ns(&stat) != s.ctime_ns));
+        let mut replaced =
+            s.identity.is_some() && (Some(identity) != s.identity || stat.size() < s.offset);
         let read_at = |f: &mut std::fs::File, at: u64, n: usize| -> Option<Vec<u8>> {
             f.seek(SeekFrom::Start(at)).ok()?;
             let mut buf = Vec::new();
@@ -1168,47 +1236,169 @@ impl Inner {
                 replaced = tail != s.tail;
             }
         }
-        if replaced {
-            // A replaced/truncated log is a new session, even at the same path.
-            let path = s.path.clone();
-            self.events.retain(|e| e.4 != path);
-            let s = &mut self.sessions[i];
-            *s = Session {
-                identity: s.identity,
-                size: s.size,
-                mtime_ns: s.mtime_ns,
-                ctime_ns: s.ctime_ns,
-                head: s.head.clone(),
-                tail: s.tail.clone(),
-                mtime: s.mtime,
-                file_mtime: s.file_mtime,
-                title: String::new(),
-                ..Session::new(&s.tool, s.path.clone())
-            };
-        }
-        let s = &mut self.sessions[i];
-        if f.seek(SeekFrom::Start(s.offset)).is_err() {
+        // Stage only parsed state. A failed read or fingerprint check can be
+        // retried from the old offset without double-counting token events.
+        let mut next = if replaced {
+            Session::new(&s.tool, s.path.clone())
+        } else {
+            s.clone()
+        };
+        let start_offset = next.offset;
+        if f.seek(SeekFrom::Start(start_offset)).is_err() {
             return false;
         }
-        let mut chunk = Vec::new();
-        if f.read_to_end(&mut chunk).is_err() {
-            return false;
-        }
-        let end = chunk.iter().rposition(|b| *b == b'\n');
-        let mut fingerprints = None;
-        if let Some(end) = end {
-            let committed = s.offset + end as u64 + 1;
-            let Some(head) = read_at(&mut f, 0, committed.min(FINGERPRINT_BYTES) as usize) else {
+        let s = &mut next;
+        let event_cutoff = now() - EVENT_SECONDS;
+        let path = s.path.clone();
+        let tool = s.tool.clone();
+        let mut new_events = Vec::new();
+        let reader = &mut BufReader::new((&f).take(stat.size().saturating_sub(start_offset)));
+        let consumed = visit_complete_lines(reader, MAX_LINE_BYTES, |raw_line| {
+            for line in raw_line.split(|b| *b == b'\r') {
+                let Ok(Value::Object(entry)) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                // A damaged record must not hide valid records later in the file.
+                let Ok(parsed) = (|| -> Result<_, Skip> {
+                    let cwd = match entry.get("cwd") {
+                        v if truthy(v) => v.cloned(),
+                        _ => dict(entry.get("payload"))?
+                            .get("cwd")
+                            .filter(|v| truthy(Some(v)))
+                            .cloned(),
+                    };
+                    let cwd = cwd
+                        .and_then(|v| v.as_str().map(String::from))
+                        .unwrap_or_default();
+                    let (ctx, window) = context(&tool, &entry)?;
+                    let (fresh, read, inp) = tokens(&tool, &entry)?;
+                    let has_usage = fresh != 0 || inp != 0;
+                    let has_ts = entry.get("timestamp").is_some_and(Value::is_string);
+                    let ts_ = if has_usage && has_ts {
+                        Some(ts(entry.get("timestamp"))?)
+                    } else {
+                        None
+                    };
+                    let prompt = if has_ts && is_prompt(&tool, &entry)? {
+                        Some(ts(entry.get("timestamp"))?)
+                    } else {
+                        None
+                    };
+                    let model = model(&tool, &entry)?;
+                    let effort = effort(&tool, &entry)?;
+                    let title = if type_is(&entry, "type", "custom-title") {
+                        entry.get("customTitle").cloned()
+                    } else {
+                        None
+                    };
+                    let cleared = if tool == "claude" && has_ts && is_clear(&entry)? {
+                        Some(ts(entry.get("timestamp"))?)
+                    } else {
+                        None
+                    };
+                    let active = if has_ts && !housekeeping(&tool, &entry) {
+                        Some(ts(entry.get("timestamp"))?)
+                    } else {
+                        None
+                    };
+                    Ok((
+                        cwd,
+                        ctx,
+                        window,
+                        (fresh, read, inp),
+                        ts_,
+                        prompt,
+                        model,
+                        effort,
+                        title,
+                        cleared,
+                        active,
+                    ))
+                })() else {
+                    continue;
+                };
+                let (
+                    cwd,
+                    ctx,
+                    window,
+                    (mut fresh, mut read, mut inp),
+                    ts_,
+                    prompt,
+                    model,
+                    effort,
+                    title,
+                    cleared,
+                    active,
+                ) = parsed;
+                if tool == "codex" && ts_.is_some() {
+                    (fresh, read, inp) = codex_delta(s, &entry, (fresh, read, inp));
+                }
+                if s.cwd.is_empty() {
+                    s.cwd = cwd;
+                }
+                if ctx != 0 {
+                    s.context = ctx; // latest turn wins: the current context size
+                }
+                if truthy(window.as_ref())
+                    && let Some(w) = window.as_ref().and_then(|w| w.as_i64())
+                {
+                    s.window = Some(w);
+                }
+                if let Some(p) = prompt {
+                    s.turn_start = p;
+                }
+                let _ = turn_update(s, &tool, &entry, prompt.is_some()); // a malformed record only loses its turn-state hint
+                if !model.is_empty() {
+                    s.model = model;
+                }
+                if !effort.is_empty() {
+                    s.effort = effort;
+                }
+                if tool == "codex" && type_is(&entry, "type", "session_meta") {
+                    let meta = as_dict(entry.get("payload"));
+                    let source = meta.and_then(|m| m.get("source"));
+                    s.subagent = meta.is_some_and(|m| truthy(m.get("parent_thread_id")))
+                        || source
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|o| o.contains_key("subagent"));
+                }
+                if let Some(c) = cleared {
+                    s.cleared_at = Some(c);
+                }
+                if let Some(a) = active {
+                    s.activity = s.activity.max(a);
+                }
+                if let Some(Value::String(t)) = title {
+                    s.title = t.trim().to_string(); // latest rename wins; an empty one clears it
+                }
+                if let Some(t) = ts_
+                    && (fresh != 0 || read != 0 || inp != 0)
+                {
+                    if t >= midnight {
+                        s.today += fresh;
+                        s.cache_read += read;
+                        s.input_total += inp;
+                    }
+                    if t >= event_cutoff {
+                        new_events.push((t, fresh, read, inp, path.clone()));
+                    }
+                }
+            }
+        });
+        let Ok(consumed) = consumed else { return false };
+        if consumed > 0 {
+            s.offset += consumed;
+            let count = s.offset.min(FINGERPRINT_BYTES) as usize;
+            let Some(head) = read_at(&mut f, 0, count) else {
                 return false;
             };
-            let Some(tail) = read_at(
-                &mut f,
-                committed.saturating_sub(FINGERPRINT_BYTES),
-                committed.min(FINGERPRINT_BYTES) as usize,
-            ) else {
+            let Some(tail) = read_at(&mut f, s.offset - count as u64, count) else {
                 return false;
             };
-            fingerprints = Some((head, tail));
+            if head.len() != count || tail.len() != count {
+                return false;
+            }
+            (s.head, s.tail) = (head, tail);
         }
         s.identity = Some(identity);
         s.size = stat.size();
@@ -1220,149 +1410,10 @@ impl Inner {
         } else {
             s.file_mtime
         };
-        let Some(end) = end else { return true };
-        s.offset += end as u64 + 1;
-        (s.head, s.tail) = fingerprints.unwrap();
-        let event_cutoff = now() - EVENT_SECONDS;
-        let path = s.path.clone();
-        let tool = s.tool.clone();
-        let mut new_events = Vec::new();
-        for line in chunk[..end]
-            .split(|b| *b == b'\n')
-            .flat_map(|l| l.split(|b| *b == b'\r'))
-        {
-            let Ok(Value::Object(entry)) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            // A damaged record must not hide valid records later in the file.
-            let Ok(parsed) = (|| -> Result<_, Skip> {
-                let cwd = match entry.get("cwd") {
-                    v if truthy(v) => v.cloned(),
-                    _ => dict(entry.get("payload"))?
-                        .get("cwd")
-                        .filter(|v| truthy(Some(v)))
-                        .cloned(),
-                };
-                let cwd = cwd
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_default();
-                let (ctx, window) = context(&tool, &entry)?;
-                let (fresh, read, inp) = tokens(&tool, &entry)?;
-                let has_usage = fresh != 0 || inp != 0;
-                let has_ts = entry.contains_key("timestamp");
-                let ts_ = if has_usage && has_ts {
-                    Some(ts(entry.get("timestamp"))?)
-                } else {
-                    None
-                };
-                let prompt = if has_ts && is_prompt(&tool, &entry)? {
-                    Some(ts(entry.get("timestamp"))?)
-                } else {
-                    None
-                };
-                let model = model(&tool, &entry)?;
-                let effort = effort(&tool, &entry)?;
-                let title = if type_is(&entry, "type", "custom-title") {
-                    entry.get("customTitle").cloned()
-                } else {
-                    None
-                };
-                let cleared = if tool == "claude" && is_clear(&entry)? {
-                    Some(ts(entry.get("timestamp"))?)
-                } else {
-                    None
-                };
-                let active = if has_ts && !housekeeping(&tool, &entry) {
-                    Some(ts(entry.get("timestamp"))?)
-                } else {
-                    None
-                };
-                Ok((
-                    cwd,
-                    ctx,
-                    window,
-                    (fresh, read, inp),
-                    ts_,
-                    prompt,
-                    model,
-                    effort,
-                    title,
-                    cleared,
-                    active,
-                ))
-            })() else {
-                continue;
-            };
-            let (
-                cwd,
-                ctx,
-                window,
-                (mut fresh, mut read, mut inp),
-                ts_,
-                prompt,
-                model,
-                effort,
-                title,
-                cleared,
-                active,
-            ) = parsed;
-            if tool == "codex" && ts_.is_some() {
-                (fresh, read, inp) = codex_delta(s, &entry, (fresh, read, inp));
-            }
-            if s.cwd.is_empty() {
-                s.cwd = cwd;
-            }
-            if ctx != 0 {
-                s.context = ctx; // latest turn wins: the current context size
-            }
-            if truthy(window.as_ref())
-                && let Some(w) = window.as_ref().and_then(|w| w.as_i64()) {
-                    s.window = Some(w);
-                }
-            if let Some(p) = prompt {
-                s.turn_start = p;
-            }
-            let _ = turn_update(s, &tool, &entry, prompt.is_some()); // a malformed record only loses its turn-state hint
-            if !model.is_empty() {
-                s.model = model;
-            }
-            if !effort.is_empty() {
-                s.effort = effort;
-            }
-            if tool == "codex" && type_is(&entry, "type", "session_meta") {
-                let meta = as_dict(entry.get("payload"));
-                let source = meta.and_then(|m| m.get("source"));
-                s.subagent = meta.is_some_and(|m| truthy(m.get("parent_thread_id")))
-                    || source
-                        .and_then(|v| v.as_object())
-                        .is_some_and(|o| o.contains_key("subagent"));
-            }
-            if let Some(c) = cleared {
-                s.cleared_at = Some(c);
-            }
-            if let Some(a) = active {
-                s.activity = s.activity.max(a);
-            }
-            if let Some(Value::String(t)) = title {
-                s.title = t.trim().to_string(); // latest rename wins; an empty one clears it
-            }
-            if let Some(t) = ts_
-                && (fresh != 0 || read != 0 || inp != 0) {
-                    if t >= midnight {
-                        s.today += fresh;
-                        s.cache_read += read;
-                        s.input_total += inp;
-                    }
-                    if t >= event_cutoff {
-                        new_events.push((t, fresh, read, inp, path.clone()));
-                    }
-                }
+        if replaced {
+            self.events.retain(|event| event.4 != path);
         }
-        s.mtime = if s.activity != 0.0 {
-            s.activity
-        } else {
-            s.file_mtime
-        };
+        self.sessions[i] = next;
         self.events.extend(new_events);
         true
     }
@@ -1423,7 +1474,7 @@ impl Inner {
             let launch_effort = launch.as_ref().and_then(|l| flag(&l.args, "--effort"));
             if let Some(name) = &s.agy_model {
                 (s.model, s.effort, s.orchestrator) = agy_model(name);
-                s.orchestrator |= s.agy_orchestrator;
+                s.orchestrator |= s.agy_orchestrator || note_pe;
                 if s.effort.is_empty() {
                     s.effort = launch_effort.unwrap_or_default();
                 }
@@ -1450,15 +1501,18 @@ impl Inner {
                 let key = (mtime_ns(&stat), stat.size());
                 if Some(key) != self.codex_index {
                     let mut names = HashMap::new();
-                    if let Ok(bytes) = std::fs::read(codex_index()) {
-                        for line in String::from_utf8_lossy(&bytes).lines() {
-                            if let Ok(Value::Object(e)) = serde_json::from_str::<Value>(line)
-                                && let Some(Value::String(id)) = e.get("id") {
-                                    names.insert(
-                                        id.clone(),
-                                        str_or_empty(e.get("thread_name")).trim().to_string(),
-                                    );
-                                }
+                    if let Ok(file) = std::fs::File::open(codex_index()) {
+                        let mut reader = BufReader::new(file);
+                        let mut line = Vec::new();
+                        while matches!(read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES), Ok(Some(_))) {
+                            if let Ok(Value::Object(e)) = serde_json::from_slice::<Value>(&line)
+                                && let Some(Value::String(id)) = e.get("id")
+                            {
+                                names.insert(
+                                    id.clone(),
+                                    str_or_empty(e.get("thread_name")).trim().to_string(),
+                                );
+                            }
                         }
                         (self.codex_names, self.codex_index) = (names, Some(key));
                     } else {
@@ -1504,17 +1558,28 @@ impl TokenLog {
         g.refreshed = now;
         let today = chrono::Local::now().date_naive();
         let midnight = local_ts(&today.and_hms_opt(0, 0, 0).unwrap());
+        let cutoff = midnight.min(now - EVENT_SECONDS);
         if Some(today) != g.day {
-            // new day: start counting from scratch and release previous day's capacity
+            // New day: zero per-day token totals without wiping active session state/offsets.
             g.day = Some(today);
-            g.sessions.clear();
+            g.sessions.retain(|s| s.file_mtime >= cutoff || (s.tool == "agy" && s.mtime >= cutoff));
             g.sessions.shrink_to_fit();
             g.index.clear();
+            for s in &mut g.sessions {
+                s.today = 0;
+                s.cache_read = 0;
+                s.input_total = 0;
+            }
+            g.index = g
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| (s.path.clone(), idx))
+                .collect();
             g.index.shrink_to_fit();
-            g.events.clear();
+            g.events.retain(|e| e.0 >= now - EVENT_SECONDS);
             g.events.shrink_to_fit();
         }
-        let cutoff = midnight.min(now - EVENT_SECONDS);
         let candidates = glob_jsonl(&claude_dir(), 1)
             .into_iter()
             .map(|p| ("claude", p))
@@ -1547,6 +1612,9 @@ impl TokenLog {
 
     /// Rolling burn: fresh tokens per minute over the last `minutes`.
     pub fn rate(&self, minutes: f64) -> f64 {
+        if !minutes.is_finite() || minutes <= 0.0 {
+            return 0.0;
+        }
         let cutoff = now() - minutes * 60.0;
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.events
@@ -1892,6 +1960,28 @@ mod tests {
     }
 
     #[test]
+    fn log_records_are_consumed_before_reading_more_input() {
+        use std::cell::Cell;
+        use std::io::{self, Cursor};
+
+        struct InterruptedTail<'a>(&'a Cell<bool>);
+        impl Read for InterruptedTail<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                assert!(self.0.get(), "raw records accumulated before parsing");
+                Err(io::Error::other("log became unreadable"))
+            }
+        }
+        let parsed = Cell::new(false);
+        let input = Cursor::new(b"large record\nok\n").chain(InterruptedTail(&parsed));
+        let result = visit_complete_lines(&mut BufReader::new(input), 2, |line| {
+            assert_eq!(line, b"ok");
+            parsed.set(true);
+        });
+        assert!(parsed.get());
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn session_log_tailing_commits_complete_records_and_replaces_rotated_totals() {
         let path = test_db_path("tail").with_extension("jsonl");
         let replacement = path.with_extension("new");
@@ -2027,6 +2117,84 @@ mod tests {
         assert_eq!(agy_context(&too_big), None);
         let valid = pb_bytes(9, &pb_bytes(10, &[pb_int(1, 12345), pb_int(4, 1_000_000)].concat()));
         assert_eq!(agy_context(&valid), Some((12345, Some(1_000_000))));
+        // Reject 10th-byte varint with bits beyond bit 63
+        let mut overflow = [0x80u8; 10];
+        overflow[9] = 0x02;
+        assert_eq!(varint(&overflow, &mut 0), None);
+    }
+
+    #[test]
+    fn audit_hardening_covers_interrupted_tool_use_null_timestamp_ctime_oversize_and_midnight() {
+        // 1. [tool_result, text("[Request interrupted...]")] closes turn cleanly
+        let mut s = Session::new("claude", PathBuf::from("/tmp/claude_int.jsonl"));
+        s.turn_open = true;
+        s.pending_set("t1".into(), "Bash".into());
+        let interrupted_tool: Map<String, Value> = serde_json::from_str(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"},{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#,
+        )
+        .unwrap();
+        assert!(turn_update(&mut s, "claude", &interrupted_tool, false).is_ok());
+        assert!(!s.turn_open && s.pending.is_empty());
+
+        // 2. Same-size metadata-only touch (ctime change) does not wipe state; oversized line is skipped;
+        //    "timestamp": null does not drop cwd/model/context; rate(0.0) returns 0.0.
+        let dir = std::env::temp_dir().join(format!("turzx-agentlog-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude.jsonl");
+        let t_iso = chrono::DateTime::from_timestamp(now() as i64 - 5, 0)
+            .unwrap()
+            .to_rfc3339();
+        let line1 = format!(
+            r#"{{"type":"assistant","cwd":"/work","timestamp":"{t_iso}","message":{{"model":"claude-opus-4-6","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+        );
+        let null_ts = r#"{"type":"assistant","cwd":"/new","timestamp":null,"message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":20,"cache_read_input_tokens":100,"output_tokens":0}}}"#;
+        let big = format!(
+            "{{\"pad\":\"{}\"}}\n",
+            "x".repeat(MAX_LINE_BYTES + 128)
+        );
+        let line2 = format!(
+            r#"{{"type":"assistant","timestamp":"{t_iso}","message":{{"usage":{{"input_tokens":7,"output_tokens":3}}}}}}"#
+        );
+        std::fs::write(&path, format!("{line1}\n{null_ts}\n")).unwrap();
+
+        let log = TokenLog::new();
+        assert_eq!(log.rate(0.0), 0.0);
+        let midnight = local_ts(&chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap());
+        {
+            let mut g = log.inner.lock().unwrap();
+            let idx = g.session("claude", &path);
+            assert!(g.read_new(idx, midnight));
+            assert_eq!(g.sessions[idx].model, "claude-sonnet-4-6");
+            assert_eq!(g.sessions[idx].today, 15);
+            let old_offset = g.sessions[idx].offset;
+            g.sessions[idx].ctime_ns -= 1_000_000;
+            g.sessions[idx].turn_start = 12345.0;
+            assert!(g.read_new(idx, midnight));
+            assert_eq!(g.sessions[idx].offset, old_offset);
+            assert_eq!(g.sessions[idx].turn_start, 12345.0);
+
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(big.as_bytes()).unwrap();
+            f.write_all(format!("{line2}\n").as_bytes()).unwrap();
+            assert!(g.read_new(idx, midnight));
+            assert_eq!(g.sessions[idx].today, 25);
+        }
+
+        // 3. Inline agy title with leading prefix & midnight rollover preserves active turn_start while zeroing today.
+        assert_eq!(agy_title("id: 1 title: \"Inline Title\" extra: 2").as_deref(), Some("Inline Title"));
+        {
+            let mut g = log.inner.lock().unwrap();
+            g.day = chrono::NaiveDate::from_ymd_opt(2020, 1, 1);
+            g.sessions[0].file_mtime = now();
+            g.sessions[0].turn_start = 9999.0;
+        }
+        log.refresh();
+        let g = log.inner.lock().unwrap();
+        assert_eq!(g.sessions[0].today, 0);
+        assert_eq!(g.sessions[0].turn_start, 9999.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
