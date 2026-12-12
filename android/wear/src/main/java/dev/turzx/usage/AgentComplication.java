@@ -37,6 +37,10 @@ abstract class AgentComplication extends ComplicationDataSourceService {
     public void onComplicationRequest(@NonNull ComplicationRequest request,
                                       @NonNull ComplicationRequestListener listener) {
         try {
+            if (request.getComplicationType() != ComplicationType.SHORT_TEXT) {
+                listener.onComplicationData(new NoDataComplicationData());
+                return;
+            }
             var reading = WatchStore.read(this);
             if (reading.state().isEmpty()) {
                 WatchStore.hydrate(this);
@@ -65,7 +69,8 @@ abstract class AgentComplication extends ComplicationDataSourceService {
 
     static Decision decide(WatchStore.Reading reading, boolean waitingOnly) {
         var snapshot = reading.snapshot();
-        if (snapshot == null || reading.stale() || snapshot.agentsStale || snapshot.agentObservedAt == 0) {
+        if (snapshot == null || reading.stale() || reading.fetchedAt() <= 0
+                || snapshot.agentsStale || snapshot.agentObservedAt == 0) {
             return new Decision(Kind.NONE, 0, 0, null, 0L);
         }
         var counts = snapshot.agentCounts;
@@ -92,7 +97,7 @@ abstract class AgentComplication extends ComplicationDataSourceService {
             case WAITING_ONE -> {
                 String text = getString(R.string.complication_waiting_one, getString(decision.toolLabel()));
                 String title = (decision.topic() == null || decision.topic().isEmpty())
-                        ? getString(decision.toolLabel()) : decision.topic();
+                        ? null : decision.topic();
                 yield shortText(text, title)
                         .setValidTimeRange(TimeRange.before(Instant.ofEpochMilli(decision.validUntilMillis())))
                         .build();

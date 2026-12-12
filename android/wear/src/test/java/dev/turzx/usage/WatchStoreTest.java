@@ -1,6 +1,8 @@
 package dev.turzx.usage;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.json.JSONException;
 import org.junit.Test;
@@ -55,5 +57,29 @@ public class WatchStoreTest {
                 WatchStore.changesBetween(connected, disconnected, false, NOW));
         assertEquals(new WatchStore.Change(false, false, false),
                 WatchStore.changesBetween(connected, connected, false, NOW));
+
+        WatchStore.Reading longerHorizon = new WatchStore.Reading(working, WatchLink.CONNECTED, false, false,
+                FETCHED, RefreshCadence.DEFAULT_STALE_MILLIS + 60_000L, RefreshCadence.WAITING_EXPIRE_MILLIS);
+        assertEquals(new WatchStore.Change(true, true, true),
+                WatchStore.changesBetween(connected, longerHorizon, false, NOW));
+    }
+
+    @Test
+    public void evaluateReadingPreservesRawFetchedAtAcrossSlightSkewAndRejectsLargeFutureSkew()
+            throws JSONException {
+        String body = """
+                {"version":1,"usage":[],"agents":{"session_count":0,"sessions":[]}}
+                """;
+        long nowMs = FETCHED;
+        WatchStore.Reading slightFuture = WatchStore.evaluateReading(
+                WatchLink.CONNECTED, body, nowMs + 10_000L, 180_000L, 1_500_000L, false, nowMs);
+        assertFalse(slightFuture.stale());
+        assertEquals(nowMs + 10_000L, slightFuture.fetchedAt());
+        assertFalse(WatchText.hasUnavailableTimestamp(slightFuture.fetchedAt(), nowMs));
+
+        WatchStore.Reading farFuture = WatchStore.evaluateReading(
+                WatchLink.CONNECTED, body, nowMs + 120_000L, 180_000L, 1_500_000L, false, nowMs);
+        assertTrue(farFuture.stale());
+        assertTrue(WatchText.hasUnavailableTimestamp(farFuture.fetchedAt(), nowMs));
     }
 }

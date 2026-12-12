@@ -29,22 +29,27 @@ final class WatchStore {
     private static final Object STORE_LOCK = new Object();
 
     static Reading read(Context context) {
-        SharedPreferences store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String state = store.getString(WatchLink.STATE, "");
-        // The phone's clock may run slightly ahead; a reading up to a minute "from the future" is fresh.
-        long now = System.currentTimeMillis();
-        long fetchedAt = store.getLong(WatchLink.FETCHED_AT, 0);
-        long age = now - fetchedAt;
-        if (age < 0 && age > -RefreshCadence.MINUTE_MILLIS) {
-            fetchedAt = now;
-            age = 0;
+        synchronized (STORE_LOCK) {
+            SharedPreferences store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            return evaluateReading(
+                    store.getString(WatchLink.STATE, ""),
+                    store.getString(WatchLink.BODY, null),
+                    store.getLong(WatchLink.FETCHED_AT, 0),
+                    store.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS),
+                    store.getLong(WatchLink.WAITING_MAX_AGE, RefreshCadence.WAITING_EXPIRE_MILLIS),
+                    store.getBoolean(WatchLink.FAILED, false),
+                    System.currentTimeMillis());
         }
-        long maxAge = store.getLong(WatchLink.MAX_AGE, RefreshCadence.DEFAULT_STALE_MILLIS);
-        long waitingMaxAge = store.getLong(WatchLink.WAITING_MAX_AGE, RefreshCadence.WAITING_EXPIRE_MILLIS);
-        boolean failed = store.getBoolean(WatchLink.FAILED, false);
-        boolean stale = failed || age < 0 || age >= maxAge;
-        boolean waitingStale = failed || age < 0 || age >= waitingMaxAge;
-        String body = store.getString(WatchLink.BODY, null);
+    }
+
+    static Reading evaluateReading(String state, String body, long fetchedAt, long maxAge,
+                                   long waitingMaxAge, boolean failed, long now) {
+        // The phone's clock may run slightly ahead; a reading up to a minute "from the future" is fresh,
+        // while keeping the raw fetchedAt timestamp intact.
+        long age = now - fetchedAt;
+        long effectiveAge = (age < 0 && age > -RefreshCadence.MINUTE_MILLIS) ? 0 : age;
+        boolean stale = failed || effectiveAge < 0 || effectiveAge >= maxAge;
+        boolean waitingStale = failed || effectiveAge < 0 || effectiveAge >= waitingMaxAge;
         if (body != null && WatchLink.CONNECTED.equals(state)) {
             try {
                 return new Reading(UsageSnapshot.parse(body), state, stale, waitingStale,
@@ -89,6 +94,8 @@ final class WatchStore {
         boolean statusChanged = userAck
                 || !next.state().equals(prev.state())
                 || prev.stale() != next.stale()
+                || prev.maxAge() != next.maxAge()
+                || prev.waitingMaxAge() != next.waitingMaxAge()
                 || (prev.snapshot() == null) != (next.snapshot() == null);
         boolean usageChanged = statusChanged
                 || (next.snapshot() != null && next.snapshot().usageChangedFrom(prev.snapshot(), nowSec));
@@ -166,6 +173,10 @@ final class WatchStore {
             Log.w(TAG, "no connected phone", error);
             EventLog.log(app, "watch", "refresh.request.fail", "tap", tap, "view", view,
                     "error", error.getClass().getSimpleName());
+            if (onComplete != null) {
+                onComplete.run();
+            }
+        }).addOnCanceledListener(() -> {
             if (onComplete != null) {
                 onComplete.run();
             }

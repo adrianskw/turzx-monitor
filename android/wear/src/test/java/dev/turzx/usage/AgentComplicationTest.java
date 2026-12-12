@@ -65,5 +65,12 @@ public class AgentComplicationTest {
         assertEquals(Kind.NONE, AgentComplication.decide(
                 reading(snapshotWithSessions("[]", false, 0L), false, false), false).kind());
         assertEquals(Kind.NONE, AgentComplication.decide(reading(null, true, true), false).kind());
+
+        WatchStore.Reading missingFetchedAt = new WatchStore.Reading(
+                snapshotWithSessions("""
+                        [{"tool":"codex","status":"working","topic":"Build","since":1764599900}]
+                        """, false, 1_764_600_000L),
+                WatchLink.CONNECTED, false, false, 0L, MAX_AGE, WAITING_MAX_AGE);
+        assertEquals(Kind.NONE, AgentComplication.decide(missingFetchedAt, false).kind());
     }
 }

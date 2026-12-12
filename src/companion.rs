@@ -1,8 +1,9 @@
 //! Opt-in, read-only HTTPS feed for the phone. Requests use the widgets' cached state.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,14 +68,23 @@ pub(crate) fn missing_widgets<'a>(
 
 /// Binds the listener, retrying while the address is missing (e.g. a VPN such as Tailscale
 /// that comes up after Turzx starts). Logs the first failure and the eventual success.
-fn bind(addr: SocketAddr) -> TcpListener {
+fn bind(addr: SocketAddr, shared: &Shared) -> Option<TcpListener> {
     const RETRY: Duration = Duration::from_secs(10);
     let mut waiting = false;
     loop {
+        if !crate::app::RUNNING.load(Ordering::SeqCst) {
+            return None;
+        }
+        {
+            let g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return None;
+            }
+        }
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 crate::log::info(&format!("phone feed listening on {addr}"));
-                return listener;
+                return Some(listener);
             }
             Err(e) if !waiting => {
                 crate::log::warning(&format!("phone bind {addr}: {e}; retrying every 10 s"));
@@ -82,12 +92,16 @@ fn bind(addr: SocketAddr) -> TcpListener {
             }
             Err(_) => {}
         }
-        std::thread::sleep(RETRY);
+        let g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return None;
+        }
+        let _ = shared.cv.wait_timeout(g, RETRY);
     }
 }
 
 pub(crate) fn config_path(preview: bool) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("TURZX_PHONE_DIR") {
+    if let Some(dir) = std::env::var_os("TURZX_PHONE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".turzx-phone");
@@ -107,6 +121,9 @@ struct WaitState {
     away: bool,
     closed: bool,
     waiter_gen: u64,
+    /// The newest wait from each client address. A client's new wait supersedes its own
+    /// older one (left behind by a dropped connection), never another device's.
+    latest_wait: HashMap<IpAddr, u64>,
     active_waiters: usize,
     last_state: AgentFeedState,
     pending_waiting_since: Option<Instant>,
@@ -122,10 +139,25 @@ impl WaitState {
             away: false,
             closed: false,
             waiter_gen: 0,
+            latest_wait: HashMap::new(),
             active_waiters: 0,
             last_state: AgentFeedState::default(),
             pending_waiting_since: None,
             pending_routine_since: None,
+        }
+    }
+
+    /// A new wait from `peer`: it supersedes that client's older wait, if any.
+    fn register_wait(&mut self, peer: IpAddr) -> u64 {
+        self.waiter_gen = self.waiter_gen.wrapping_add(1);
+        self.latest_wait.insert(peer, self.waiter_gen);
+        self.waiter_gen
+    }
+
+    /// A wait ended; forget it unless the client has already sent a newer one.
+    fn finish_wait(&mut self, peer: IpAddr, my_gen: u64) {
+        if self.latest_wait.get(&peer) == Some(&my_gen) {
+            self.latest_wait.remove(&peer);
         }
     }
 
@@ -195,6 +227,7 @@ enum WaitDecision {
 
 fn wait_decision(
     state: &WaitState,
+    peer: IpAddr,
     my_gen: u64,
     client_epoch: Option<&str>,
     client_rev: Option<u64>,
@@ -204,7 +237,7 @@ fn wait_decision(
     if state.closed {
         return WaitDecision::Shutdown;
     }
-    if my_gen != state.waiter_gen {
+    if state.latest_wait.get(&peer) != Some(&my_gen) {
         return WaitDecision::Superseded;
     }
     if client_epoch != Some(state.epoch.as_str()) {
@@ -360,7 +393,9 @@ impl Companion {
         std::thread::Builder::new()
             .name("turzx-phone".into())
             .spawn(move || {
-                let listener = bind(addr);
+                let Some(listener) = bind(addr, &accept_shared) else {
+                    return;
+                };
                 for socket in listener.incoming() {
                     match socket {
                         Ok(socket) => {
@@ -452,6 +487,19 @@ fn snapshot(sources: &Mutex<Sources>, epoch: &str, rev: u64) -> Value {
     })
 }
 
+/// Where the event log lives. None under test: the tests run real requests, which would
+/// otherwise land in the user's own log beside the live service's.
+fn event_log_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|dir| dir.join("turzx"))
+}
+
 /// The phone feed's half of the event log the phone and watch apps keep (see android/README.md):
 /// one tab-separated line per request in `$XDG_STATE_HOME/turzx/events.log` (wall-clock ms,
 /// component, event, fields), rotated to `events.1.log` at 1 MB (about two weeks). Diagnostics only: errors are
@@ -459,14 +507,9 @@ fn snapshot(sources: &Mutex<Sources>, epoch: &str, rev: u64) -> Value {
 fn record_event(event: &str) {
     const MAX_BYTES: u64 = 1024 * 1024;
     static LOG_LOCK: Mutex<()> = Mutex::new(());
-    let Some(dir) = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-    else {
+    let Some(dir) = event_log_dir() else {
         return;
     };
-    let dir = dir.join("turzx");
     let path = dir.join("events.log");
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_BYTES) {
@@ -644,6 +687,9 @@ fn handle(
 ) -> io::Result<()> {
     let started = Instant::now();
     let timeout = Duration::from_secs(3);
+    let peer = socket
+        .peer_addr()
+        .map_or(IpAddr::from([0, 0, 0, 0]), |a| a.ip());
     socket.set_write_timeout(Some(timeout))?;
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
     let mut stream = StreamOwned::new(conn, socket);
@@ -722,12 +768,11 @@ fn handle(
                 if g.active_waiters >= MAX_ACTIVE_WAITERS {
                     (0, true)
                 } else {
-                    g.waiter_gen = g.waiter_gen.wrapping_add(1);
                     g.active_waiters += 1;
-                    shared.cv.notify_all();
-                    (g.waiter_gen, false)
+                    (0, false)
                 }
             };
+            let _ = my_gen;
             if busy {
                 let sent = write_json_response(&mut stream, "503 Service Unavailable", "{}");
                 record_event(&format!(
@@ -739,15 +784,28 @@ fn handle(
             }
             enable_tcp_keepalive(&stream.sock);
             let waiter_shared = shared.clone();
-            if std::thread::Builder::new()
+            let (tx_gen, rx_gen) = std::sync::mpsc::sync_channel::<u64>(1);
+            match std::thread::Builder::new()
                 .name("turzx-wait".into())
                 .spawn(move || {
                     let _guard = WaiterGuard(&waiter_shared);
-                    serve_wait(stream, &waiter_shared, my_gen, query, started);
-                })
-                .is_err()
-            {
-                WaiterGuard(shared);
+                    let Ok(my_gen) = rx_gen.recv() else {
+                        return;
+                    };
+                    serve_wait(stream, &waiter_shared, peer, my_gen, query, started);
+                }) {
+                Ok(_) => {
+                    let my_gen = {
+                        let mut g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+                        let gen_id = g.register_wait(peer);
+                        shared.cv.notify_all();
+                        gen_id
+                    };
+                    let _ = tx_gen.send(my_gen);
+                }
+                Err(_) => {
+                    WaiterGuard(shared);
+                }
             }
             Ok(())
         }
@@ -757,6 +815,7 @@ fn handle(
 fn serve_wait(
     mut stream: StreamOwned<ServerConnection, TcpStream>,
     shared: &Shared,
+    peer: IpAddr,
     my_gen: u64,
     query: WaitQuery,
     started: Instant,
@@ -764,9 +823,10 @@ fn serve_wait(
     let deadline = started + Duration::from_secs(query.hold_secs);
     let outcome = {
         let mut g = shared.wait.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
+        let outcome = loop {
             match wait_decision(
                 &g,
+                peer,
                 my_gen,
                 query.epoch.as_deref(),
                 query.rev,
@@ -784,7 +844,9 @@ fn serve_wait(
                     g = guard;
                 }
             }
-        }
+        };
+        g.finish_wait(peer, my_gen);
+        outcome
     };
 
     let _ = stream.sock.set_write_timeout(Some(Duration::from_secs(3)));
@@ -989,58 +1051,76 @@ mod tests {
         let mut st = WaitState::new("new-epoch".into());
         st.latest_rev = 0;
         st.released_rev = 0;
-        st.waiter_gen = 1;
+        let phone = IpAddr::from([100, 64, 0, 2]);
+        assert_eq!(st.register_wait(phone), 1);
         let now = Instant::now();
         let deadline = now + Duration::from_secs(900);
 
         // Client holding rev=90 from old epoch must wake immediately after desktop restart.
         assert_eq!(
-            wait_decision(&st, 1, Some("old-epoch"), Some(90), deadline, now),
+            wait_decision(&st, phone, 1, Some("old-epoch"), Some(90), deadline, now),
             WaitDecision::Send("epoch")
         );
 
         // Same epoch & matching rev parks until timeout or bump.
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            wait_decision(&st, phone, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Wait(Duration::from_secs(900))
         );
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), None, deadline, now),
+            wait_decision(&st, phone, 1, Some("new-epoch"), None, deadline, now),
             WaitDecision::Send("cursor")
         );
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, deadline),
+            wait_decision(&st, phone, 1, Some("new-epoch"), Some(0), deadline, deadline),
             WaitDecision::Send("timeout")
         );
 
         st.latest_rev = 1;
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            wait_decision(&st, phone, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Wait(Duration::from_secs(900)),
             "a held routine revision does not release the waiter"
         );
         st.released_rev = 1;
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            wait_decision(&st, phone, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Send("rev")
         );
 
-        // Newer waiter generation supersedes older parked waiter.
-        st.waiter_gen = 2;
+        // A newer wait from the same client supersedes its older parked one...
+        assert_eq!(st.register_wait(phone), 2);
         assert_eq!(
-            wait_decision(&st, 1, Some("new-epoch"), Some(0), deadline, now),
+            wait_decision(&st, phone, 1, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Superseded
         );
+        // ...but a second device's wait doesn't (they knocked each other off every second).
+        let tablet = IpAddr::from([100, 64, 0, 3]);
+        assert_eq!(st.register_wait(tablet), 3);
+        assert_eq!(
+            wait_decision(&st, phone, 2, Some("new-epoch"), Some(1), deadline, now),
+            WaitDecision::Wait(Duration::from_secs(900))
+        );
+        assert_eq!(
+            wait_decision(&st, tablet, 3, Some("new-epoch"), Some(1), deadline, now),
+            WaitDecision::Wait(Duration::from_secs(900))
+        );
+        // A superseded wait ending leaves the newer one; the last one ending clears its entry.
+        st.finish_wait(phone, 1);
+        assert_eq!(st.latest_wait.get(&phone), Some(&2));
+        st.finish_wait(phone, 2);
+        st.finish_wait(tablet, 3);
+        assert!(st.latest_wait.is_empty(), "entries outlive their waits");
         st.closed = true;
         assert_eq!(
-            wait_decision(&st, 2, Some("new-epoch"), Some(1), deadline, now),
+            wait_decision(&st, phone, 2, Some("new-epoch"), Some(1), deadline, now),
             WaitDecision::Shutdown
         );
 
         // Shutdown wakes remaining waiter.
         st.closed = true;
         assert_eq!(
-            wait_decision(&st, 2, Some("new-epoch"), Some(0), deadline, now),
+            wait_decision(&st, phone, 2, Some("new-epoch"), Some(0), deadline, now),
             WaitDecision::Shutdown
         );
     }
@@ -1156,6 +1236,11 @@ mod tests {
         let json: Value = serde_json::from_str(body).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["epoch"], "test-epoch");
+    }
+
+    #[test]
+    fn tests_stay_out_of_the_users_event_log() {
+        assert_eq!(event_log_dir(), None);
     }
 
     #[test]

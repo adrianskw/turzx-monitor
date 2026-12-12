@@ -172,6 +172,9 @@ public final class LiveWidgetRefresh extends Service {
                 stopSelf();
                 return START_NOT_STICKY;
             }
+            wake = getSystemService(PowerManager.class)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turzx:desktop-poll");
+            wake.setReferenceCounted(false);
             active = true;
             runningPush = wantPush;
             IntentFilter wakes = new IntentFilter(Intent.ACTION_SCREEN_ON);
@@ -183,9 +186,6 @@ public final class LiveWidgetRefresh extends Service {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
             currentNetwork = cm.getActiveNetwork();
             cm.registerDefaultNetworkCallback(network);
-            wake = getSystemService(PowerManager.class)
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turzx:desktop-poll");
-            wake.setReferenceCounted(false);
             EventLog.log(this, "phone", "live.start", "push", wantPush,
                     "interval_ms", WidgetRefresh.interval(this));
             if (wantPush) {
@@ -269,7 +269,7 @@ public final class LiveWidgetRefresh extends Service {
     private void waitLoop(AtomicReference<HttpsURLConnection> connection) {
         Context context = getApplicationContext();
         int consecutiveFailures = 0;
-        while (isCurrentWaitThread()) {
+        while (isCurrentWaitThread() && !Thread.currentThread().isInterrupted()) {
             long cancellation = waitCancellation;
             long generation = DesktopData.currentGeneration();
             long started = SystemClock.elapsedRealtime();
@@ -305,8 +305,12 @@ public final class LiveWidgetRefresh extends Service {
                             if (DesktopData.isPushEnabled(context)) {
                                 startWaitLoop();
                             } else {
+                                runningPush = false;
+                                getSystemService(NotificationManager.class)
+                                        .notify(NOTIFICATION_ID, notification(false));
                                 WidgetRefresh.syncSchedule(context);
                                 DesktopData.publishWatch(context, false);
+                                pollSoon("fallback");
                             }
                         });
                         return;
@@ -361,13 +365,19 @@ public final class LiveWidgetRefresh extends Service {
     }
 
     private void sleepWait(long millis, long cancellation) {
+        long deadline = SystemClock.elapsedRealtime() + millis;
         synchronized (waitLock) {
-            if (!isCurrentWaitThread() || cancellation != waitCancellation) {
-                return;
-            }
-            try {
-                waitLock.wait(millis);
-            } catch (InterruptedException ignored) {
+            while (isCurrentWaitThread() && cancellation == waitCancellation) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) {
+                    return;
+                }
+                try {
+                    waitLock.wait(remaining);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
     }
@@ -384,7 +394,9 @@ public final class LiveWidgetRefresh extends Service {
             return;
         }
         polling = true;
-        wake.acquire(WAKE_MILLIS);
+        if (wake != null) {
+            wake.acquire(WAKE_MILLIS);
+        }
         Context context = getApplicationContext();
         WidgetRefresh.NETWORK.execute(() -> {
             DesktopData.refresh(context, false, false, "live." + reason);
@@ -394,7 +406,7 @@ public final class LiveWidgetRefresh extends Service {
                     UsageWidget.redraw(context);
                     scheduleNext(Math.max(DesktopData.timeUntilRefresh(context), DesktopData.remainingRetryDelay()));
                 }
-                if (wake.isHeld()) {
+                if (wake != null && wake.isHeld()) {
                     wake.release();
                 }
             });
@@ -450,7 +462,7 @@ public final class LiveWidgetRefresh extends Service {
             unregisterReceiver(screen);
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
             getSystemService(AlarmManager.class).cancel(alarmIntent());
-            if (wake.isHeld()) {
+            if (wake != null && wake.isHeld()) {
                 wake.release();
             }
             EventLog.log(this, "phone", "live.stop");

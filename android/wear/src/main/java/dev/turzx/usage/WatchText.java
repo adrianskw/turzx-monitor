@@ -16,15 +16,19 @@ final class WatchText {
         });
     }
 
-    /** "Just now", "4 min. ago", or "Cached · 2 hr. ago"; never an age for a missing timestamp. */
+    static boolean hasUnavailableTimestamp(long fetchedAt, long now) {
+        return fetchedAt <= 0 || now - fetchedAt < -RefreshCadence.MINUTE_MILLIS;
+    }
+
+    /** "Just now", "4 min. ago", or "Cached · 2 hr. ago"; never an age for a missing or future-skewed timestamp. */
     static String status(Context context, WatchStore.Reading reading) {
         long now = System.currentTimeMillis();
-        if (reading.fetchedAt() <= 0) {
+        if (hasUnavailableTimestamp(reading.fetchedAt(), now)) {
             return context.getString(dev.turzx.usage.wear.R.string.watch_desktop_unavailable);
         }
         String age = now - reading.fetchedAt() < DateUtils.MINUTE_IN_MILLIS
                 ? context.getString(dev.turzx.usage.wear.R.string.watch_just_now)
-                : DateUtils.getRelativeTimeSpanString(reading.fetchedAt(), now, DateUtils.MINUTE_IN_MILLIS,
+                : DateUtils.getRelativeTimeSpanString(Math.min(reading.fetchedAt(), now), now, DateUtils.MINUTE_IN_MILLIS,
                         DateUtils.FORMAT_ABBREV_RELATIVE).toString();
         return context.getString(reading.stale() ? dev.turzx.usage.wear.R.string.watch_cached : dev.turzx.usage.wear.R.string.watch_updated, age);
     }

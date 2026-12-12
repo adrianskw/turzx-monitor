@@ -32,8 +32,8 @@ final class EventLog {
     static void log(Context context, String component, String event, Object... fields) {
         String text = formatLine(System.currentTimeMillis(), component, event, fields);
         Log.d("TurzxEvent", text);
-        File dir = context.getApplicationContext().getFilesDir();
-        WRITER.execute(() -> append(dir, text));
+        Context app = context.getApplicationContext();
+        WRITER.execute(() -> append(app.getFilesDir(), text));
     }
 
     static String formatLine(long at, String component, String event, Object... fields) {

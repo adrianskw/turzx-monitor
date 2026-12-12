@@ -25,8 +25,11 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -50,6 +53,11 @@ final class DesktopData {
     private static final String WATCH_PUB_MAX_AGE = "watch_pub_max_age";
     private static final String WATCH_PUB_WAITING_MAX_AGE = "watch_pub_waiting_max_age";
     private static final int MAX_SNAPSHOT_BYTES = 32 * 1024;
+    private static final ExecutorService CALLBACK_EXECUTOR = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "turzx-watch-callback");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final Object STORE_LOCK = new Object();
     private static long pairingGeneration;
     private static long lastAttempt = -1;
@@ -57,6 +65,7 @@ final class DesktopData {
     private static long lastAcceptedRequest = -1;
     private static long publishSequence;
     private static long confirmedPublishSequence;
+    private static final WatchEnqueue WATCH_ENQUEUE = new WatchEnqueue();
     private static PendingWatch pendingWatch;
     /** Failed polls in a row; slows polling while the desktop can't be reached. */
     private static int pollFailures;
@@ -69,7 +78,23 @@ final class DesktopData {
 
     private record TrustedDesktop(String certificate, SSLSocketFactory factory) {}
 
-    private record PendingWatch(String state, boolean failed, UsageSnapshot snapshot) {}
+    record PendingWatch(String state, boolean failed, UsageSnapshot snapshot) {}
+
+    record WatchPublishDecision(boolean publish, boolean urgent, String reason) {}
+
+    /** All phone snapshots replace the same Wear data item. A sender can be
+     * overtaken after it releases STORE_LOCK and before it calls putDataItem. */
+    static final class WatchEnqueue {
+        private long lastSequence;
+
+        synchronized <T> T submit(long sequence, Supplier<T> enqueue) {
+            if (sequence <= lastSequence) {
+                return null;
+            }
+            lastSequence = sequence;
+            return enqueue.get();
+        }
+    }
     private static volatile boolean pushUnsupported;
 
     record Reading(UsageSnapshot snapshot, boolean paired, boolean stale, long updatedAt) {}
@@ -196,8 +221,11 @@ final class DesktopData {
     private static long onLookDelay(Context context) {
         Reading reading = reading(context);
         long age = System.currentTimeMillis() - reading.updatedAt();
-        return !reading.stale() && reading.updatedAt() > 0 && age >= 0
+        long freshWait = !reading.stale() && reading.updatedAt() > 0 && age >= 0
                 ? Math.max(0, RefreshCadence.ON_LOOK_FRESH_MILLIS - age) : 0;
+        long sinceAttempt = lastAttempt < 0 ? Long.MAX_VALUE : SystemClock.elapsedRealtime() - lastAttempt;
+        long cooldown = sinceAttempt < 5_000 ? 5_000 - sinceAttempt : 0;
+        return Math.max(freshWait, cooldown);
     }
 
     /** The least wait before the next background poll, longer while fetches keep failing. */
@@ -263,28 +291,42 @@ final class DesktopData {
             }
             if (wait > 0) {
                 EventLog.log(context, "phone", "fetch.skip", "source", source, "due_in_ms", wait);
-                if (userRequested) {
-                    publishWatch(context, false, true);
-                }
-                return;
+            } else {
+                lastAttempt = started;
             }
-            lastAttempt = started;
             generation = pairingGeneration;
+            if (wait > 0) {
+                // Publish after leaving STORE_LOCK if a user tap bypassed fetch.
+                pairing = null;
+            }
+        }
+        if (pairing == null) {
+            if (userRequested) {
+                publishWatch(context, false, true);
+            }
+            return;
         }
 
         String body;
         UsageSnapshot snapshot;
+        long received;
         try {
             body = fetch(parse(pairing, "/v1/snapshot"), 3500);
+            received = SystemClock.elapsedRealtime();
             snapshot = UsageSnapshot.parse(body);
+            boolean recovered = false;
             synchronized (STORE_LOCK) {
                 // Any answer ends the backoff, even one older than the cached reading.
                 if (generation == pairingGeneration) {
+                    recovered = pollFailures > 0;
                     pollFailures = 0;
                 }
             }
+            if (recovered && isPushEnabled(context)) {
+                LiveWidgetRefresh.reconnect(context);
+            }
             EventLog.log(context, "phone", "fetch.ok", "source", source, "manual", manual,
-                    "ms", SystemClock.elapsedRealtime() - started, "bytes", body.length(),
+                    "ms", received - started, "bytes", body.length(),
                     "epoch", snapshot.epoch, "rev", snapshot.rev,
                     "waiting", snapshot.agentCounts.waiting(), "working", snapshot.agentCounts.working(),
                     "agents_lag_ms", snapshot.agentObservedAt > 0
@@ -303,7 +345,7 @@ final class DesktopData {
             recordFailure(context, generation, started, userRequested);
             return;
         }
-        applySnapshot(context, generation, started, started, body, snapshot, userRequested);
+        applySnapshot(context, generation, started, received, body, snapshot, userRequested);
     }
 
     static WaitResult waitOnce(Context context, long generation, AtomicReference<HttpsURLConnection> activeConn,
@@ -377,14 +419,16 @@ final class DesktopData {
     }
 
     static void recordWaitFailure(Context context, long generation, long startedMono, String error) {
-        EventLog.log(context, "phone", "wait.fail", "ms", SystemClock.elapsedRealtime() - startedMono,
+        long failedAt = SystemClock.elapsedRealtime();
+        EventLog.log(context, "phone", "wait.fail", "ms", failedAt - startedMono,
                 "error", error);
-        recordFailure(context, generation, startedMono, false);
+        recordFailure(context, generation, failedAt, false);
     }
 
-    private static void recordFailure(Context context, long generation, long startedMono, boolean userRequested) {
+    private static void recordFailure(Context context, long generation, long failureMono, boolean userRequested) {
+        boolean shouldPublish;
         synchronized (STORE_LOCK) {
-            if (generation != pairingGeneration || startedMono < lastSuccessMono) {
+            if (generation != pairingGeneration || failureMono < lastSuccessMono) {
                 return;
             }
             SharedPreferences store = store(context);
@@ -392,15 +436,17 @@ final class DesktopData {
             if (changed) {
                 store.edit().putBoolean(FAILED, true).apply();
             }
-            if (changed || userRequested) {
-                publishWatch(context, false, userRequested);
-            }
+            shouldPublish = changed || userRequested;
+        }
+        if (shouldPublish) {
+            publishWatch(context, false, userRequested);
         }
     }
 
     private static Task<DataItem> applySnapshot(Context context, long generation, long startedMono,
                                                 long responseOrder, String body, UsageSnapshot snapshot,
                                                 boolean userRequested) {
+        boolean shouldPublish;
         synchronized (STORE_LOCK) {
             if (generation != pairingGeneration) {
                 return null;
@@ -409,25 +455,30 @@ final class DesktopData {
             if (snapshot.isOlderThan(store.getString(EPOCH, ""), store.getLong(SAMPLE, -1L),
                     store.getLong(REVISION, -1L), startedMono < lastAcceptedRequest,
                     responseOrder < lastSuccessMono)) {
-                return userRequested ? publishWatch(context, false, true) : null;
-            }
-            lastAcceptedRequest = Math.max(startedMono, lastAcceptedRequest);
-            long now = System.currentTimeMillis();
-            lastSuccessMono = Math.max(lastSuccessMono, SystemClock.elapsedRealtime());
-            SharedPreferences.Editor editor = store.edit()
-                    .putString(SNAPSHOT, body)
-                    .putLong(UPDATED_AT, now)
-                    .putLong(REVISION, snapshot.rev)
-                    .putLong(SAMPLE, snapshot.sample)
-                    .remove(FAILED);
-            if (!snapshot.epoch.isEmpty()) {
-                editor.putString(EPOCH, snapshot.epoch);
+                shouldPublish = userRequested;
+                if (!shouldPublish) {
+                    return null;
+                }
             } else {
-                editor.remove(EPOCH);
+                lastAcceptedRequest = Math.max(startedMono, lastAcceptedRequest);
+                long now = System.currentTimeMillis();
+                lastSuccessMono = Math.max(lastSuccessMono, responseOrder);
+                SharedPreferences.Editor editor = store.edit()
+                        .putString(SNAPSHOT, body)
+                        .putLong(UPDATED_AT, now)
+                        .putLong(REVISION, snapshot.rev)
+                        .putLong(SAMPLE, snapshot.sample)
+                        .remove(FAILED);
+                if (!snapshot.epoch.isEmpty()) {
+                    editor.putString(EPOCH, snapshot.epoch);
+                } else {
+                    editor.remove(EPOCH);
+                }
+                editor.apply();
+                shouldPublish = true;
             }
-            editor.apply();
-            return publishWatch(context, false, userRequested);
         }
+        return shouldPublish ? publishWatch(context, false, userRequested) : null;
     }
 
     static long maxAge(Context context) {
@@ -446,7 +497,73 @@ final class DesktopData {
         return publishWatch(context, force, false);
     }
 
+    static WatchPublishDecision evaluateWatchPublish(
+            String prevState, boolean prevFailed, String prevBody, long prevAt, long prevWaitingAt,
+            long prevMaxAge, long prevWaitingMaxAge, PendingWatch pending,
+            String state, boolean failed, String body, UsageSnapshot newSnap,
+            long fetchedAt, long maxAge, long waitingMaxAge,
+            boolean force, boolean userRequested, boolean quietHours, long nowSec) {
+        UsageSnapshot prevSnap = parseQuietly(prevBody);
+        boolean hasPrev = !prevState.isEmpty();
+        boolean stateChanged = !hasPrev || !state.equals(prevState) || failed != prevFailed
+                || maxAge != prevMaxAge || waitingMaxAge != prevWaitingMaxAge
+                || (body == null) != (prevBody == null);
+        boolean hadWaiting = prevSnap != null && prevSnap.hasWaiting();
+        boolean hasWaiting = newSnap != null && newSnap.hasWaiting();
+        boolean waitingChanged = (hadWaiting || hasWaiting) && !Objects.equals(
+                prevSnap == null ? null : prevSnap.waitingSignature(),
+                newSnap == null ? null : newSnap.waitingSignature());
+        boolean agentsChanged = UsageSnapshot.agentsDiffer(prevSnap, newSnap);
+        boolean usageChanged = UsageSnapshot.usageDiffers(prevSnap, newSnap, nowSec);
+        boolean livenessNeeded = WatchLink.CONNECTED.equals(state) && body != null
+                && RefreshCadence.republishDue(fetchedAt, prevAt, RefreshCadence.WATCH_LIVENESS_MILLIS);
+        boolean waitingRenewal = hasWaiting && !failed
+                && RefreshCadence.republishDue(fetchedAt, prevWaitingAt, RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS);
+        UsageSnapshot queued = pending == null ? null : pending.snapshot();
+        boolean queuedHadWaiting = queued != null && queued.hasWaiting();
+        boolean queuedWaitingChanged = pending != null && (queuedHadWaiting || hasWaiting)
+                && !Objects.equals(queued == null ? null : queued.waitingSignature(),
+                        newSnap == null ? null : newSnap.waitingSignature());
+        // a push still in flight carries its own snapshot: compare against that one too
+        boolean queuedAgentsChanged = pending != null && UsageSnapshot.agentsDiffer(queued, newSnap);
+        boolean queuedUsageChanged = pending != null && UsageSnapshot.usageDiffers(queued, newSnap, nowSec);
+        boolean queuedStateChanged = pending != null
+                && (!state.equals(pending.state()) || failed != pending.failed());
+        if (!force && !userRequested && !stateChanged && !waitingChanged && !agentsChanged
+                && !usageChanged && !livenessNeeded && !waitingRenewal && !queuedWaitingChanged
+                && !queuedAgentsChanged && !queuedUsageChanged && !queuedStateChanged) {
+            return new WatchPublishDecision(false, false, "skip");
+        }
+        boolean urgent = userRequested
+                || ((waitingChanged || queuedWaitingChanged || waitingRenewal) && !quietHours)
+                || (failed && !prevFailed && (hadWaiting || queuedHadWaiting))
+                || (stateChanged && !WatchLink.CONNECTED.equals(state));
+        String reason = userRequested ? "user"
+                : waitingChanged || queuedWaitingChanged ? "waiting"
+                : waitingRenewal ? "waiting.renew"
+                : agentsChanged || queuedAgentsChanged ? "agents"
+                : usageChanged || queuedUsageChanged ? "usage"
+                : stateChanged || queuedStateChanged ? "state"
+                : livenessNeeded ? "liveness" : "force";
+        return new WatchPublishDecision(true, urgent, reason);
+    }
+
     static Task<DataItem> publishWatch(Context context, boolean force, boolean userRequested) {
+        boolean quietHours = WatchSync.isQuietHours(context);
+        String state;
+        boolean failed;
+        String body;
+        long fetchedAt;
+        String epoch;
+        long rev;
+        long maxAge;
+        long waitingMaxAge;
+        long generation;
+        long now;
+        long sequence;
+        boolean hasWaiting;
+        boolean waitingRenewal;
+        WatchPublishDecision decision;
         synchronized (STORE_LOCK) {
             boolean enabled = WatchSync.isEnabled(context);
             if (!enabled && !force) {
@@ -454,15 +571,15 @@ final class DesktopData {
             }
             SharedPreferences store = store(context);
             boolean paired = store.contains(PAIRING);
-            String state = !enabled ? WatchLink.PAUSED : paired ? WatchLink.CONNECTED : WatchLink.UNPAIRED;
-            boolean failed = store.getBoolean(FAILED, false);
-            String body = enabled && paired ? store.getString(SNAPSHOT, null) : null;
-            long fetchedAt = enabled && paired ? store.getLong(UPDATED_AT, 0) : 0;
-            String epoch = store.getString(EPOCH, "");
-            long rev = store.getLong(REVISION, -1L);
-            long maxAge = watchMaxAge(context);
-            long waitingMaxAge = RefreshCadence.WAITING_EXPIRE_MILLIS;
-            long generation = pairingGeneration;
+            state = !enabled ? WatchLink.PAUSED : paired ? WatchLink.CONNECTED : WatchLink.UNPAIRED;
+            failed = store.getBoolean(FAILED, false);
+            body = enabled && paired ? store.getString(SNAPSHOT, null) : null;
+            fetchedAt = enabled && paired ? store.getLong(UPDATED_AT, 0) : 0;
+            epoch = store.getString(EPOCH, "");
+            rev = store.getLong(REVISION, -1L);
+            maxAge = watchMaxAge(context);
+            waitingMaxAge = RefreshCadence.WAITING_EXPIRE_MILLIS;
+            generation = pairingGeneration;
             String prevState = store.getString(WATCH_PUB_STATE, "");
             boolean prevFailed = store.getBoolean(WATCH_PUB_FAILED, false);
             String prevBody = store.getString(WATCH_PUB_BODY, null);
@@ -471,95 +588,67 @@ final class DesktopData {
             long prevMaxAge = store.getLong(WATCH_PUB_MAX_AGE, 0);
             long prevWaitingMaxAge = store.getLong(WATCH_PUB_WAITING_MAX_AGE, 0);
 
-            UsageSnapshot prevSnap = parseQuietly(prevBody);
             UsageSnapshot newSnap = parseQuietly(body);
-            long now = System.currentTimeMillis();
+            hasWaiting = newSnap != null && newSnap.hasWaiting();
+            now = System.currentTimeMillis();
             long nowSec = now / 1000;
-            boolean hasPrev = !prevState.isEmpty();
-            boolean stateChanged = !hasPrev || !state.equals(prevState) || failed != prevFailed
-                    || maxAge != prevMaxAge || waitingMaxAge != prevWaitingMaxAge
-                    || (body == null) != (prevBody == null);
-            boolean hadWaiting = prevSnap != null && prevSnap.hasWaiting();
-            boolean hasWaiting = newSnap != null && newSnap.hasWaiting();
-            boolean waitingChanged = (hadWaiting || hasWaiting) && !Objects.equals(
-                    prevSnap == null ? null : prevSnap.waitingSignature(),
-                    newSnap == null ? null : newSnap.waitingSignature());
-            boolean agentsChanged = UsageSnapshot.agentsDiffer(prevSnap, newSnap);
-            boolean usageChanged = UsageSnapshot.usageDiffers(prevSnap, newSnap, nowSec);
-            boolean livenessNeeded = WatchLink.CONNECTED.equals(state) && body != null
-                    && RefreshCadence.republishDue(fetchedAt, prevAt, RefreshCadence.WATCH_LIVENESS_MILLIS);
-
-            boolean waitingRenewal = hasWaiting && !failed
+            waitingRenewal = hasWaiting && !failed
                     && RefreshCadence.republishDue(fetchedAt, prevWaitingAt, RefreshCadence.WATCH_WAITING_RENEWAL_MILLIS);
-            UsageSnapshot queued = pendingWatch == null ? null : pendingWatch.snapshot();
-            boolean queuedHadWaiting = queued != null && queued.hasWaiting();
-            boolean queuedWaitingChanged = queuedHadWaiting
-                    && (!hasWaiting || !queued.waitingSignature().equals(newSnap.waitingSignature()));
-            // a push still in flight carries its own snapshot: compare against that one too
-            boolean queuedAgentsChanged = pendingWatch != null && UsageSnapshot.agentsDiffer(queued, newSnap);
-            boolean queuedUsageChanged = pendingWatch != null && UsageSnapshot.usageDiffers(queued, newSnap, nowSec);
-            boolean queuedStateChanged = pendingWatch != null
-                    && (!state.equals(pendingWatch.state()) || failed != pendingWatch.failed());
-            if (!force && !userRequested && !stateChanged && !waitingChanged && !agentsChanged
-                    && !usageChanged && !livenessNeeded && !waitingRenewal && !queuedWaitingChanged
-                    && !queuedAgentsChanged && !queuedUsageChanged && !queuedStateChanged) {
+            decision = evaluateWatchPublish(
+                    prevState, prevFailed, prevBody, prevAt, prevWaitingAt,
+                    prevMaxAge, prevWaitingMaxAge, pendingWatch,
+                    state, failed, body, newSnap, fetchedAt, maxAge, waitingMaxAge,
+                    force, userRequested, quietHours, nowSec);
+            if (!decision.publish()) {
                 EventLog.log(context, "phone", "watch.skip", "state", state, "rev", rev,
                         "age_ms", EventLog.age(fetchedAt), "failed", failed);
                 return null;
             }
-
-            boolean urgent = userRequested
-                    || ((waitingChanged || queuedWaitingChanged || waitingRenewal) && !WatchSync.isQuietHours(context))
-                    || (failed && !prevFailed && (hadWaiting || queuedHadWaiting))
-                    || (stateChanged && !WatchLink.CONNECTED.equals(state));
-            String reason = userRequested ? "user"
-                    : waitingChanged || queuedWaitingChanged ? "waiting"
-                    : waitingRenewal ? "waiting.renew"
-                    : agentsChanged || queuedAgentsChanged ? "agents"
-                    : usageChanged || queuedUsageChanged ? "usage"
-                    : stateChanged || queuedStateChanged ? "state"
-                    : livenessNeeded ? "liveness" : "force";
-
-            EventLog.log(context, "phone", "watch.publish", "state", state, "urgent", urgent,
-                    "reason", reason, "rev", rev, "age_ms", EventLog.age(fetchedAt), "failed", failed);
-            long sequence = ++publishSequence;
+            sequence = ++publishSequence;
             pendingWatch = new PendingWatch(state, failed, newSnap);
-            Task<DataItem> task = WatchSync.publish(context, state, body, fetchedAt, failed, urgent,
-                    maxAge, waitingMaxAge, epoch, rev, userRequested ? now : 0L);
-            Context app = context.getApplicationContext();
-            task.addOnCompleteListener(WidgetRefresh.NETWORK, result -> {
-                synchronized (STORE_LOCK) {
-                    if (generation != pairingGeneration) {
-                        return;
-                    }
-                    if (sequence == publishSequence) {
-                        pendingWatch = null;
-                    }
-                    if (!result.isSuccessful() || sequence <= confirmedPublishSequence) {
-                        return;
-                    }
-                    confirmedPublishSequence = sequence;
-                    SharedPreferences.Editor editor = store(app).edit()
-                            .putString(WATCH_PUB_STATE, state)
-                            .putBoolean(WATCH_PUB_FAILED, failed)
-                            .putLong(WATCH_PUB_AT, fetchedAt)
-                            .putLong(WATCH_PUB_MAX_AGE, maxAge)
-                            .putLong(WATCH_PUB_WAITING_MAX_AGE, waitingMaxAge);
-                    if (hasWaiting && !failed && (urgent || waitingRenewal)) {
-                        editor.putLong(WATCH_PUB_WAITING_AT, fetchedAt);
-                    } else if (!hasWaiting || failed) {
-                        editor.remove(WATCH_PUB_WAITING_AT);
-                    }
-                    if (body != null) {
-                        editor.putString(WATCH_PUB_BODY, body);
-                    } else {
-                        editor.remove(WATCH_PUB_BODY);
-                    }
-                    editor.apply();
-                }
-            });
-            return task;
         }
+        Task<DataItem> task = WATCH_ENQUEUE.submit(sequence, () -> {
+            EventLog.log(context, "phone", "watch.publish", "state", state, "urgent", decision.urgent(),
+                    "reason", decision.reason(), "rev", rev, "age_ms", EventLog.age(fetchedAt), "failed", failed);
+            return WatchSync.publish(context, state, body, fetchedAt, failed, decision.urgent(),
+                    maxAge, waitingMaxAge, epoch, rev, userRequested ? now : 0L);
+        });
+        if (task == null) {
+            return null;
+        }
+        Context app = context.getApplicationContext();
+        task.addOnCompleteListener(CALLBACK_EXECUTOR, result -> {
+            synchronized (STORE_LOCK) {
+                if (generation != pairingGeneration) {
+                    return;
+                }
+                if (sequence == publishSequence) {
+                    pendingWatch = null;
+                }
+                if (!result.isSuccessful() || sequence <= confirmedPublishSequence) {
+                    return;
+                }
+                confirmedPublishSequence = sequence;
+                SharedPreferences.Editor editor = store(app).edit()
+                        .putString(WATCH_PUB_STATE, state)
+                        .putBoolean(WATCH_PUB_FAILED, failed)
+                        .putLong(WATCH_PUB_AT, fetchedAt)
+                        .putLong(WATCH_PUB_MAX_AGE, maxAge)
+                        .putLong(WATCH_PUB_WAITING_MAX_AGE, waitingMaxAge);
+                if (hasWaiting && !failed && (decision.urgent() || waitingRenewal)) {
+                    editor.putLong(WATCH_PUB_WAITING_AT, fetchedAt);
+                } else if (!hasWaiting || failed) {
+                    editor.remove(WATCH_PUB_WAITING_AT);
+                }
+                if (body != null) {
+                    editor.putString(WATCH_PUB_BODY, body);
+                } else {
+                    editor.remove(WATCH_PUB_BODY);
+                }
+                editor.apply();
+            }
+        });
+        return task;
     }
 
     private static UsageSnapshot parseQuietly(String body) {

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.appwidget.AppWidgetManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,6 +27,8 @@ import java.security.GeneralSecurityException;
 public final class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable poll = () -> refresh(false);
+    private final SharedPreferences.OnSharedPreferenceChangeListener storeListener =
+            (prefs, key) -> handler.post(this::redraw);
     private boolean visible;
     private boolean refreshing;
     private boolean manualRefreshPending;
@@ -151,6 +154,8 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         visible = true;
+        getSharedPreferences("desktop", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(storeListener);
+        getSharedPreferences("refresh", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(storeListener);
         redraw();
         refresh(false);
     }
@@ -166,6 +171,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         visible = false;
+        getSharedPreferences("desktop", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(storeListener);
+        getSharedPreferences("refresh", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(storeListener);
         handler.removeCallbacks(poll);
         super.onStop();
     }
@@ -253,9 +260,7 @@ public final class MainActivity extends Activity {
                     if (pending) {
                         refresh(true);
                     } else if (DesktopData.isPaired(context)) {
-                        long nextPoll = DesktopData.isPushEnabled(context)
-                                ? RefreshCadence.ON_LOOK_FRESH_MILLIS
-                                : DesktopData.timeUntilRefresh(context);
+                        long nextPoll = Math.max(1_000L, DesktopData.timeUntilRefresh(context));
                         handler.postDelayed(poll, nextPoll);
                     }
                 }
